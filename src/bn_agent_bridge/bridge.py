@@ -2143,7 +2143,7 @@ def _function_name_summary(bv) -> dict[str, int]:
     # #478: callable GOT slots (JUMP_SLOT-relocated) that BN never turned into a
     # PLT-stub function object still count as imported functions -- otherwise a
     # target whose PLT recovery failed reports zero imports and reads as
-    # stripped/static, wrongly steering the bn-vr lane away from import-first sink
+    # stripped/static, wrongly steering vulnerability triage away from import-first sink
     # enumeration. Union by name so a well-analyzed binary (slot + its function
     # object both present) is not double-counted. The bv.functions partition
     # (named/unnamed) is unchanged -- those slots have no function object.
