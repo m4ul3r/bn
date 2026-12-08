@@ -476,7 +476,7 @@ def test_list_comments_includes_function_docs_643(monkeypatch):
 
 
 def test_list_comments_query_finds_todo_in_a_function_doc_643(monkeypatch):
-    """#643 regression for the reported workflow: the bn-re skill tells agents to
+    """#643 regression for the reported workflow: the documented workflow is to
     drop `TODO:` markers and resume via `comment list --query TODO`. A TODO in a
     function doc -- the natural home for a function-level note -- returned `none`.
     This is the exact assertion whose absence let the gap ship."""

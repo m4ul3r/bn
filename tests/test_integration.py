@@ -4315,7 +4315,7 @@ class TestCommentListFunctionDocs:
     a function doc written by `comment set --function` was invisible to the only
     discovery command -- the write reported `verified` and `comment list --query
     TODO` reported nothing existed, silently breaking the resume/handoff workflow
-    the bn-re skill prescribes."""
+    agents rely on."""
 
     def test_function_doc_is_discoverable_by_query(self, shared_bn):
         shared_bn.load(HELLO_BINARY)

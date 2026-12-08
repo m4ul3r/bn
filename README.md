@@ -39,7 +39,7 @@ Install the bundled Claude Code/Codex skills:
 bn skill install
 ```
 
-That symlinks the ordinary skills (`bn`, `bn-kernel`, `bn-re`, `bn-vr`) into `~/.claude/skills/` by default. If `~/.codex/` exists, it also installs them into `~/.codex/skills/`. Use `--mode copy` if you want standalone copies instead. Restart your agent to pick up a new or renamed skill.
+That symlinks the ordinary skills (`bn`, `bn-kernel`) into `~/.claude/skills/` by default. If `~/.codex/` exists, it also installs them into `~/.codex/skills/`. Use `--mode copy` if you want standalone copies instead. Restart your agent to pick up a new or renamed skill.
 
 Project workflows are separate and opt-in, even with a Commercial/Ultimate license. The default install excludes `bn-projects`; installation adds optional guidance, not a license check or new Binary Ninja capabilities. Install only that skill explicitly with:
 

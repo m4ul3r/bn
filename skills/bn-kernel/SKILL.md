@@ -78,4 +78,4 @@ For large loads, use `bn session start ... --detach` and poll the returned job w
 
 ## Accuracy boundary
 
-HLIL can distort access width, guards, and loop bounds. Before making an overflow or off-by-one claim, confirm the relevant instructions with `await s.disasm(identifier)` and the `bn-vr` methodology.
+HLIL can distort access width, guards, and loop bounds. Before making an overflow or off-by-one claim, confirm the relevant instructions with `await s.disasm(identifier)`.

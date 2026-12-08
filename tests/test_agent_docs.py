@@ -100,7 +100,7 @@ def test_agent_docs_do_not_point_at_the_ghost_plugin_tree(doc: Path):
     assert "plugin/bn_agent_bridge" not in _doc_text(doc), doc
 
 
-@pytest.mark.parametrize("skill_name", ("bn", "bn-kernel", "bn-re", "bn-vr"))
+@pytest.mark.parametrize("skill_name", ("bn", "bn-kernel"))
 def test_ordinary_skills_do_not_instruct_project_workflows(skill_name):
     """Project guidance must not arrive through the default skill installation."""
     root = REPO / "skills" / skill_name

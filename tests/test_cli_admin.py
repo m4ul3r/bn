@@ -227,8 +227,8 @@ def test_skill_install_copy_mode(tmp_path):
     assert rc == 0
     assert (destination / "bn" / "SKILL.md").exists()
     assert (destination / "bn" / "agents" / "openai.yaml").exists()
-    assert (destination / "bn-re" / "SKILL.md").exists()
-    assert (destination / "bn-vr" / "SKILL.md").exists()
+    assert not (destination / "bn-re").exists()
+    assert not (destination / "bn-vr").exists()
     assert (destination / "bn-kernel" / "SKILL.md").exists()
     assert not (destination / "bn-projects").exists()
 
@@ -770,8 +770,7 @@ def test_skill_install_defaults_to_claude_and_codex_when_codex_home_exists(tmp_p
     assert rc == 0
     assert (claude_root / "bn" / "SKILL.md").exists()
     assert (codex_root / "bn" / "SKILL.md").exists()
-    assert (codex_root / "bn-re" / "SKILL.md").exists()
-    assert (codex_root / "bn-vr" / "SKILL.md").exists()
+    assert (codex_root / "bn-kernel" / "SKILL.md").exists()
 
 
 def test_skill_install_defaults_skip_up_to_date_destinations(tmp_path, monkeypatch):
@@ -780,7 +779,7 @@ def test_skill_install_defaults_skip_up_to_date_destinations(tmp_path, monkeypat
     codex_root = codex_home / "skills"
     codex_home.mkdir()
     claude_root.mkdir(parents=True)
-    for name in ("bn", "bn-re", "bn-vr"):
+    for name in ("bn", "bn-kernel"):
         (claude_root / name).symlink_to(bn.cli.skills_source_dir() / name)
     monkeypatch.setattr(bn.cli, "claude_skills_dir", lambda: claude_root)
     monkeypatch.setattr(bn.cli, "codex_home", lambda: codex_home)
@@ -790,8 +789,7 @@ def test_skill_install_defaults_skip_up_to_date_destinations(tmp_path, monkeypat
 
     assert rc == 0
     assert (codex_root / "bn" / "SKILL.md").exists()
-    assert (codex_root / "bn-re" / "SKILL.md").exists()
-    assert (codex_root / "bn-vr" / "SKILL.md").exists()
+    assert (codex_root / "bn-kernel" / "SKILL.md").exists()
     assert (claude_root / "bn").is_symlink()  # left as it was
 
 
@@ -1477,7 +1475,7 @@ def test_skill_install_installs_a_shared_default_root_once(tmp_path, monkeypatch
 
     assert bn.cli.main(["skill", "install"]) == 0
     assert (claude_root / "bn" / "SKILL.md").is_file()
-    assert (claude_root / "bn-vr" / "SKILL.md").is_file()
+    assert (claude_root / "bn-kernel" / "SKILL.md").is_file()
     assert bn.cli.main(["skill", "install", "--force"]) == 0
 
 
@@ -1500,7 +1498,7 @@ def test_skill_install_is_all_or_nothing_with_an_unwritable_root(tmp_path, monke
     if rc == 2:
         assert not claude_root.exists()
     else:
-        assert (claude_root / "bn-vr" / "SKILL.md").is_file()
+        assert (claude_root / "bn-kernel" / "SKILL.md").is_file()
 
 
 def test_a_refused_skill_install_with_an_unusable_root_writes_nothing(tmp_path, monkeypatch):

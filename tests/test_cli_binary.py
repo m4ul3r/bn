@@ -348,9 +348,8 @@ def test_target_summary_flags_and_states_unsaved():
 
 
 def test_target_summary_text_shows_analysis_state():
-    """target info text surfaces analysis_state (full/quick) -- the field the
-    bn-re methodology tells agents to gate their survey on, previously visible
-    only in JSON (#378)."""
+    """target info text surfaces analysis_state (full/quick) -- the field
+    agents gate their survey on, previously visible only in JSON (#378)."""
     from bn import formatters
     full = formatters._render_target_summary({
         "selector": "active", "view_id": 1, "analyzed": True, "analysis_state": "full",
