@@ -130,11 +130,15 @@ bn doctor
 bn plugin install
 bn skill install
 bn skill install projects
+bn skill uninstall
+bn plugin uninstall
 ```
 
 `bn capabilities` is the registry-derived command catalog. Use `bn doctor` when discovery, installation, or bridge connectivity is wrong; stale plugin code requires restarting the bridge or GUI. `bn plugin install` and `bn skill install` install local bridge and skill links, defaulting to text (`--format json` remains available). After moving to a new checkout, an old link is reported as not updated (`skill install` exits 1, `plugin install` refuses).
 
 The default `bn skill install` installs the ordinary skills (`bn`, `bn-kernel`, `bn-re`, `bn-vr`), not `bn-projects`. Explicitly run `bn skill install projects` to install only `bn-projects`; project APIs require Binary Ninja Commercial or Ultimate and this guidance remains opt-in regardless of license. Installation only adds guidance: it does not validate a license or enable project support. Installation options such as `--dest` and `--mode copy` apply to either selection.
+
+`bn skill uninstall` and `bn plugin uninstall` remove only links (whatever they point to, dangling included), empty directories and marked copies; any refusal changes nothing and exits 2. With no positional, `bn skill uninstall` removes every bn skill, `bn-projects` included, from every known skills root (or from `--dest`); `bn skill uninstall projects` removes only `bn-projects`.
 
 Copy installs write `.bn-copy-install.json` with `{"format":"bn-copy-install-v1","artifact":"<source directory name>"}`. `--force` replaces removable links, empty directories, or copies with a valid regular, non-symlink marker for that artifact, losing local edits and added files in the copies. Matching source bytes alone are not ownership proof. Move an unmarked older copy to a backup by hand, then re-run the same install command without `--force`; do not manufacture a marker. A linked skills root into an unmarked checkout is refused rather than rewriting the checkout.
 

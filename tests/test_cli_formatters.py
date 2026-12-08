@@ -223,6 +223,8 @@ def test_parser_default_formats():
 
     assert parser.parse_args(["skill", "install"]).format == "text"
     assert parser.parse_args(["skill", "install"]).mode == "symlink"
+    assert parser.parse_args(["skill", "uninstall"]).format == "text"
+    assert parser.parse_args(["plugin", "uninstall"]).format == "text"
     assert parser.parse_args(["bundle", "function", "sub_401000"]).format == "json"
 
     # Mutations default to JSON per the documented convention; the text

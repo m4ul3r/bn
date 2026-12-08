@@ -60,7 +60,10 @@ def _isolate_omp_skill_destination(monkeypatch, tmp_path):
 
     def checked_main(argv=None):
         install = argv is not None and any(
-            argv[i:i + 2] in (["plugin", "install"], ["skill", "install"])
+            argv[i:i + 2] in (
+                ["plugin", "install"], ["skill", "install"],
+                ["plugin", "uninstall"], ["skill", "uninstall"],
+            )
             for i in range(len(argv) - 1)
         )
         before = _install_disk_snapshot(tmp_path) if install else None
@@ -290,6 +293,126 @@ def test_skill_install_rejects_an_unknown_selection(tmp_path, capsys):
     assert exc.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
     assert not destination.exists()
+
+
+_ALL_BUNDLED = ("bn", "bn-kernel", "bn-re", "bn-vr", "bn-projects")
+
+
+def test_skill_uninstall_removes_every_bn_skill(tmp_path, capsys, bundled_project_skills):
+    destination = tmp_path / "installed"
+    assert bn.cli.main(["skill", "install", "--dest", str(destination)]) == 0
+    assert bn.cli.main(["skill", "install", "projects", "--dest", str(destination)]) == 0
+    capsys.readouterr()
+
+    assert bn.cli.main(["skill", "uninstall", "--dest", str(destination)]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Removed skills:\n")
+    assert all(not (destination / name).exists() and not (destination / name).is_symlink()
+               for name in _ALL_BUNDLED)
+    # The checkout's sources were unlinked, never followed.
+    assert all((bundled_project_skills / name / "SKILL.md").is_file() for name in _ALL_BUNDLED)
+
+    assert bn.cli.main(["skill", "uninstall", "--dest", str(destination)]) == 0
+    assert capsys.readouterr().out == "No installed bn skills found.\n"
+
+
+def test_skill_uninstall_removes_marked_copies(tmp_path, capsys, bundled_project_skills):
+    destination = tmp_path / "installed"
+    assert bn.cli.main(
+        ["skill", "install", "--mode", "copy", "--dest", str(destination)]
+    ) == 0
+    (destination / "bn" / "notes.md").write_text("local edit")
+    capsys.readouterr()
+
+    assert bn.cli.main(
+        ["skill", "uninstall", "--dest", str(destination), "--format", "json"]
+    ) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["removed"] is True
+    assert set(result["removed_destinations"]) == {
+        str(destination / name) for name in ("bn", "bn-kernel", "bn-re", "bn-vr")
+    }
+    assert result["absent_destinations"] == [str(destination / "bn-projects")]
+    assert list(destination.iterdir()) == []
+
+
+def test_skill_uninstall_refuses_an_unmarked_directory_and_changes_nothing(
+    tmp_path, capsys, bundled_project_skills
+):
+    destination = tmp_path / "installed"
+    assert bn.cli.main(["skill", "install", "--dest", str(destination)]) == 0
+    (destination / "bn").unlink()
+    (destination / "bn").mkdir()
+    (destination / "bn" / "SKILL.md").write_text("somebody else's")
+    capsys.readouterr()
+
+    assert bn.cli.main(["skill", "uninstall", "--dest", str(destination)]) == 2
+    err = capsys.readouterr().err
+    assert "Skill uninstall refused; no destinations changed" in err
+    assert str(destination / "bn") in err
+    assert (destination / "bn" / "SKILL.md").read_text() == "somebody else's"
+    assert (destination / "bn-re").is_symlink()
+
+
+def test_skill_uninstall_removes_a_dangling_link(tmp_path, capsys, bundled_project_skills):
+    destination = tmp_path / "installed"
+    destination.mkdir()
+    (destination / "bn").symlink_to(tmp_path / "old-checkout" / "bn")
+
+    assert bn.cli.main(["skill", "uninstall", "--dest", str(destination)]) == 0
+    assert capsys.readouterr().out == f"Removed skills:\n- {destination / 'bn'}\n"
+    assert not (destination / "bn").is_symlink()
+
+
+def test_skill_uninstall_projects_removes_only_projects(tmp_path, bundled_project_skills):
+    destination = tmp_path / "installed"
+    assert bn.cli.main(["skill", "install", "--dest", str(destination)]) == 0
+    assert bn.cli.main(["skill", "install", "projects", "--dest", str(destination)]) == 0
+
+    assert bn.cli.main(["skill", "uninstall", "projects", "--dest", str(destination)]) == 0
+    assert {entry.name for entry in destination.iterdir()} == {
+        "bn", "bn-kernel", "bn-re", "bn-vr"
+    }
+
+
+def test_skill_uninstall_checks_every_known_root(
+    tmp_path, monkeypatch, capsys, bundled_project_skills
+):
+    # A root whose agent home is gone still has its leftover links removed.
+    roots = [tmp_path / name for name in ("claude", "codex", "omp")]
+    for root in roots:
+        root.mkdir()
+        (root / "bn").symlink_to(bundled_project_skills / "bn")
+    monkeypatch.setattr(bn.cli, "claude_skills_dir", lambda: roots[0])
+    monkeypatch.setattr(bn.cli, "codex_skills_dir", lambda: roots[1])
+    monkeypatch.setattr(bn.cli, "omp_skills_dir", lambda: roots[2])
+    monkeypatch.setattr(bn.cli, "codex_home", lambda: tmp_path / "absent-codex")
+
+    assert bn.cli.main(["skill", "uninstall"]) == 0
+    out = capsys.readouterr().out
+    for root in roots:
+        assert f"- {root / 'bn'}\n" in out
+        assert list(root.iterdir()) == []
+
+
+def test_plugin_uninstall(tmp_path, capsys):
+    destination = tmp_path / "bn_agent_bridge"
+    assert bn.cli.main(["plugin", "install", "--dest", str(destination)]) == 0
+    capsys.readouterr()
+
+    assert bn.cli.main(["plugin", "uninstall", "--dest", str(destination)]) == 0
+    assert capsys.readouterr().out == f"Removed plugin: {destination}\n"
+    assert not destination.is_symlink()
+    assert (bn.cli.plugin_source_dir() / "bridge.py").is_file()
+
+    assert bn.cli.main(["plugin", "uninstall", "--dest", str(destination)]) == 0
+    assert capsys.readouterr().out == f"Plugin not installed: {destination}\n"
+
+    destination.mkdir()
+    (destination / "bridge.py").write_text("not ours")
+    assert bn.cli.main(["plugin", "uninstall", "--dest", str(destination)]) == 2
+    assert "Plugin uninstall refused" in capsys.readouterr().err
+    assert (destination / "bridge.py").read_text() == "not ours"
 
 
 @pytest.mark.parametrize(
