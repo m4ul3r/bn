@@ -130,11 +130,15 @@ bn doctor
 bn plugin install
 bn skill install
 bn skill install projects
+bn skill uninstall
+bn plugin uninstall
 ```
 
 `bn capabilities` is the registry-derived command catalog. Use `bn doctor` when discovery, installation, or bridge connectivity is wrong; stale plugin code requires restarting the bridge or GUI. `bn plugin install` and `bn skill install` install local bridge and skill links, defaulting to text (`--format json` remains available). After moving to a new checkout, an old link is reported as not updated (`skill install` exits 1, `plugin install` refuses).
 
 The default `bn skill install` installs the ordinary skills (`bn`, `bn-kernel`, `bn-re`, `bn-vr`), not `bn-projects`. Explicitly run `bn skill install projects` to install only `bn-projects`; project APIs require Binary Ninja Commercial or Ultimate and this guidance remains opt-in regardless of license. Installation only adds guidance: it does not validate a license or enable project support. Installation options such as `--dest` and `--mode copy` apply to either selection.
+
+`bn skill uninstall` and `bn plugin uninstall` remove only links (whatever they point to, dangling included), empty directories and marked copies. Removing a marked copy **discards its local edits and added files**. With no positional, `bn skill uninstall` removes every bn skill, `bn-projects` included, from every known skills root, whether or not that agent's home still exists (or from `--dest` only); `bn skill uninstall projects` removes only `bn-projects`. Every entry, its contents and its parent's write permission are checked before anything is removed, so a refusal at that stage changes nothing and exits 2; an entry that cannot be inspected (an unsearchable root) is refused, not taken as absent. Each entry is re-checked immediately before its removal and confirmed gone afterwards; if it changed in between, or the filesystem fails mid-run, the run stops with exit 2, naming what it already removed, which stays removed. The same entry reached through two spellings (for example a bind mount) is removed once. The checkout's own skill location, reached through a linked skills root or named by `--dest`, is never removed: listed as left in place when present, absent when the checkout no longer ships that skill. Skill names come from the running checkout: a link left by a skill that checkout no longer ships is not found; remove it by hand with `unlink`.
 
 Copy installs write `.bn-copy-install.json` with `{"format":"bn-copy-install-v1","artifact":"<source directory name>"}`. `--force` replaces removable links, empty directories, or copies with a valid regular, non-symlink marker for that artifact, losing local edits and added files in the copies. Matching source bytes alone are not ownership proof. Move an unmarked older copy to a backup by hand, then re-run the same install command without `--force`; do not manufacture a marker. A linked skills root into an unmarked checkout is refused rather than rewriting the checkout.
 

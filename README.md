@@ -49,6 +49,16 @@ bn skill install projects
 
 Re-running either install is safe: an existing link (or byte-identical copy, under `--mode copy`) of the same source, or a skills root linked to the source itself, is reported as already installed. A different destination is not reported as installed: `skill install` lists it and exits `1`, and `plugin install` refuses it. Both installers default to text; use `--format json` for structured output.
 
+To remove what the installers wrote:
+
+```bash
+bn plugin uninstall
+bn skill uninstall            # every bn skill, bn-projects included, from every known skills root
+bn skill uninstall projects   # only bn-projects
+```
+
+Uninstall applies the same ownership rules as `--force`: it removes a link (without following it, whatever it points to), an empty directory, or a marked copy — **discarding local edits and added files** in that copy — and refuses anything else, including an entry it cannot inspect (an unsearchable skills root). Every entry, its contents and its parent's write permission are checked before anything is removed, so a refusal at that stage changes nothing and exits `2`. Each entry is checked again immediately before its own removal and confirmed gone afterwards; if it changed in between or the filesystem fails, the run stops with exit `2`, and entries removed before that point stay removed (the error lists them). A skills root linked to the checkout's own `skills/` is left in place. Skill names come from the running checkout, so a link to a skill it no longer ships must be removed by hand. `--dest` limits either command to one destination.
+
 `--mode copy` writes `.bn-copy-install.json` at each artifact's destination, with exactly `{"format":"bn-copy-install-v1","artifact":"<source directory name>"}`. This small ownership marker survives source updates. `--force` accepts a non-empty directory only when its marker is a regular, non-symlink file containing that identity; source-like names or matching bytes are not proof. It replaces the entire marked copy, **losing local edits and added files**, so back them up first. A pre-marker copy is refused without claiming it is unrelated: move that destination to a backup by hand, then re-run the same install command without `--force`. Do not add markers by hand to bypass ownership checks.
 
 Copies are prepared with their marker **before** copied directory permissions are finalized, so a readable, read-only source directory is supported and its final mode is preserved. A failed marker write removes the prepared copy and leaves any previous destination in place. The marker is installation metadata, excluded from the engine-code fingerprint.
@@ -272,7 +282,7 @@ Every command supports:
 - `--format ndjson`
 - `--out <path>`
 
-Interactive read commands and `plugin install` / `skill install` default to `text`. Other setup and export commands default to `json`.
+Interactive read commands and `plugin install` / `skill install` (and their `uninstall` counterparts) default to `text`. Other setup and export commands default to `json`.
 Add `--format json` when you need stable fields for automation or piping into structured tooling.
 
 Examples:

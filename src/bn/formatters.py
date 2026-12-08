@@ -8948,6 +8948,36 @@ def _render_plugin_install_text(value: Any) -> str:
     return f"Plugin {value.get('note', 'already installed')}.\n"
 
 
+@_discloses
+def _render_plugin_uninstall_text(value: Any) -> str:
+    if not isinstance(value, dict):
+        return _render_fallback_text(value)
+    if value.get("removed"):
+        return f"Removed plugin: {value.get('destination')}\n"
+    if value.get("install_source"):
+        return (f"Plugin left in place: {value.get('destination')} is the "
+                "install source itself.\n")
+    return f"Plugin not installed: {value.get('destination')}\n"
+
+
+@_discloses
+def _render_skill_uninstall_text(value: Any) -> str:
+    if not isinstance(value, dict):
+        return _render_fallback_text(value)
+    removed = _field_list(value, "removed_destinations")
+    sources = _field_list(value, "install_source_destinations")
+    if removed:
+        text = "Removed skills:\n" + "".join(f"- {dest}\n" for dest in removed)
+    elif sources:
+        text = "Nothing removed.\n"
+    else:
+        text = "No installed bn skills found.\n"
+    if sources:
+        text += ("Left in place (the install source itself):\n"
+                 + "".join(f"- {dest}\n" for dest in sources))
+    return text
+
+
 def _force_rerun_line(force_args: list[Any], *, what: str = "them") -> str:
     """The rerun template a refused install prints (#1035 install comment 2,
     narrowed under the split rule in #1043 review 3; shared with `plugin

@@ -44,6 +44,7 @@ GLOBAL_STATE_PATHS = {
     ("instance", "use"), ("instance", "clear"), ("instance", "list"),
     ("target", "use"), ("target", "clear"), ("target", "list"),
     ("plugin", "install"), ("skill", "install"), ("doctor",),
+    ("plugin", "uninstall"), ("skill", "uninstall"),
 }
 
 

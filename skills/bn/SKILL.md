@@ -23,7 +23,7 @@ Use `bn` for Binary Ninja reads and writes through the bridge. Choose a methodol
 - **Mutate** — `symbol rename`, `proto set`, `local rename/retype`, `comment set/delete`, `struct field set/rename/delete`, `types declare`, `class apply-types`, `data retype`, `function create/delete`, `tag add/remove`, `tag type create/remove`, `go rename`, `batch apply` → `reference/mutating.md`
 - **Discover** — `capabilities` → `reference/runtime.md`
 - **Session** — `load`, `save`, `close`, `refresh`, `session start/list/stop/restart/status`, `instance list/find/gc`, `target close` → `reference/runtime.md`
-- **Tooling** — `doctor`, `help`, `plugin install`, `skill install`, `spill gc` → `reference/runtime.md`
+- **Tooling** — `doctor`, `help`, `plugin install`, `plugin uninstall`, `skill install`, `skill uninstall`, `spill gc` → `reference/runtime.md`
 - **Escape hatch** — `py exec` → `reference/runtime.md`
 
 ## Mutation loop

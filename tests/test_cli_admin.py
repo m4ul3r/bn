@@ -60,7 +60,10 @@ def _isolate_omp_skill_destination(monkeypatch, tmp_path):
 
     def checked_main(argv=None):
         install = argv is not None and any(
-            argv[i:i + 2] in (["plugin", "install"], ["skill", "install"])
+            argv[i:i + 2] in (
+                ["plugin", "install"], ["skill", "install"],
+                ["plugin", "uninstall"], ["skill", "uninstall"],
+            )
             for i in range(len(argv) - 1)
         )
         before = _install_disk_snapshot(tmp_path) if install else None
@@ -290,6 +293,363 @@ def test_skill_install_rejects_an_unknown_selection(tmp_path, capsys):
     assert exc.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
     assert not destination.exists()
+
+
+_ALL_BUNDLED = ("bn", "bn-kernel", "bn-re", "bn-vr", "bn-projects")
+
+
+def test_skill_uninstall_removes_every_bn_skill(tmp_path, capsys, bundled_project_skills):
+    destination = tmp_path / "installed"
+    assert bn.cli.main(["skill", "install", "--dest", str(destination)]) == 0
+    assert bn.cli.main(["skill", "install", "projects", "--dest", str(destination)]) == 0
+    capsys.readouterr()
+
+    assert bn.cli.main(["skill", "uninstall", "--dest", str(destination)]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Removed skills:\n")
+    assert all(not (destination / name).exists() and not (destination / name).is_symlink()
+               for name in _ALL_BUNDLED)
+    # The checkout's sources were unlinked, never followed.
+    assert all((bundled_project_skills / name / "SKILL.md").is_file() for name in _ALL_BUNDLED)
+
+    assert bn.cli.main(["skill", "uninstall", "--dest", str(destination)]) == 0
+    assert capsys.readouterr().out == "No installed bn skills found.\n"
+
+
+def test_skill_uninstall_removes_marked_copies(tmp_path, capsys, bundled_project_skills):
+    destination = tmp_path / "installed"
+    assert bn.cli.main(
+        ["skill", "install", "--mode", "copy", "--dest", str(destination)]
+    ) == 0
+    (destination / "bn" / "notes.md").write_text("local edit")
+    capsys.readouterr()
+
+    assert bn.cli.main(
+        ["skill", "uninstall", "--dest", str(destination), "--format", "json"]
+    ) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["removed"] is True
+    assert set(result["removed_destinations"]) == {
+        str(destination / name) for name in ("bn", "bn-kernel", "bn-re", "bn-vr")
+    }
+    assert result["absent_destinations"] == [str(destination / "bn-projects")]
+    assert list(destination.iterdir()) == []
+
+
+def test_skill_uninstall_refuses_an_unmarked_directory_and_changes_nothing(
+    tmp_path, capsys, bundled_project_skills
+):
+    destination = tmp_path / "installed"
+    assert bn.cli.main(["skill", "install", "--dest", str(destination)]) == 0
+    (destination / "bn").unlink()
+    (destination / "bn").mkdir()
+    (destination / "bn" / "SKILL.md").write_text("somebody else's")
+    capsys.readouterr()
+
+    assert bn.cli.main(["skill", "uninstall", "--dest", str(destination)]) == 2
+    err = capsys.readouterr().err
+    assert "Skill uninstall refused; no destinations changed" in err
+    assert str(destination / "bn") in err
+    assert (destination / "bn" / "SKILL.md").read_text() == "somebody else's"
+    assert (destination / "bn-re").is_symlink()
+
+
+def test_skill_uninstall_removes_a_dangling_link(tmp_path, capsys, bundled_project_skills):
+    destination = tmp_path / "installed"
+    destination.mkdir()
+    (destination / "bn").symlink_to(tmp_path / "old-checkout" / "bn")
+
+    assert bn.cli.main(["skill", "uninstall", "--dest", str(destination)]) == 0
+    assert capsys.readouterr().out == f"Removed skills:\n- {destination / 'bn'}\n"
+    assert not (destination / "bn").is_symlink()
+
+
+def test_skill_uninstall_projects_removes_only_projects(tmp_path, bundled_project_skills):
+    destination = tmp_path / "installed"
+    assert bn.cli.main(["skill", "install", "--dest", str(destination)]) == 0
+    assert bn.cli.main(["skill", "install", "projects", "--dest", str(destination)]) == 0
+
+    assert bn.cli.main(["skill", "uninstall", "projects", "--dest", str(destination)]) == 0
+    assert {entry.name for entry in destination.iterdir()} == {
+        "bn", "bn-kernel", "bn-re", "bn-vr"
+    }
+
+
+def test_skill_uninstall_checks_every_known_root(
+    tmp_path, monkeypatch, capsys, bundled_project_skills
+):
+    # A root whose agent home is gone still has its leftover links removed.
+    roots = [tmp_path / name for name in ("claude", "codex", "omp")]
+    for root in roots:
+        root.mkdir()
+        (root / "bn").symlink_to(bundled_project_skills / "bn")
+    monkeypatch.setattr(bn.cli, "claude_skills_dir", lambda: roots[0])
+    monkeypatch.setattr(bn.cli, "codex_skills_dir", lambda: roots[1])
+    monkeypatch.setattr(bn.cli, "omp_skills_dir", lambda: roots[2])
+    monkeypatch.setattr(bn.cli, "codex_home", lambda: tmp_path / "absent-codex")
+
+    assert bn.cli.main(["skill", "uninstall"]) == 0
+    out = capsys.readouterr().out
+    for root in roots:
+        assert f"- {root / 'bn'}\n" in out
+        assert list(root.iterdir()) == []
+
+
+def test_plugin_uninstall(tmp_path, capsys):
+    destination = tmp_path / "bn_agent_bridge"
+    assert bn.cli.main(["plugin", "install", "--dest", str(destination)]) == 0
+    capsys.readouterr()
+
+    assert bn.cli.main(["plugin", "uninstall", "--dest", str(destination)]) == 0
+    assert capsys.readouterr().out == f"Removed plugin: {destination}\n"
+    assert not destination.is_symlink()
+    assert (bn.cli.plugin_source_dir() / "bridge.py").is_file()
+
+    assert bn.cli.main(["plugin", "uninstall", "--dest", str(destination)]) == 0
+    assert capsys.readouterr().out == f"Plugin not installed: {destination}\n"
+
+    destination.mkdir()
+    (destination / "bridge.py").write_text("not ours")
+    assert bn.cli.main(["plugin", "uninstall", "--dest", str(destination)]) == 2
+    assert "Plugin uninstall refused" in capsys.readouterr().err
+    assert (destination / "bridge.py").read_text() == "not ours"
+
+
+def _refuse_as_root():
+    if os.geteuid() == 0:
+        from conftest import refuse_silent_skip
+        refuse_silent_skip("root bypasses the read-only parent this case needs; run as a user")
+
+
+def test_skill_uninstall_refuses_an_unremovable_root_before_removing_anything(
+    tmp_path, monkeypatch, capsys, bundled_project_skills
+):
+    # Review of #1113: the parent of a planned removal was never checked, so a
+    # read-only root failed mid-run after the writable root was already emptied.
+    _refuse_as_root()
+    writable, locked = tmp_path / "writable", tmp_path / "locked"
+    for root in (writable, locked):
+        root.mkdir()
+        (root / "bn").symlink_to(bundled_project_skills / "bn")
+    monkeypatch.setattr(bn.cli, "claude_skills_dir", lambda: writable)
+    monkeypatch.setattr(bn.cli, "codex_skills_dir", lambda: locked)
+    locked.chmod(0o555)
+    try:
+        # The autouse guard asserts the whole disk is unchanged on exit 2.
+        assert bn.cli.main(["skill", "uninstall"]) == 2
+    finally:
+        locked.chmod(0o755)
+    err = capsys.readouterr().err
+    assert "Skill uninstall refused; no destinations changed" in err
+    assert f"- {locked / 'bn'}: {locked} is not writable" in err
+    assert (writable / "bn").is_symlink()
+
+
+def test_plugin_uninstall_refuses_a_copy_under_a_read_only_parent(tmp_path, capsys):
+    # Review of #1113: rmtree emptied the marked copy, then failed to remove
+    # the directory itself, leaving an empty plugin directory behind.
+    _refuse_as_root()
+    parent = tmp_path / "plugins"
+    destination = parent / "bn_agent_bridge"
+    assert bn.cli.main(
+        ["plugin", "install", "--mode", "copy", "--dest", str(destination)]
+    ) == 0
+    capsys.readouterr()
+    parent.chmod(0o555)
+    try:
+        assert bn.cli.main(["plugin", "uninstall", "--dest", str(destination)]) == 2
+    finally:
+        parent.chmod(0o755)
+    err = capsys.readouterr().err
+    assert "Plugin uninstall refused; nothing changed" in err
+    assert (destination / "bridge.py").is_file()
+
+
+@pytest.mark.parametrize("swap", ["gains_a_file", "replaced_by_another_directory", "vanishes"])
+def test_skill_uninstall_revalidates_each_entry_before_removing_it(
+    tmp_path, monkeypatch, bundled_project_skills, swap
+):
+    # Review of #1113: ownership was proved once, then the entry was removed
+    # by path, so an approved empty directory that gained a user's file, or was
+    # swapped for another directory, was rmtree'd anyway. Called directly: the
+    # autouse disk guard would otherwise see this test's own mutation.
+    from bn.commands import admin
+    from bn.transport import BridgeError
+
+    destination = tmp_path / "installed"
+    destination.mkdir()
+    (destination / "bn").symlink_to(bundled_project_skills / "bn")
+    (destination / "bn-re").mkdir()
+    original = admin._remove_planned
+
+    def mutate_then_remove(source, dest, planned):
+        if source.name == "bn-re":
+            if swap == "replaced_by_another_directory":
+                # Another empty directory: still removable by the ownership
+                # rules, but not the entry that was judged (new inode).
+                (destination / "bn-re-new").mkdir()
+                (destination / "bn-re").rmdir()
+                (destination / "bn-re-new").rename(destination / "bn-re")
+            elif swap == "vanishes":
+                (destination / "bn-re").rmdir()
+            else:
+                (destination / "bn-re" / "notes.md").write_text("user data")
+        return original(source, dest, planned)
+
+    monkeypatch.setattr(admin, "_remove_planned", mutate_then_remove)
+    args = bn.cli.build_parser().parse_args(["skill", "uninstall", "--dest", str(destination)])
+    with pytest.raises(BridgeError) as exc:
+        admin._skill_uninstall(args)
+
+    message = str(exc.value)
+    assert message.startswith("Skill uninstall stopped: ")
+    assert str(destination / "bn-re") in message
+    assert message.endswith(f"Already removed:\n- {destination / 'bn'}")
+    if swap == "gains_a_file":
+        assert (destination / "bn-re" / "notes.md").read_text() == "user data"
+    else:
+        assert "it changed after it was checked" in message
+    if swap != "vanishes":
+        assert (destination / "bn-re").is_dir()
+
+
+def test_skill_uninstall_never_reports_an_entry_it_could_not_remove(
+    tmp_path, monkeypatch, bundled_project_skills
+):
+    # Re-review of #1113: a link swapped for a regular file after the final
+    # check was silently skipped by the remover and reported as removed.
+    from bn.commands import admin
+    from bn.transport import BridgeError
+
+    destination = tmp_path / "installed"
+    destination.mkdir()
+    (destination / "bn").symlink_to(bundled_project_skills / "bn")
+    original = admin._remove_install_destination
+
+    def swap_then_remove(path, *, verb):
+        path.unlink()
+        path.write_text("user file")
+        return original(path, verb=verb)
+
+    monkeypatch.setattr(admin, "_remove_install_destination", swap_then_remove)
+    args = bn.cli.build_parser().parse_args(["skill", "uninstall", "--dest", str(destination)])
+    with pytest.raises(BridgeError) as exc:
+        admin._skill_uninstall(args)
+
+    assert "something is still there after removal" in str(exc.value)
+    assert str(exc.value).endswith("Already removed: none")
+    assert (destination / "bn").read_text() == "user file"
+
+
+def test_skill_uninstall_refuses_a_root_it_cannot_search(
+    tmp_path, capsys, bundled_project_skills
+):
+    # Re-review of #1113: Path.exists() masks EACCES, so an unsearchable root
+    # read as "nothing installed" and its links were reported absent.
+    _refuse_as_root()
+    destination = tmp_path / "installed"
+    destination.mkdir()
+    (destination / "bn").symlink_to(bundled_project_skills / "bn")
+    destination.chmod(0)
+    try:
+        assert bn.cli.main(["skill", "uninstall", "--dest", str(destination)]) == 2
+    finally:
+        destination.chmod(0o755)
+    assert f"- {destination / 'bn'}: it could not be inspected" in capsys.readouterr().err
+    assert (destination / "bn").is_symlink()
+
+
+def test_skill_uninstall_dedups_by_entry_identity(
+    tmp_path, monkeypatch, capsys, bundled_project_skills
+):
+    # Re-review of #1113: two spellings of one entry that `_install_path`
+    # cannot unify (a bind mount; simulated by not resolving the parent) were
+    # planned twice, and the second removal stopped as "changed". Hard links
+    # to one symlink in two directories are two entries and both go.
+    from bn.commands import admin
+
+    real, alias, other = tmp_path / "real", tmp_path / "alias", tmp_path / "other"
+    real.mkdir()
+    other.mkdir()
+    alias.symlink_to(real)
+    (real / "bn").symlink_to(bundled_project_skills / "bn")
+    (real / "bn-re").symlink_to(bundled_project_skills / "bn-re")
+    os.link(real / "bn-re", other / "bn-re", follow_symlinks=False)
+    monkeypatch.setattr(admin, "_install_path", lambda dest: dest)
+    monkeypatch.setattr(bn.cli, "claude_skills_dir", lambda: real)
+    monkeypatch.setattr(bn.cli, "codex_skills_dir", lambda: alias)
+    monkeypatch.setattr(bn.cli, "omp_skills_dir", lambda: other)
+
+    assert bn.cli.main(["skill", "uninstall", "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert sorted(result["removed_destinations"]) == sorted(
+        [str(real / "bn"), str(real / "bn-re"), str(other / "bn-re")]
+    )
+    assert list(real.iterdir()) == [] and list(other.iterdir()) == []
+
+
+def test_skill_uninstall_projects_with_a_linked_root_and_no_projects_source(
+    tmp_path, monkeypatch, capsys, bundled_project_skills
+):
+    # Re-review of #1113: with the checkout no longer shipping bn-projects, a
+    # root linked to the checkout named the source's own location, which the
+    # path rules refused -- blocking cleanup of a stale link in another root.
+    import shutil
+
+    shutil.rmtree(bundled_project_skills / "bn-projects")
+    linked_root = tmp_path / "linked-root"
+    linked_root.symlink_to(bundled_project_skills)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "bn-projects").symlink_to(tmp_path / "old-checkout" / "bn-projects")
+    monkeypatch.setattr(bn.cli, "claude_skills_dir", lambda: linked_root)
+    monkeypatch.setattr(bn.cli, "codex_skills_dir", lambda: other)
+
+    assert bn.cli.main(["skill", "uninstall", "projects"]) == 0
+    assert capsys.readouterr().out == f"Removed skills:\n- {other / 'bn-projects'}\n"
+    assert not (other / "bn-projects").is_symlink()
+    assert linked_root.is_symlink()
+
+
+def test_skill_uninstall_leaves_a_root_linked_to_the_source_in_place(
+    tmp_path, monkeypatch, capsys, bundled_project_skills
+):
+    # Review of #1113: install reports a skills root linked to the checkout's
+    # own skills/ as already installed; uninstall refused the whole run on it,
+    # blocking cleanup of the other roots. It is nothing to remove.
+    linked_root = tmp_path / "linked-root"
+    linked_root.symlink_to(bundled_project_skills)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "bn").symlink_to(bundled_project_skills / "bn")
+    monkeypatch.setattr(bn.cli, "claude_skills_dir", lambda: linked_root)
+    monkeypatch.setattr(bn.cli, "codex_skills_dir", lambda: other)
+
+    assert bn.cli.main(["skill", "uninstall"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith(f"Removed skills:\n- {other / 'bn'}\n")
+    assert "Left in place (the install source itself):\n" in out
+    # The entry is judged through the resolved parent: the source's own path.
+    assert f"- {bundled_project_skills / 'bn'}\n" in out
+    assert not (other / "bn").is_symlink()
+    assert all((bundled_project_skills / name / "SKILL.md").is_file() for name in _ALL_BUNDLED)
+    assert linked_root.is_symlink()
+
+    # Only the source-linked root left: nothing removed, and said so plainly.
+    assert bn.cli.main(["skill", "uninstall"]) == 0
+    assert capsys.readouterr().out.startswith(
+        "Nothing removed.\nLeft in place (the install source itself):\n"
+    )
+
+    source = bn.cli.plugin_source_dir()
+    assert bn.cli.main(["plugin", "uninstall", "--dest", str(source)]) == 0
+    assert capsys.readouterr().out == (
+        f"Plugin left in place: {source} is the install source itself.\n"
+    )
+    assert bn.cli.main(["plugin", "uninstall", "--dest", str(source), "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["removed"] is False and result["install_source"] is True
+    assert (source / "bridge.py").is_file()
 
 
 @pytest.mark.parametrize(

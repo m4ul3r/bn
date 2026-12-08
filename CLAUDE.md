@@ -13,6 +13,8 @@ uv tool install -e .          # Install CLI on PATH
 bn plugin install              # Symlink bridge into BN plugins dir
 bn skill install               # Install ordinary skills into ~/.claude/skills/ and other existing agent homes; excludes bn-projects
 bn skill install projects      # Explicit opt-in: install only bn-projects (native project support required)
+bn skill uninstall             # Remove installed bn skills (bn-projects included) from every known root; `projects` = only bn-projects
+bn plugin uninstall            # Remove the installed bridge plugin link/marked copy
 
 uv run bn --help               # Run CLI from repo without installing
 ```
@@ -64,7 +66,7 @@ The bridge runs either as a **GUI plugin** (auto-starts when BN loads) or as a *
 
 `cli.py` is the entry point and shared infrastructure only — argparse plumbing, the `@command` decorator + `_COMMANDS` registry, target/instance resolution, the `_call` request wrapper, and `main()`. It does **not** define command handlers or text rendering anymore.
 
-- `commands/` — handler modules grouped by concern: `binary.py` (load/close/save/refresh/target info), `function.py` (list/search/info/decompile/il/disasm/xrefs/callsites), `types.py`, `mutation.py`, `cpp_class.py` (`class list/show`), `dataflow.py` (`dataflow defuse/callgraph/values` and the `taint forward/backward/models` surface), `tags.py` (`tag list/get/add/remove`, `tag types`, `tag type create/remove`), `misc.py` (strings/imports/sections/bundle/py exec/batch), `admin.py` (doctor/plugin/skill install/session/instance/target pins), `project.py` (project init/open/attach/info/files/libs/load/import/export/delete/link/close and finding add/update/review/show/check/history/list/context/types), `spill.py` (`spill gc`). Importing the package via `commands/__init__.py` triggers `@command` decorators that populate `_COMMANDS`. Registering the same command path twice raises at import time.
+- `commands/` — handler modules grouped by concern: `binary.py` (load/close/save/refresh/target info), `function.py` (list/search/info/decompile/il/disasm/xrefs/callsites), `types.py`, `mutation.py`, `cpp_class.py` (`class list/show`), `dataflow.py` (`dataflow defuse/callgraph/values` and the `taint forward/backward/models` surface), `tags.py` (`tag list/get/add/remove`, `tag types`, `tag type create/remove`), `misc.py` (strings/imports/sections/bundle/py exec/batch), `admin.py` (doctor/plugin/skill install/uninstall/session/instance/target pins), `project.py` (project init/open/attach/info/files/libs/load/import/export/delete/link/close and finding add/update/review/show/check/history/list/context/types), `spill.py` (`spill gc`). Importing the package via `commands/__init__.py` triggers `@command` decorators that populate `_COMMANDS`. Registering the same command path twice raises at import time.
 - `formatters.py` — all text-mode rendering (`_render_*`, `_format_operation_result`). Add new text output here, not in `cli.py`.
 - `transport.py` — socket I/O, bridge discovery, multi-instance registry, auto-spawn.
 - `client.py` — the public `Client` surface (`request`, and `collect`, the page-aggregation loop that walks `{items, has_more}` and validates each page so a stale bridge cannot silently duplicate rows) for non-CLI consumers such as the `bn-kernel` backend.

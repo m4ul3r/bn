@@ -16,13 +16,14 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NamedTuple, NoReturn
 
 from .. import cli
 from ..cli import arg, command
@@ -35,11 +36,13 @@ from ..formatters import (
     _render_instance_use_text,
     _render_pin_clear_text,
     _render_plugin_install_text,
+    _render_plugin_uninstall_text,
     _render_session_list_text,
     _render_session_start_text,
     _render_session_status_text,
     _render_session_stop_text,
     _render_skill_install_text,
+    _render_skill_uninstall_text,
     _render_target_list_text,
     _render_target_use_text,
 )
@@ -391,6 +394,32 @@ def _plugin_install(args: argparse.Namespace) -> int:
     return 0
 
 
+@command("plugin", "uninstall", help="Remove the installed GUI plugin", fmt="text",
+         args=[arg("--dest", type=Path, help="Custom install destination to remove")])
+def _plugin_uninstall(args: argparse.Namespace) -> int:
+    source = cli.plugin_source_dir()
+    dest = args.dest or cli.plugin_install_dir()
+    try:
+        planned = _plan_uninstall(source, dest)
+    except BridgeError as exc:
+        raise BridgeError(f"Plugin uninstall refused; nothing changed:\n- {exc}") from None
+    if planned.action == "remove":
+        try:
+            _remove_planned(source, dest, planned)
+        except BridgeError as exc:
+            raise BridgeError(f"Plugin uninstall stopped: {exc}") from None
+    result: dict[str, Any] = {
+        "removed": planned.action == "remove",
+        "install_source": planned.action == "source",
+        "source": str(source),
+        "destination": str(planned.path),
+    }
+    cli._emit_result(
+        args, result, text_renderer=_render_plugin_uninstall_text, stem="plugin-uninstall"
+    )
+    return 0
+
+
 # Bytecode an install never writes, but that importing the installed plugin or
 # skill in place leaves behind. `copytree` refuses to copy it, and `--force`
 # tolerates it in a destination it is replacing -- but it is never evidence of
@@ -664,14 +693,14 @@ def _unusable_parent_reason(dest: Path) -> str | None:
     return None
 
 
-def _remove_install_destination(dest: Path) -> None:
+def _remove_install_destination(dest: Path, *, verb: str) -> None:
     try:
         if dest.is_symlink():
             dest.unlink()
         elif dest.is_dir():
             shutil.rmtree(dest)
     except OSError as exc:
-        raise BridgeError(f"Cannot replace {dest}: {exc}") from exc
+        raise BridgeError(f"Cannot {verb} {dest}: {exc}") from exc
 
 
 def _install_tree(source: Path, dest: Path, *, mode: str, force: bool) -> None:
@@ -697,10 +726,10 @@ def _install_tree(source: Path, dest: Path, *, mode: str, force: bool) -> None:
                 shutil.copytree(
                     source, prepared, dirs_exist_ok=True, ignore=_IGNORED_INSTALL_ENTRIES
                 )
-                _remove_install_destination(dest)
+                _remove_install_destination(dest, verb="replace")
                 prepared.replace(dest)
         else:
-            _remove_install_destination(dest)
+            _remove_install_destination(dest, verb="replace")
             os.symlink(source, dest, target_is_directory=True)
     except OSError as exc:
         raise BridgeError(f"Cannot install into {dest}: {exc}") from exc
@@ -812,6 +841,95 @@ def _plan_install(
                    "Fix the permissions, or move it aside by hand, and re-run.")
             )
     return dest
+
+
+class _UninstallPlan(NamedTuple):
+    """What an uninstall does at `path` (already `_install_path`'d): `remove`
+    it, nothing because it is `absent`, or nothing because it is the install
+    `source` itself. `identity` names the directory entry planned for removal
+    -- `(parent st_dev, parent st_ino, name, entry st_dev, entry st_ino)` --
+    so the removal can prove it still acts on the entry judged, and two
+    spellings of one entry (a bind mount `_install_path` cannot see through)
+    are one removal, while hard links in different directories stay two."""
+
+    path: Path
+    action: str
+    identity: tuple[int, int, str, int, int] | None = None
+
+
+def _plan_uninstall(source: Path, dest: Path) -> _UninstallPlan:
+    """What an uninstall of `source` at `dest` does, or a refusal raised.
+
+    The same ownership rules as a forced install: any symlink (this checkout's,
+    an older one's, or dangling) is unlinked, never followed; an empty
+    directory or a copy carrying this artifact's marker is removed; anything
+    else may be somebody else's and is refused. Only `source.name` is
+    consulted for the marker, so a source missing from this checkout is fine.
+    The source's own location (reached through a linked root, or named
+    directly) is never removed: left in place when it exists, as install
+    reports it already installed, and absent when the checkout no longer ships
+    it. Removal feasibility is part of the plan -- the entry's contents AND
+    its parent -- so a refused run never starts removing. An entry that cannot
+    be inspected (an unsearchable root) is refused, never taken as absent.
+    """
+    path = _install_path(dest)
+    if _is_install_source(source, path):
+        return _UninstallPlan(path, "source")
+    if path == source.resolve():
+        return _UninstallPlan(path, "absent")
+    forbidden = _never_an_install_destination(path, source)
+    if forbidden is not None:
+        raise BridgeError(f"{path}: {forbidden}; never an install destination.")
+    try:
+        entry = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return _UninstallPlan(path, "absent")
+    except OSError as exc:
+        raise BridgeError(f"{path}: it could not be inspected ({exc}).") from None
+    if not stat.S_ISLNK(entry.st_mode):
+        reason = _force_refusal_reason(path, source)
+        if reason is not None:
+            raise BridgeError(
+                f"{path}: {reason}. Only a link, an empty directory, or a "
+                "marked copy is removed; move it aside by hand."
+            )
+        try:
+            blocker = _removal_blocker(path)
+        except OSError as exc:
+            blocker = f"it could not be read ({exc})"
+        if blocker is not None:
+            raise BridgeError(f"{path}: {blocker}.")
+    unusable = _unusable_parent_reason(path)
+    if unusable is not None:
+        raise BridgeError(f"{path}: {unusable}.")
+    try:
+        parent = path.parent.stat()
+    except OSError as exc:
+        raise BridgeError(f"{path}: its parent could not be inspected ({exc}).") from None
+    return _UninstallPlan(
+        path, "remove",
+        (parent.st_dev, parent.st_ino, path.name, entry.st_dev, entry.st_ino),
+    )
+
+
+def _remove_planned(source: Path, dest: Path, planned: _UninstallPlan) -> None:
+    """Remove `planned.path` only if a fresh plan still agrees: the same entry
+    (same parent directory, name and inode) still proves ownership, and
+    confirm it is gone afterwards. Narrows, but cannot close, the window
+    between check and act."""
+    if planned.action != "remove":
+        raise ValueError(f"not a planned removal: {planned!r}")
+    current = _plan_uninstall(source, dest)
+    if current != planned:
+        raise BridgeError(
+            f"{planned.path}: it changed after it was checked; re-run the command."
+        )
+    _remove_install_destination(planned.path, verb="remove")
+    if planned.path.exists() or planned.path.is_symlink():
+        raise BridgeError(
+            f"{planned.path}: something is still there after removal (it is no "
+            "longer a link or a directory); re-run the command."
+        )
 
 
 def _plan_forced_installs(
@@ -996,6 +1114,74 @@ def _skill_install(args: argparse.Namespace) -> int:
         return 2
     cli._emit_result(args, result, text_renderer=_render_skill_install_text, stem="skill-install")
     return 1 if not_updated_destinations else 0
+
+
+@command("skill", "uninstall", help="Remove installed bn agent skills", fmt="text",
+         args=[
+             arg("selection", nargs="?", choices=["projects"],
+                 help="Remove only the optional projects skill"),
+             arg("--dest", type=Path, help="Custom install destination to remove from"),
+         ])
+def _skill_uninstall(args: argparse.Namespace) -> int:
+    skills_root = cli.skills_source_dir()
+    if args.selection == "projects":
+        sources = [skills_root / "bn-projects"]
+    else:
+        sources = [
+            source for source in sorted(skills_root.iterdir())
+            if source.is_dir() and (source / "SKILL.md").exists()
+        ]
+    # Every known root, not only those whose agent home still exists: a home
+    # removed after install must not hide a leftover link.
+    roots = (
+        [args.dest] if args.dest is not None
+        else [cli.claude_skills_dir(), cli.codex_skills_dir(), cli.omp_skills_dir()]
+    )
+    refusals: list[str] = []
+    removals: list[tuple[Path, Path, _UninstallPlan]] = []
+    absent: list[str] = []
+    install_sources: list[str] = []
+    for source in sources:
+        for root in roots:
+            dest = root / source.name
+            try:
+                planned = _plan_uninstall(source, dest)
+            except BridgeError as exc:
+                refusals.append(str(exc))
+                continue
+            if planned.action == "remove":
+                if not any(queued.identity == planned.identity for _, _, queued in removals):
+                    removals.append((source, dest, planned))
+                continue
+            listed = install_sources if planned.action == "source" else absent
+            if str(planned.path) not in listed:
+                listed.append(str(planned.path))
+    if refusals:
+        raise BridgeError(
+            "Skill uninstall refused; no destinations changed:\n"
+            + "\n".join(f"- {reason}" for reason in refusals)
+        )
+    removed: list[str] = []
+    for source, dest, planned in removals:
+        try:
+            _remove_planned(source, dest, planned)
+        except BridgeError as exc:
+            already = "".join(f"\n- {path}" for path in removed) or " none"
+            raise BridgeError(
+                f"Skill uninstall stopped: {exc}\nAlready removed:{already}"
+            ) from None
+        removed.append(str(planned.path))
+    result = {
+        "removed": bool(removed),
+        "removed_destinations": removed,
+        "absent_destinations": absent,
+        "install_source_destinations": install_sources,
+        "skills": [source.name for source in sources],
+    }
+    cli._emit_result(
+        args, result, text_renderer=_render_skill_uninstall_text, stem="skill-uninstall"
+    )
+    return 0
 
 
 def _forced_install_args(args: argparse.Namespace, *command: str) -> list[str]:
