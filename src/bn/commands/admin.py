@@ -16,6 +16,7 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import threading
@@ -403,7 +404,10 @@ def _plugin_uninstall(args: argparse.Namespace) -> int:
     except BridgeError as exc:
         raise BridgeError(f"Plugin uninstall refused; nothing changed:\n- {exc}") from None
     if planned.action == "remove":
-        _remove_planned(source, dest, planned)
+        try:
+            _remove_planned(source, dest, planned)
+        except BridgeError as exc:
+            raise BridgeError(f"Plugin uninstall stopped: {exc}") from None
     result: dict[str, Any] = {
         "removed": planned.action == "remove",
         "install_source": planned.action == "source",
@@ -842,12 +846,15 @@ def _plan_install(
 class _UninstallPlan(NamedTuple):
     """What an uninstall does at `path` (already `_install_path`'d): `remove`
     it, nothing because it is `absent`, or nothing because it is the install
-    `source` itself. `identity` is the `(st_dev, st_ino)` of an entry planned
-    for removal, so the removal can prove it still acts on the entry judged."""
+    `source` itself. `identity` names the directory entry planned for removal
+    -- `(parent st_dev, parent st_ino, name, entry st_dev, entry st_ino)` --
+    so the removal can prove it still acts on the entry judged, and two
+    spellings of one entry (a bind mount `_install_path` cannot see through)
+    are one removal, while hard links in different directories stay two."""
 
     path: Path
     action: str
-    identity: tuple[int, int] | None = None
+    identity: tuple[int, int, str, int, int] | None = None
 
 
 def _plan_uninstall(source: Path, dest: Path) -> _UninstallPlan:
@@ -858,50 +865,71 @@ def _plan_uninstall(source: Path, dest: Path) -> _UninstallPlan:
     directory or a copy carrying this artifact's marker is removed; anything
     else may be somebody else's and is refused. Only `source.name` is
     consulted for the marker, so a source missing from this checkout is fine.
-    The source itself, reached through a linked root, is left in place, as
-    install reports it already installed. Removal feasibility is part of the
-    plan -- the entry's contents AND its parent -- so a refused run never
-    starts removing.
+    The source's own location (reached through a linked root, or named
+    directly) is never removed: left in place when it exists, as install
+    reports it already installed, and absent when the checkout no longer ships
+    it. Removal feasibility is part of the plan -- the entry's contents AND
+    its parent -- so a refused run never starts removing. An entry that cannot
+    be inspected (an unsearchable root) is refused, never taken as absent.
     """
     path = _install_path(dest)
     if _is_install_source(source, path):
         return _UninstallPlan(path, "source")
+    if path == source.resolve():
+        return _UninstallPlan(path, "absent")
     forbidden = _never_an_install_destination(path, source)
     if forbidden is not None:
-        raise BridgeError(f"Refusing to uninstall {path}: {forbidden}.")
-    if not path.exists() and not path.is_symlink():
+        raise BridgeError(f"{path}: {forbidden}; never an install destination.")
+    try:
+        entry = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
         return _UninstallPlan(path, "absent")
-    if not path.is_symlink():
+    except OSError as exc:
+        raise BridgeError(f"{path}: it could not be inspected ({exc}).") from None
+    if not stat.S_ISLNK(entry.st_mode):
         reason = _force_refusal_reason(path, source)
         if reason is not None:
             raise BridgeError(
-                f"Refusing to remove {path}: {reason}. Only a link, an empty "
-                "directory, or a marked copy is removed; move it aside by hand."
+                f"{path}: {reason}. Only a link, an empty directory, or a "
+                "marked copy is removed; move it aside by hand."
             )
         try:
             blocker = _removal_blocker(path)
         except OSError as exc:
             blocker = f"it could not be read ({exc})"
         if blocker is not None:
-            raise BridgeError(f"Cannot remove {path}: {blocker}.")
+            raise BridgeError(f"{path}: {blocker}.")
     unusable = _unusable_parent_reason(path)
     if unusable is not None:
-        raise BridgeError(f"Cannot remove {path}: {unusable}.")
-    stat = path.lstat()
-    return _UninstallPlan(path, "remove", (stat.st_dev, stat.st_ino))
+        raise BridgeError(f"{path}: {unusable}.")
+    try:
+        parent = path.parent.stat()
+    except OSError as exc:
+        raise BridgeError(f"{path}: its parent could not be inspected ({exc}).") from None
+    return _UninstallPlan(
+        path, "remove",
+        (parent.st_dev, parent.st_ino, path.name, entry.st_dev, entry.st_ino),
+    )
 
 
 def _remove_planned(source: Path, dest: Path, planned: _UninstallPlan) -> None:
     """Remove `planned.path` only if a fresh plan still agrees: the same entry
-    (same path through the same resolved parent, same inode) still proves
-    ownership. Narrows, but cannot close, the window between check and act."""
+    (same parent directory, name and inode) still proves ownership, and
+    confirm it is gone afterwards. Narrows, but cannot close, the window
+    between check and act."""
+    if planned.action != "remove":
+        raise ValueError(f"not a planned removal: {planned!r}")
     current = _plan_uninstall(source, dest)
     if current != planned:
         raise BridgeError(
-            f"Cannot remove {planned.path}: it changed after it was checked; "
-            "re-run the command."
+            f"{planned.path}: it changed after it was checked; re-run the command."
         )
     _remove_install_destination(planned.path, verb="remove")
+    if planned.path.exists() or planned.path.is_symlink():
+        raise BridgeError(
+            f"{planned.path}: something is still there after removal (it is no "
+            "longer a link or a directory); re-run the command."
+        )
 
 
 def _plan_forced_installs(
@@ -1122,7 +1150,7 @@ def _skill_uninstall(args: argparse.Namespace) -> int:
                 refusals.append(str(exc))
                 continue
             if planned.action == "remove":
-                if not any(queued.path == planned.path for _, _, queued in removals):
+                if not any(queued.identity == planned.identity for _, _, queued in removals):
                     removals.append((source, dest, planned))
                 continue
             listed = install_sources if planned.action == "source" else absent
