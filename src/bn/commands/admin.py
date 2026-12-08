@@ -22,7 +22,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NamedTuple, NoReturn
 
 from .. import cli
 from ..cli import arg, command
@@ -399,15 +399,16 @@ def _plugin_uninstall(args: argparse.Namespace) -> int:
     source = cli.plugin_source_dir()
     dest = args.dest or cli.plugin_install_dir()
     try:
-        path = _plan_uninstall(source, dest)
+        planned = _plan_uninstall(source, dest)
     except BridgeError as exc:
-        raise BridgeError(f"Plugin uninstall refused: {exc}") from None
-    if path is not None:
-        _remove_install_destination(path, verb="remove")
+        raise BridgeError(f"Plugin uninstall refused; nothing changed:\n- {exc}") from None
+    if planned.action == "remove":
+        _remove_planned(source, dest, planned)
     result: dict[str, Any] = {
-        "removed": path is not None,
+        "removed": planned.action == "remove",
+        "install_source": planned.action == "source",
         "source": str(source),
-        "destination": str(path if path is not None else _install_path(dest)),
+        "destination": str(planned.path),
     }
     cli._emit_result(
         args, result, text_renderer=_render_plugin_uninstall_text, stem="plugin-uninstall"
@@ -838,42 +839,69 @@ def _plan_install(
     return dest
 
 
-def _plan_uninstall(source: Path, dest: Path) -> Path | None:
-    """The entry an uninstall of `source` at `dest` removes, None when nothing
-    is there, or a refusal raised.
+class _UninstallPlan(NamedTuple):
+    """What an uninstall does at `path` (already `_install_path`'d): `remove`
+    it, nothing because it is `absent`, or nothing because it is the install
+    `source` itself. `identity` is the `(st_dev, st_ino)` of an entry planned
+    for removal, so the removal can prove it still acts on the entry judged."""
+
+    path: Path
+    action: str
+    identity: tuple[int, int] | None = None
+
+
+def _plan_uninstall(source: Path, dest: Path) -> _UninstallPlan:
+    """What an uninstall of `source` at `dest` does, or a refusal raised.
 
     The same ownership rules as a forced install: any symlink (this checkout's,
     an older one's, or dangling) is unlinked, never followed; an empty
     directory or a copy carrying this artifact's marker is removed; anything
     else may be somebody else's and is refused. Only `source.name` is
     consulted for the marker, so a source missing from this checkout is fine.
+    The source itself, reached through a linked root, is left in place, as
+    install reports it already installed. Removal feasibility is part of the
+    plan -- the entry's contents AND its parent -- so a refused run never
+    starts removing.
     """
     path = _install_path(dest)
     if _is_install_source(source, path):
-        raise BridgeError(
-            f"Refusing to uninstall {path}: it is the install source {source} "
-            "itself, reached through a linked root. Unlink that root by hand."
-        )
+        return _UninstallPlan(path, "source")
     forbidden = _never_an_install_destination(path, source)
     if forbidden is not None:
         raise BridgeError(f"Refusing to uninstall {path}: {forbidden}.")
     if not path.exists() and not path.is_symlink():
-        return None
-    if path.is_symlink():
-        return path
-    reason = _force_refusal_reason(path, source)
-    if reason is not None:
+        return _UninstallPlan(path, "absent")
+    if not path.is_symlink():
+        reason = _force_refusal_reason(path, source)
+        if reason is not None:
+            raise BridgeError(
+                f"Refusing to remove {path}: {reason}. Only a link, an empty "
+                "directory, or a marked copy is removed; move it aside by hand."
+            )
+        try:
+            blocker = _removal_blocker(path)
+        except OSError as exc:
+            blocker = f"it could not be read ({exc})"
+        if blocker is not None:
+            raise BridgeError(f"Cannot remove {path}: {blocker}.")
+    unusable = _unusable_parent_reason(path)
+    if unusable is not None:
+        raise BridgeError(f"Cannot remove {path}: {unusable}.")
+    stat = path.lstat()
+    return _UninstallPlan(path, "remove", (stat.st_dev, stat.st_ino))
+
+
+def _remove_planned(source: Path, dest: Path, planned: _UninstallPlan) -> None:
+    """Remove `planned.path` only if a fresh plan still agrees: the same entry
+    (same path through the same resolved parent, same inode) still proves
+    ownership. Narrows, but cannot close, the window between check and act."""
+    current = _plan_uninstall(source, dest)
+    if current != planned:
         raise BridgeError(
-            f"Refusing to remove {path}: {reason}. Only a link, an empty "
-            "directory, or a marked copy is removed; move it aside by hand."
+            f"Cannot remove {planned.path}: it changed after it was checked; "
+            "re-run the command."
         )
-    try:
-        blocker = _removal_blocker(path)
-    except OSError as exc:
-        blocker = f"it could not be read ({exc})"
-    if blocker is not None:
-        raise BridgeError(f"Cannot remove {path}: {blocker}.")
-    return path
+    _remove_install_destination(planned.path, verb="remove")
 
 
 def _plan_forced_installs(
@@ -1082,33 +1110,44 @@ def _skill_uninstall(args: argparse.Namespace) -> int:
         else [cli.claude_skills_dir(), cli.codex_skills_dir(), cli.omp_skills_dir()]
     )
     refusals: list[str] = []
-    removals: list[Path] = []
+    removals: list[tuple[Path, Path, _UninstallPlan]] = []
     absent: list[str] = []
+    install_sources: list[str] = []
     for source in sources:
         for root in roots:
             dest = root / source.name
             try:
-                path = _plan_uninstall(source, dest)
+                planned = _plan_uninstall(source, dest)
             except BridgeError as exc:
                 refusals.append(str(exc))
                 continue
-            if path is None:
-                missing = str(_install_path(dest))
-                if missing not in absent:
-                    absent.append(missing)
-            elif path not in removals:
-                removals.append(path)
+            if planned.action == "remove":
+                if not any(queued.path == planned.path for _, _, queued in removals):
+                    removals.append((source, dest, planned))
+                continue
+            listed = install_sources if planned.action == "source" else absent
+            if str(planned.path) not in listed:
+                listed.append(str(planned.path))
     if refusals:
         raise BridgeError(
             "Skill uninstall refused; no destinations changed:\n"
             + "\n".join(f"- {reason}" for reason in refusals)
         )
-    for path in removals:
-        _remove_install_destination(path, verb="remove")
+    removed: list[str] = []
+    for source, dest, planned in removals:
+        try:
+            _remove_planned(source, dest, planned)
+        except BridgeError as exc:
+            already = "".join(f"\n- {path}" for path in removed) or " none"
+            raise BridgeError(
+                f"Skill uninstall stopped: {exc}\nAlready removed:{already}"
+            ) from None
+        removed.append(str(planned.path))
     result = {
-        "removed": bool(removals),
-        "removed_destinations": [str(path) for path in removals],
+        "removed": bool(removed),
+        "removed_destinations": removed,
         "absent_destinations": absent,
+        "install_source_destinations": install_sources,
         "skills": [source.name for source in sources],
     }
     cli._emit_result(

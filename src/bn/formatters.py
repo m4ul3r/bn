@@ -8954,6 +8954,9 @@ def _render_plugin_uninstall_text(value: Any) -> str:
         return _render_fallback_text(value)
     if value.get("removed"):
         return f"Removed plugin: {value.get('destination')}\n"
+    if value.get("install_source"):
+        return (f"Plugin left in place: {value.get('destination')} is the "
+                "install source itself, reached through a linked directory.\n")
     return f"Plugin not installed: {value.get('destination')}\n"
 
 
@@ -8962,9 +8965,13 @@ def _render_skill_uninstall_text(value: Any) -> str:
     if not isinstance(value, dict):
         return _render_fallback_text(value)
     removed = _field_list(value, "removed_destinations")
-    if removed:
-        return "Removed skills:\n" + "".join(f"- {dest}\n" for dest in removed)
-    return "No installed bn skills found.\n"
+    sources = _field_list(value, "install_source_destinations")
+    text = ("Removed skills:\n" + "".join(f"- {dest}\n" for dest in removed)
+            if removed else "No installed bn skills found.\n")
+    if sources:
+        text += ("Left in place (the install source itself, reached through a "
+                 "linked skills root):\n" + "".join(f"- {dest}\n" for dest in sources))
+    return text
 
 
 def _force_rerun_line(force_args: list[Any], *, what: str = "them") -> str:
