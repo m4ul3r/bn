@@ -227,8 +227,8 @@ def test_skill_install_copy_mode(tmp_path):
     assert rc == 0
     assert (destination / "bn" / "SKILL.md").exists()
     assert (destination / "bn" / "agents" / "openai.yaml").exists()
-    assert not (destination / "bn-re").exists()
-    assert not (destination / "bn-vr").exists()
+    assert not (destination / "bn-re").exists() and not (destination / "bn-re").is_symlink()
+    assert not (destination / "bn-vr").exists() and not (destination / "bn-vr").is_symlink()
     assert (destination / "bn-kernel" / "SKILL.md").exists()
     assert not (destination / "bn-projects").exists()
 
