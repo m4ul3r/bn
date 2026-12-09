@@ -60,10 +60,10 @@ def build_id_for_file(path: Path) -> str | None:
 
 def build_id_for_package(directory: Path) -> str | None:
     """Combined fingerprint of a bridge package: the sha256 of every ``*.py``
-    source plus the model DB (``*.json``) in *directory*, hashed in sorted order
+    source plus every ``*.json`` in *directory*, hashed in sorted order
     (name + bytes). The single-file :func:`build_id_for_file` on ``bridge.py``
     misses edits to sibling modules, so a live session running an edited
-    ``taint_engine.py`` looked fresh; this whole-package hash lets ``doctor`` flag
+    ``mutation_engine.py`` looked fresh; this whole-package hash lets ``doctor`` flag
     a stale *engine* (#161). Install ownership metadata is excluded.
     Returns None if the directory can't be read."""
     try:

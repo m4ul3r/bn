@@ -57,7 +57,6 @@ REQUIRED_INDEX_GROUPS = {
     "capabilities": ("Discover",),
     "dataflow": ("Dataflow",),
     "exports": ("Read",),
-    "taint": ("Dataflow",),
     "tag": ("Read", "Mutate"),
     "go": ("Read", "Mutate"),
 }
@@ -67,7 +66,7 @@ REQUIRED_INDEX_GROUPS = {
 # in the index unless it is named here, so a new command is a documentation
 # failure until someone classifies it. The previous cut listed the six groups
 # the bug report happened to name, which is fail-OPEN -- deleting the index
-# entries for `evidence`, `trace` and `class` left every doc test green.
+# entries for `evidence` and `class` left every doc test green.
 #
 # Each name is asserted live, so an exemption cannot outlive a rename -- and
 # each group's REASON is asserted too, not merely written down. Round 8 found a
@@ -332,10 +331,9 @@ def _index_lines_by_group() -> dict[str, str]:
 
 def test_skill_command_index_names_every_required_group(command_groups):
     """#627: `skills/bn/SKILL.md` is the first thing an agent reads, and its
-    Command index silently omitted `tag`, `taint`, `dataflow`, `exports`, `go`
-    and `capabilities` -- so an agent told to bookmark findings and run
-    source->sink analysis never reached `bn tag add --type Bookmarks` or
-    `bn taint forward`.
+    Command index silently omitted `tag`, `dataflow`, `exports`, `go`
+    and `capabilities` -- so an agent told to bookmark findings never reached
+    `bn tag add --type Bookmarks`.
 
     This half is PLACEMENT: a read-side entry deleted while the mutate-side one
     remains is still a group an agent cannot find where it looks. Decided from
@@ -362,7 +360,7 @@ def test_skill_command_index_advertises_every_registered_command(skill, command_
     """...and this half is POPULATION, derived from the registry rather than from
     the names one bug report happened to list.
 
-    Requiring only those six names is fail-open: `evidence`, `trace`, `class`,
+    Requiring only those six names is fail-open: `evidence`, `class`,
     `struct show` and `struct field set/rename/delete` were all deleted from the
     index with every doc test green. So every registered command path must be
     advertised unless it is declared exempt, and a new command is a
@@ -1234,7 +1232,7 @@ def test_reading_reference_documents_hex_string_addresses():
 
 def test_reading_reference_binds_the_absence_claim_to_the_cap_flag_the_cli_prints():
     """The reference taught absence from a CAPPED page: "`items: []` + `total: 0`
-    means clean -- nothing found", qualified only for the taint shapes. An
+    means clean -- nothing found". An
     `xrefs` page on an import can be empty AND `truncated: true` with a
     `scan_note` (the budgeted LLIL caller scan), so the flat rule teaches the
     exact error the CLI's own text output refuses.

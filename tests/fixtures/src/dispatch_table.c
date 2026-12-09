@@ -3,10 +3,7 @@
  * A C-style const function-pointer dispatch table: `table[cmd](buf, n)` with a
  * bounded index into a `static const` array in .rodata. Built non-PIE, this is
  * the shape Binary Ninja's value-set CAN pin (LookupTableValue), unlike a C++
- * vtable (relocation-filled) or a data-indexed table (symbolic index). It is the
- * real-BN regression fixture for value-set indirect-source anchoring (#282):
- * `taint forward --source arg:h_copy:1` must anchor at the indirect call via
- * value-set and propagate the attacker length into h_copy's copy sink.
+ * vtable (relocation-filled) or a data-indexed table (symbolic index).
  * Analyzed only; never executed on input.
  */
 #include <string.h>

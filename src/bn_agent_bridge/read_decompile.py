@@ -18,15 +18,14 @@ Outbound calls resolve through:
     ``_il_function_for``, ``_il_op_name``, ``_ssa_var_entry``,
     ``_resolve_ssa_variable``, ``_serialize_pvs``, ``_pvs_determined``);
   * ``vars`` -- variable discovery (``_list_locals``, ``_find_variable_selector``);
-  * ``taint_engine`` -- call-target / function resolution used by the dataflow
-    ops (imported as the SAME ``from . import taint_engine as _taint`` alias the
-    bridge uses);
+  * ``il_walk`` -- call-target / function resolution used by the dataflow
+    ops;
   * ``call_arity`` -- the call-arity findings and register-value walk it
     shares with ``read_listing``'s callsite rows;
   * ``_shared`` -- module-free helpers (``_parse_address``, ``OperationFailure``).
 
 Import direction is one-way: this module imports ``il_format``, ``call_arity``,
-``vars``, ``taint_engine``, ``read_types``, ``read_listing`` and ``_shared``
+``vars``, ``il_walk``, ``read_types``, ``read_listing`` and ``_shared``
 (plus stdlib + binaryninja).
 It NEVER imports ``bridge`` or ``seam`` -- those import THIS module one-way.
 """
@@ -53,7 +52,7 @@ from .call_arity import (
 )
 from . import read_types
 from . import read_xrefs
-from . import taint_engine as _taint
+from . import il_walk
 from . import vars as vars_mod
 from ._shared import (  # noqa: F401
     OperationFailure,
@@ -163,7 +162,7 @@ def _annotate_containment(ctx, result, identifier, func) -> None:
     containing function rather than an exact start (#193 Part 4).
 
     No-op for an exact start or a name; otherwise adds ``resolved_from`` so an
-    agent feeding a taint/trace sink address knows the hit was mid-function.
+    agent feeding an instruction address knows the hit was mid-function.
     """
     meta = ctx._containment_meta(identifier, func)
     if meta:
@@ -428,7 +427,7 @@ def _untyped_pointer_accesses(func: Any) -> list[tuple[int, Any, set[tuple[int, 
     is exempt.
     """
     parameters = {
-        _taint.var_key(var): (index, var)
+        il_walk.var_key(var): (index, var)
         for index, var in enumerate(getattr(func, "parameter_vars", ()))
         if _enum_name(getattr(var.type, "type_class", None)) == "PointerTypeClass"
         and _enum_name(getattr(var.type.target, "type_class", None)) == "VoidTypeClass"
@@ -446,13 +445,13 @@ def _untyped_pointer_accesses(func: Any) -> list[tuple[int, Any, set[tuple[int, 
     accounted: set[int] = set()
 
     def incoming(node: Any) -> tuple | None:
-        if _taint.op_name(node) != "MLIL_VAR_SSA" or node.src.version != 0:
+        if il_walk.op_name(node) != "MLIL_VAR_SSA" or node.src.version != 0:
             return None
-        key = _taint.var_key(node.src)
+        key = il_walk.var_key(node.src)
         return key if key in parameters else None
 
     def collect(ins: Any) -> None:
-        op = _taint.op_name(ins)
+        op = il_walk.op_name(ins)
         if op == "MLIL_VAR_SSA":
             key = incoming(ins)
             if key is not None:
@@ -460,14 +459,14 @@ def _untyped_pointer_accesses(func: Any) -> list[tuple[int, Any, set[tuple[int, 
             return
         if op == "MLIL_VAR_PHI":
             unsupported.update(
-                _taint.var_key(src) for src in ins.src
-                if src.version == 0 and _taint.var_key(src) in parameters)
+                il_walk.var_key(src) for src in ins.src
+                if src.version == 0 and il_walk.var_key(src) in parameters)
             return
         if op in {
             "MLIL_VAR_SSA_FIELD", "MLIL_VAR_ALIASED", "MLIL_VAR_ALIASED_FIELD",
             "MLIL_ADDRESS_OF", "MLIL_ADDRESS_OF_FIELD",
         }:
-            key = _taint.var_key(ins.src)
+            key = il_walk.var_key(ins.src)
             if key in parameters:
                 unsupported.add(key)
             return
@@ -482,16 +481,16 @@ def _untyped_pointer_accesses(func: Any) -> list[tuple[int, Any, set[tuple[int, 
         }:
             return
         address = ins.src if op.startswith("MLIL_LOAD") else ins.dest
-        touched = {_taint.var_key(v) for v in address.vars_read} & parameters.keys()
+        touched = {il_walk.var_key(v) for v in address.vars_read} & parameters.keys()
         if not touched:
             return
         base = address
         offset = int(ins.offset) if "_STRUCT_" in op else 0
-        if _taint.op_name(base) == "MLIL_ADD":
+        if il_walk.op_name(base) == "MLIL_ADD":
             left, right = base.left, base.right
-            if _taint.op_name(left) == "MLIL_CONST":
+            if il_walk.op_name(left) == "MLIL_CONST":
                 left, right = right, left
-            if _taint.op_name(right) == "MLIL_CONST":
+            if il_walk.op_name(right) == "MLIL_CONST":
                 offset += int(right.constant)
                 base = left
         key = incoming(base)
@@ -3017,104 +3016,9 @@ def _defuse(ctx, selector, identifier, var_selector: str):
         "is_phi": is_phi,
         "phi_sources": phi_sources,
         "other_versions": other_versions or [],
-        "hints": _call_model_truncation_hints(
-            ctx, bv, func, il, [u for u in uses if u is not None]),
     }
     _annotate_containment(ctx, result, identifier, func)
     return result
-
-
-def _call_model_truncation_hints(ctx, bv, func, il, uses) -> list[str]:
-    """The #489 call-model-truncation disclosure for THIS function's calls (#797).
-
-    A def-use read of a variable that feeds an under-recovered call used to show
-    the argument set-up as an ordinary use and say nothing about it: BN clamps a
-    direct call's MLIL parameters to the callee's recovered arity, so on a
-    register ABI a variadic callee auto-typed fixed-arity leaves its STACK-passed
-    arguments behind as `[sp+N].d = <var>` stores that nothing in the function
-    reads back, and the store for the defused variable sits in `uses` looking
-    like any other. `trace` already discloses exactly that state with the
-    reviewed #489 note; this reads the SAME helper over the same calls AND
-    resolves the callee name through the same two steps the sibling uses, so
-    the two ops cannot disagree about whether a call's model was truncated (one
-    gate, one wording, one remedy).
-
-    Scoped to the calls this variable's USES feed, because that is what the
-    disclosure CLAIMS to be: an explanation of a row in this listing. Built
-    over every call in the function it was a different statement, and a wrong
-    one: a variable with no uses at all printed a truncation note above
-    `uses (0):`, and a use downstream of the call got a caveat about argument
-    set-up it has no part in. A use belongs to a call's outgoing-argument run
-    when it IS the call (the variable is a recovered parameter) or it sits
-    between the previous call and this one -- which is exactly the region
-    `_call_model_truncation_note` reads its dropped stack-arg stores from.
-
-    The DEFINITION is deliberately not in that set (#797 round-4 review).
-    Scoping over `[definition] + uses` re-opened the whole defect through the
-    ordinary case: a value computed in this function has a definition ahead of
-    the call, which marked the call fed and put the note back above
-    `uses (0):`. A definition is where the value is PRODUCED -- it is no
-    evidence that the value reaches any call -- so the uses are the scope, and
-    a variable passed to the call shows up in them as the argument-set-up
-    store (or as the call itself when it is a recovered parameter).
-
-    Prints nothing for a call the helper is silent about -- unknown
-    calling-convention arity, a callee that is known fixed-arity, no outgoing
-    stack-arg run, or no caller-passed format string -- which is the
-    no-false-positive direction that note was reviewed for. Returns [] (never
-    raises) on any BN-API shortfall."""
-    from . import read_taint_slice as _ts  # local: this module's import list is documented as il_format/vars/taint_engine/_shared
-
-    hints: list[str] = []
-    try:
-        instructions = list(il.instructions)
-    except Exception:
-        return hints
-    use_indexes = {int(getattr(use, "instr_index", -1)) for use in uses}
-    feeding = False
-    for ins in instructions:
-        index = int(getattr(ins, "instr_index", -1))
-        if "CALL" not in il_format._il_op_name(ins):
-            # A use before the next call is part of that call's outgoing-argument
-            # run; anything after the last call feeds nothing.
-            feeding = feeding or index in use_indexes
-            continue
-        # Only a call THIS variable reaches: it is the call itself, or one of
-        # the uses sits in the run of stores between the previous call and it.
-        relevant, feeding = (feeding or index in use_indexes), False
-        if not relevant:
-            continue
-        # The CALL SITE's own address: `_call_model_truncation_note` looks the
-        # instruction up in the LLIL block by address to find the outgoing
-        # stack-arg stores feeding it, so this is the address it wants -- not the
-        # resolved callee's.
-        call_addr = int(getattr(ins, "address", func.start))
-        # The callee name, resolved EXACTLY as `trace` resolves it: the modeled
-        # name first, then the resolved callee function -- both of which follow
-        # thunks. Resolving it here without following thunks was the one place
-        # the two ops could still disagree, and the disagreement was live in
-        # both directions: the shared note's known-fixed-arity gate keys on this
-        # name, so a PLT stub / veneer in front of `strlen` presented as
-        # `j_strlen`, matched no denylist entry, and fired the exact residual
-        # false positive that denylist exists to close -- on a call `trace` is
-        # silent about. And when the note does fire, its `proto set <name>`
-        # remedy would have named the veneer, whose prototype is not the one
-        # that truncated the model.
-        callee_name = _ts._modeled_callee_name(bv, ins)
-        if not callee_name:
-            try:
-                callee_name = str(getattr(_ts._resolve_callee(ctx, bv, ins),
-                                          "name", "") or "") or None
-            except Exception:
-                callee_name = None
-        note = _ts._call_model_truncation_note(
-            bv, func, ins, call_addr,
-            list(getattr(ins, "params", None) or []),
-            callee_name,
-        )
-        if note is not None:
-            hints.append(f"call {hex(call_addr)}: {note}")
-    return hints
 
 
 def _pvs_targets(ctx, bv, pvs) -> list[dict[str, Any]]:
@@ -3156,7 +3060,7 @@ def _pvs_targets(ctx, bv, pvs) -> list[dict[str, Any]]:
         # function_at normalizes the Thumb low bit so an odd value-set target
         # resolves to its function (#89 Problem B). The raw address is kept
         # in the reported "address".
-        fn = _taint.function_at(bv, addr)
+        fn = il_walk.function_at(bv, addr)
         sym = None
         if fn is None:
             sym = bv.get_symbol_at(addr) if hasattr(bv, "get_symbol_at") else None
@@ -3202,7 +3106,7 @@ def _resolved_calls(ctx, selector, identifier, *, direction: str = "both", resol
             # resolve_call_target (no thunk following) resolves MLIL_IMPORT
             # calls and Thumb-tagged targets that const_target/exact-address
             # lookup miss (#89). Constant direct calls resolve identically.
-            resolved = _taint.resolve_call_target(bv, ins, follow_thunks=False)
+            resolved = il_walk.resolve_call_target(bv, ins)
             target = resolved.address
             row = {
                 "call_addr": hex(int(getattr(ins, "address", func.start))),

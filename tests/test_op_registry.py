@@ -26,10 +26,10 @@ EXPECTED_READ = {
     # #1042 item 3: the multi-identifier form of `function_info`, READ-locked
     # like `decompile_batch` for the same reason.
     "function_info_batch",
-    "il", "structured_il", "defuse", "resolved_calls", "possible_values", "taint", "taint_models",
+    "il", "structured_il", "defuse", "resolved_calls", "possible_values",
     "disasm", "function_evidence", "xrefs", "xrefs_any", "field_xrefs", "pointer_table",
     "call_descriptors", "hidden_surface", "resolve_virtual_call",
-    "message_lens", "init_arrays", "backward_slice", "types", "type_info",
+    "message_lens", "init_arrays", "types", "type_info",
     "strings", "imports", "list_exports", "bundle_function", "get_comment", "list_comments",
     "sections", "read", "class_list", "class_show", "go_functions", "orient_digest",
     "list_tag_types", "get_tags", "list_tags",

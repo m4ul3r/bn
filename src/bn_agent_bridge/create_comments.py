@@ -5,8 +5,7 @@ read ops (``get_comment`` / ``list_comments``), and the ``py_exec`` op move here
 as module-level free functions, each taking the ``BridgeContext`` seam (``ctx``)
 in place of ``self``. ``BinaryNinjaBridge`` keeps a thin delegating shim for
 every name the test suite / op binders reference (``_function_create``,
-``_get_comment``, ``_list_comments``, ``_normalize_py_result``, ``_py_exec``) --
-the existing ``_taint`` -> ``taint_engine`` precedent.
+``_get_comment``, ``_list_comments``, ``_normalize_py_result``, ``_py_exec``).
 
 ``_bundle_function`` deliberately STAYS on ``BinaryNinjaBridge``: it calls the
 bridge-core ``_target_info`` (which reads bridge view-state), so it cannot be a

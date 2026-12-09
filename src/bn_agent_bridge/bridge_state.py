@@ -123,7 +123,7 @@ def analysis_unavailable(
 def require_analysis(bv: Any, what: str = "This operation") -> None:
     """Refuse an analysis-dependent read on a ``--quick``-loaded (unanalyzed) view.
 
-    Analysis-dependent ops (xrefs, function info, callsites, taint, strings) would
+    Analysis-dependent ops (xrefs, function info, callsites, strings) would
     otherwise return a misleading empty/zero result -- or a wrong "not found" /
     "no call to <sink>" error that blames a typo -- on a view whose analysis has
     not run. Refuse with a directive pointing at ``bn refresh`` instead, so a cold

@@ -38,15 +38,6 @@ def test_color_env_is_pinned_regardless_of_developer_shell():
         assert var not in os.environ, f"{var} leaked into the test environment"
 
 
-def test_bn_taint_models_env_does_not_leak_into_test_environment():
-    # #615 review F6: the CLI now reads BN_TAINT_MODELS directly per invocation
-    # (dataflow.py), so a developer/CI shell that exports it must not leak into
-    # the suite -- same hermeticity class as the color vars above. Without the
-    # _hermetic_env delenv, `BN_TAINT_MODELS=/tmp/definitely-missing-models.json
-    # uv run pytest tests/test_dataflow.py -q` fails 4 unrelated tests.
-    assert "BN_TAINT_MODELS" not in os.environ
-
-
 #: Set by the polluted child run below to the path of a receipt the child must
 #: write. Deliberately NOT a scrubbed name: it is how the parent proves the
 #: child inherited an environment at all.
@@ -60,7 +51,7 @@ def test_a_session_scoped_fixture_sees_a_scrubbed_environment(session_scope_envi
     process there -- the shared bridge, the fixture build -- used to capture
     `os.environ` before a single variable had been scrubbed. A bridge outlives
     the test that started it, so an overlay inherited there can never be taken
-    back by a later `delenv`, and the taint lane then ran against whatever the
+    back by a later `delenv`, and the real-BN lane then ran against whatever the
     developer's shell exported (#730 review).
 
     On a clean shell this passes for free, so
@@ -88,19 +79,14 @@ def test_the_session_scope_scrub_survives_a_polluted_shell(tmp_path):
     """...and the assertion above is not vacuous: run it in a child pytest whose
     environment carries every variable the suite refuses to inherit.
 
-    `BN_TAINT_MODELS` is the one with teeth -- an unparseable overlay is what
-    failed the taint lane against the shared bridge -- so it points at one
-    here. The receipt is the differential: a child that silently inherited
-    nothing would report the same green without writing it.
+    The receipt is the differential: a child that silently inherited nothing
+    would report the same green without writing it.
     """
     from conftest import SCRUBBED_ENV_VARS
 
-    bogus_models = tmp_path / "models.json"
-    bogus_models.write_text("{ not json", encoding="utf-8")
     receipt = tmp_path / "receipt.txt"
     env = dict(os.environ)
     env.update({var: "1" for var in SCRUBBED_ENV_VARS})
-    env["BN_TAINT_MODELS"] = str(bogus_models)
     env[_POLLUTION_RECEIPT] = str(receipt)
 
     repo = Path(__file__).resolve().parents[1]
@@ -323,9 +309,8 @@ def test_test_integration_requires_the_build_fixture():
 
 def test_real_bn_lanes_go_through_the_shared_gate():
     """Both real-BN lanes carry the `real_bn` marker, so BN_REQUIRE_REAL_TESTS
-    reaches them and neither can skip silently (#590). test_taint_integration
-    used a bare module-level skipif with a hardcoded BN path."""
-    for module_name in ("test_integration", "test_taint_integration"):
+    reaches them and neither can skip silently (#590)."""
+    for module_name in ("test_integration", "test_project_integration"):
         names = [m.name for m in _marks_of(module_name)]
         assert "real_bn" in names, f"{module_name} is not on the shared real-BN gate"
         assert "skipif" not in names, (
@@ -681,8 +666,6 @@ _FIXTURE_SHAPE_SKIP_CELLS = (
      True, "atomic batch"),
     ("TestFunctionCreateSkippedAddress", "test_create_on_auto_skipped_address", False,
      "skipped-address"),
-    ("TestTaintEmptyVerdictHonesty", "test_empty_forward_verdict_is_caveated", False,
-     "NOT an all-clear"),
 )
 
 

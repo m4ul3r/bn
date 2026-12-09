@@ -22,21 +22,6 @@ engine:
 
 cases:
   files:
-    - evals/cases/taint-all-clear-caveats.yaml
-    - evals/cases/taint-arity-mismatch-key.yaml
-    - evals/cases/taint-class-from-model.yaml
-    - evals/cases/taint-literal-pointer-sink.yaml
-    - evals/cases/taint-unmodeled-sink-role.yaml
-    - evals/cases/taint-overlay-replace.yaml
-    - evals/cases/taint-store-proof.yaml
-    - evals/cases/taint-call-fill.yaml
-    - evals/cases/taint-rodata-table.yaml
-    - evals/cases/trace-address-of-local.yaml
-    - evals/cases/taint-return-unrecovered.yaml
-    - evals/cases/taint-format-destinations.yaml
-    - evals/cases/taint-varargs-not-followed.yaml
-    - evals/cases/taint-multiple-sources.yaml
-    - evals/cases/taint-resolve-map-gate.yaml
     - evals/cases/mut-first-proto-preview.yaml
     - evals/cases/mut-batch-statuses.yaml
     - evals/cases/mut-unmeasured.yaml
@@ -65,7 +50,6 @@ cases:
     - evals/cases/rt-foreign-cache-entry.yaml
     - evals/cases/rt-py-exec-lock.yaml
     - evals/cases/mut-partial-preview.yaml
-    - evals/cases/taint-opt-in-sinks.yaml
     - evals/cases/rt-uninstall-discards-edits.yaml
   defaults:
     timeout_seconds: 300

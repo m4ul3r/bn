@@ -523,7 +523,6 @@ def test_callsites_empty_scope_discovers_all_callers_and_dedupes(monkeypatch):
     assert [row["within_query"] for row in rows] == ["alpha", "beta"]
 
 
-
 def test_callsites_stops_after_page_lookahead_on_high_fan_in(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
@@ -711,8 +710,8 @@ def test_callsites_ignores_indirect_calls_and_returns_null_context_when_unmapped
 
 def test_callsites_counts_tailcall_into_target(monkeypatch):
     # A tail-branch into the target (`return <addr>(...) __tailcall`, e.g. a
-    # j_memcpy veneer) must be reported as a callsite -- xrefs and taint already
-    # treat it as a call, so callsites must agree (#47).
+    # j_memcpy veneer) must be reported as a callsite -- xrefs already
+    # treats it as a call, so callsites must agree (#47).
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     callee = _FakeFunction(0x461746, "memcpy")
@@ -889,10 +888,10 @@ def test_function_evidence_reports_calls_arguments_and_thunk_candidate(monkeypat
 
 
 def test_function_evidence_resolves_mid_function_address(monkeypatch):
-    # #626: a sink address reported by taint/trace lands mid-callee. `evidence
+    # #626: an instruction address from a callsite row lands mid-callee. `evidence
     # function` must resolve an interior address to the containing function --
     # the same #193 Part 4 contract decompile/info/il already honor -- so the
-    # sink feeds straight into the next command instead of hitting a dead end.
+    # address feeds straight into the next command instead of hitting a dead end.
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     fn = _FakeFunction(0x401000, "parse_packet")
@@ -1078,7 +1077,6 @@ def test_pointer_table_downgrades_inline_scalar_fields(monkeypatch):
     warnings = " ".join(result["warnings"])
     assert "1 non-null entries do not resolve to mapped addresses" in warnings  # only entry2
     assert "inline scalar fields" in warnings                                   # entry1 noted
-
 
 
 def test_function_evidence_marks_plt_stubs_as_thunk_candidates(monkeypatch):
@@ -1590,8 +1588,6 @@ def test_message_lens_excludes_dynstr_and_resolves_rtti(monkeypatch):
     assert vt["address"] == "0xa000"
     assert len(vt["xrefs"]["code_refs"]) == 1
     assert result["hints"]                            # dynstr + rtti hints present
-
-
 
 
 def test_pointer_table_refuses_got_alias_import_address_slot(monkeypatch):
@@ -2831,7 +2827,6 @@ def test_function_evidence_binder_validates_callee_params_1037(monkeypatch):
                     instance, {"identifier": "dispatch", key: bad}, "active")
             assert exc.value.status == "invalid_request"
             assert key in exc.value.message
-
 
 
 def test_parse_field_spec_467(monkeypatch):
@@ -4980,7 +4975,6 @@ def _as_import(bv, name="hw_get_version"):
     return bv
 
 
-
 def test_argument_confidence_demoted_when_a_library_contradicts_the_prototype_759(
     monkeypatch,
 ):
@@ -6455,45 +6449,6 @@ def test_variadic_format_helpers(monkeypatch):
     assert il_format._count_format_conversions("%[^,],%d", is_scanf=True) == 2
 
 
-def test_fortified_printf_family_shares_the_taint_models_format_index_994(monkeypatch):
-    """#994 item 1: on a default FORTIFY build every printf-family call is a
-    `__*printf_chk`, and the leading flag (plus destlen/maxlen) shifts the format
-    right -- unrecognised, every such row took the generic `unknown` path. The
-    taint models already state those shifts; where both tables name a callee
-    they must agree, or one of them is wrong."""
-    import pathlib
-    bridge = _load_bridge(monkeypatch)
-    family = bridge.il_format._variadic_format_family
-    assert family("__printf_chk") == (1, False)
-    assert family("__fprintf_chk@plt") == (2, False)
-    assert family("__snprintf_chk") == (4, False)
-    assert family("__vsnprintf_chk") is None        # a va_list, not varargs
-
-    def find(node):
-        if isinstance(node, dict):
-            if "printf_chk" in node:
-                return node
-            for child in node.values():
-                if (found := find(child)) is not None:
-                    return found
-        return None
-
-    path = pathlib.Path(bridge.il_format.__file__).with_name("taint_models.json")
-    models = find(json.loads(path.read_text()))
-    checked = 0
-    for name, (fmt_index, _is_scanf) in bridge.il_format._VARIADIC_FORMAT_FAMILY.items():
-        sink = (models.get(name) or {}).get("sink") or {}
-        # A format-gated sink (#1041 item 4: sscanf's width-less %s) names its
-        # format directly; its tainted_args is the input string, not the format.
-        if "format_arg" in sink:
-            assert sink["format_arg"] == fmt_index, name
-            checked += 1
-        elif "tainted_args" in sink:
-            assert sink["tainted_args"][0] == fmt_index, name
-            checked += 1
-    assert checked >= 4
-
-
 def _variadic_caller_bv(monkeypatch, instance, *, params, name="sscanf", symbol_kind=None,
                         varargs_fixed=None):
     """A call from `parse_line` to *name*. `varargs_fixed=N` gives the callee a
@@ -6682,7 +6637,6 @@ def test_callsites_variadic_hint_provenance_949(monkeypatch, symbol_kind, import
     assert hint["callee_imported"] is imported
     assert ("imported" in hint["note"]) is imported
     assert "format string" not in hint["note"]
-
 
 
 # --- #561: existing-annotation counts in the orient digest -----------------
@@ -7107,7 +7061,6 @@ def test_orient_hint_is_null_when_only_loader_placeholders_are_present(monkeypat
     assert ea["analyst_symbols"] == 1
     assert "1 analyst symbol(s)" in ea["provenance_hint"]
     assert "2 loader placeholder(s) excluded" in ea["provenance_hint"]
-
 
 
 def test_orient_surfaces_existing_annotations(monkeypatch):

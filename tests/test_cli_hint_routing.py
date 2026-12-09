@@ -43,11 +43,11 @@ def test_call_routes_inspection_but_preserves_transport_recovery(
 
     monkeypatch.setattr(bn.cli, "send_request", fail)
     args = bn.cli.build_parser().parse_args([
-        "-i", "X1", "-t", "my tgt", "trace", "0x401000", "0x401020", "--arg", "6",
+        "-i", "X1", "-t", "my tgt", "dataflow", "values", "0x401000", "--at", "0x401020",
     ])
     with pytest.raises(error_type) as raised:
         bn.cli._call(
-            args, "trace", require_target=True, stem="trace", contextual_hints=True,
+            args, "possible_values", require_target=True, stem="values", contextual_hints=True,
         )
 
     assert raised.value is error
@@ -92,8 +92,8 @@ def test_lifecycle_and_non_target_hints_keep_their_own_arguments(command):
      "-i X1 --target='-local sample' il 'handler with $space' --view llil --ssa"),
     ('proto set 0x401000 "void f(char *p)"',
      '-i X1 --target=\'-local sample\' proto set 0x401000 "void f(char *p)"'),
-    ("taint forward -f 'handler with space' --source 'var:a b'",
-     "-i X1 --target='-local sample' taint forward -f 'handler with space' --source 'var:a b'"),
+    ("dataflow defuse 'handler with space' --var 'a b'",
+     "-i X1 --target='-local sample' dataflow defuse 'handler with space' --var 'a b'"),
     ("il 0x401000 --target='other target' --ssa",
      "-i X1 il 0x401000 --target='other target' --ssa"),
     ("il 0x401000 -i other --ssa",
@@ -112,14 +112,14 @@ def test_target_hints_route_without_rebuilding_shell_arguments(command, expected
     value = {
         "hints": [f"Inspect `bn {command}`."],
         "nested": {"note": f"Inspect `bn {command}`."},
-        "assumptions": [{"detail": f"Inspect `bn {command}`."}],
+        "warnings": [{"detail": f"Inspect `bn {command}`."}],
         "name": f"`bn {command}`",
         "il_text": f"`bn {command}`",
     }
     bn.cli._contextualize_diagnostic_hints(value, target="-local sample", instance="X1")
     assert value["hints"] == [f"Inspect `bn {expected}`."]
     assert value["nested"]["note"] == f"Inspect `bn {expected}`."
-    assert value["assumptions"][0]["detail"] == f"Inspect `bn {expected}`."
+    assert value["warnings"][0]["detail"] == f"Inspect `bn {expected}`."
     assert value["name"] == f"`bn {command}`"
     assert value["il_text"] == f"`bn {command}`"
 

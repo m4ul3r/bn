@@ -23,7 +23,7 @@ import pytest
 
 # NB: no module-level `binaryninja` stub here. Injecting one at import time
 # poisons `sys.modules` for every module collected AFTER this one, and the
-# bridge's taint modules import real symbols from it -- under a randomized
+# bridge's modules import real symbols from it -- under a randomized
 # collection order that turned into a suite-wide collection error. These two
 # imports are CLI-side and need no engine.
 from bn.formatters import (FAILED_MUTATION_STATUSES, _go_rename_summary,

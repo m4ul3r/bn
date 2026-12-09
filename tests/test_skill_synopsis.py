@@ -30,7 +30,7 @@ SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "bn"
 SIZE_BUDGETS = {
     "SKILL.md": 6_000,
     "reference/reading.md": 27_000,
-    "reference/dataflow.md": 20_500,
+    "reference/dataflow.md": 2_500,
     "reference/evidence.md": 12_500,
     "reference/classes.md": 13_500,
     "reference/decompile_warnings.md": 14_000,

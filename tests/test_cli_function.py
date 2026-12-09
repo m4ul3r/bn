@@ -11,7 +11,6 @@ from _cli_helpers import *  # noqa: F401,F403
 from _bridge_fakes import _FakeBasicBlock, _FakeBV, _FakeFunction, _load_bridge
 
 
-
 def test_function_list_uses_implicit_target_when_single_target_is_open(fake_transport, capsys):
     calls = fake_transport({
         "list_targets": {
@@ -30,8 +29,6 @@ def test_function_list_uses_implicit_target_when_single_target_is_open(fake_tran
     output = capsys.readouterr().out
     assert output == "0x401000  sub_401000\n"
     assert '"name"' not in output
-
-
 
 
 def test_function_list_returns_full_result_set(fake_transport, capsys):
@@ -151,7 +148,7 @@ def test_decompile_json_spill_warning_does_not_suggest_lines(fake_transport, mon
 def test_decompile_text_notes_mid_function_resolution(fake_transport, capsys):
     # #193 Part 4: a mid-function address resolves to its container. Text output
     # must say so -- otherwise it looks like decompile silently answered for a
-    # different function than the address the agent (or a taint sink) named.
+    # different function than the address the agent named.
     fake_transport({"decompile": {"ok": True, "result": {
         "text": "int parse_packet(void* arg1)\n{\n    ...\n}",
         "function": {"name": "parse_packet", "address": "0x401000"},
@@ -1443,25 +1440,6 @@ def test_function_search_no_regex_hint_for_plain_query(monkeypatch, capsys):
     assert "add --regex" not in err
 
 
-def test_taint_max_depth_zero_allowed():
-    # 0 is a meaningful "intraprocedural only" choice and must be accepted.
-    parser = bn.cli.build_parser()
-    ns = parser.parse_args(
-        ["taint", "forward", "-f", "h", "--source", "param:0", "--max-depth", "0", "--target", "active"])
-    assert ns.max_depth == 0
-
-
-def test_trace_max_depth_zero_rejected_at_parse_time(capsys):
-    # `trace --max-depth 0` is a 0-step budget the bridge rejects; the CLI must
-    # reject it at parse time so the contract matches (#129). --ip-depth 0 stays
-    # valid (it means "do not cross call boundaries").
-    with pytest.raises(SystemExit) as exc:
-        bn.cli.main(["trace", "f", "0x10", "--target", "active", "--max-depth", "0"])
-    assert exc.value.code == 2
-    _, err = capsys.readouterr()
-    assert "depth must be an integer >= 1" in err
-
-
 def test_decompile_text_format_unwraps_text_field(fake_transport, capsys):
     fake_transport({"decompile": {
         "ok": True,
@@ -1802,165 +1780,6 @@ def test_function_list_count_prints_total(monkeypatch, capsys):
     assert "Total functions: 4242" in capsys.readouterr().out
 
 
-def test_taint_forward_passes_enabled_sink_classes(fake_transport):
-    calls = fake_transport({
-        "list_targets": {"ok": True, "result": [{"target_id": "1:1:1", "selector": "a.bndb"}]},
-        "taint": {"ok": True, "result": {"direction": "forward",
-                                         "function": {"name": "handler", "address": "0x10"},
-                                         "sources": [], "reached_sinks": [], "leaves": [],
-                                         "assumptions": [], "soundness": "may"}},
-    })
-
-    rc = bn.cli.main(["taint", "forward", "-f", "handler", "--source", "arg:read:1",
-                      "--sink-class", "file_write", "--sink-class", "net_write",
-                      "--format", "json"])
-    assert rc == 0
-    assert calls[-1]["op"] == "taint"
-    assert calls[-1]["params"]["enabled_sink_classes"] == ["file_write", "net_write"]
-
-
-def test_taint_forward_sink_classes_default_empty(fake_transport):
-    calls = fake_transport({
-        "list_targets": {"ok": True, "result": [{"target_id": "1:1:1", "selector": "a.bndb"}]},
-        "taint": {"ok": True, "result": {"direction": "forward",
-                                         "function": {"name": "handler", "address": "0x10"},
-                                         "sources": [], "reached_sinks": [], "leaves": [],
-                                         "assumptions": [], "soundness": "may"}},
-    })
-
-    rc = bn.cli.main(["taint", "forward", "-f", "handler", "--source", "arg:read:1",
-                      "--format", "json"])
-    assert rc == 0
-    assert calls[-1]["params"]["enabled_sink_classes"] == []
-
-
-def test_trace_routes_and_renders_text(fake_transport, capsys):
-    calls = fake_transport({"backward_slice": {
-        "ok": True,
-        "result": {
-            "function": "test_func",
-                "function_address": "0x10000",
-                "target_address": "0x10010",
-                "arg_index": 0,
-                "view": "mlil",
-                "truncated": False,
-                "step_count": 2,
-                "trace": [
-                    {
-                        "ssa_var": "r0#1",
-                        "depth": 0,
-                        "address": "0x10010",
-                        "il_text": "MLIL_CALL_SSA @ 0x10010",
-                        "operation": "MLIL_SET_VAR_SSA",
-                        "terminates": False,
-                        "reason": None,
-                    },
-                    {
-                        "ssa_var": "r1#2",
-                        "depth": 1,
-                        "address": None,
-                        "il_text": None,
-                        "operation": "undefined",
-                        "terminates": True,
-                        "reason": "function_parameter_or_global",
-                    },
-                ],
-            },
-        }})
-
-    rc = bn.cli.main([
-        "trace",
-        "--format", "text",
-        "--target", "active",
-        "--arg", "0",
-        "test_func",
-        "0x10010",
-    ])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "backward_slice"
-    assert calls[-1]["target"] == "active"
-    assert calls[-1]["params"]["identifier"] == "test_func"
-    assert calls[-1]["params"]["address"] == "0x10010"
-    assert calls[-1]["params"]["arg_index"] == 0
-    output = capsys.readouterr().out
-    assert "backward trace of arg[0]" in output
-    assert "test_func" in output
-    assert "r0#1" in output or "0x10010" in output
-    assert "r1#2" in output
-    assert "function parameter" in output
-
-
-def test_trace_defaults_to_arg_0(monkeypatch, capsys):
-    captured = {}
-
-    def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None, spawn_missing_named=False):
-        captured["params"] = params or {}
-        return {"ok": True, "result": {"function": "f", "trace": [], "step_count": 0, "truncated": False}}
-
-    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
-
-    rc = bn.cli.main(["trace", "f", "0x10010", "--target", "active"])
-    assert rc == 0
-    assert captured["params"]["arg_index"] == 0
-
-
-def test_trace_respects_view_and_max_depth(monkeypatch, capsys):
-    captured = {}
-
-    def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None, spawn_missing_named=False):
-        captured["params"] = dict(params or {})
-        return {"ok": True, "result": {"function": "f", "trace": [], "step_count": 0, "truncated": False}}
-
-    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
-
-    rc = bn.cli.main([
-        "trace", "f", "0x10010",
-        "--target", "active",
-        "--view", "hlil",
-        "--max-depth", "10",
-    ])
-    assert rc == 0
-    assert captured["params"]["view"] == "hlil"
-    assert captured["params"]["max_depth"] == 10
-
-
-def test_trace_text_renderer_empty_trace(fake_transport, capsys):
-    fake_transport({"backward_slice": {"ok": True, "result": {"function": "f", "trace": [], "step_count": 0, "truncated": False}}})
-
-    rc = bn.cli.main(["trace", "f", "0x10010", "--target", "active"])
-    assert rc == 0
-    output = capsys.readouterr().out
-    assert "constant or immediate" in output or "no SSA trace" in output
-
-
-def test_trace_json_renders_structure(fake_transport, capsys):
-    fake_transport({"backward_slice": {
-        "ok": True,
-        "result": {
-            "function": "f",
-            "function_address": "0x10000",
-            "target_address": "0x10010",
-            "arg_index": 0,
-            "view": "mlil",
-            "truncated": False,
-            "step_count": 2,
-            "trace": [
-                {"ssa_var": "x#1", "depth": 0, "terminates": False},
-                {"ssa_var": "y#2", "depth": 1, "terminates": True, "reason": "function_parameter_or_global"},
-            ],
-        },
-    }})
-
-    rc = bn.cli.main(["trace", "f", "0x10010", "--target", "active", "--format", "json"])
-    assert rc == 0
-    output = capsys.readouterr().out
-    import json as _json
-    parsed = _json.loads(output)
-    assert parsed["function"] == "f"
-    assert len(parsed["trace"]) == 2
-
-
 # --- function search --exact CLI routing + mutual exclusion ---
 
 
@@ -2195,62 +2014,6 @@ def test_the_slicing_hint_is_unchanged_where_offset_works_889c():
         assert "--offset" in _slice_hint_for_command(path, False), path
 
 
-def test_trace_render_step_grammar_singular_and_plural():
-    from bn import formatters
-    base = {
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "truncated": False,
-        "trace": [{"ssa_var": "x#1", "terminates": True, "reason": "undefined_or_global", "depth": 0}],
-    }
-    out1 = formatters._render_trace_text(base)
-    assert "1 step" in out1 and "1 steps" not in out1
-    two = dict(base, trace=base["trace"] + [
-        {"ssa_var": "y#1", "terminates": True, "reason": "undefined_or_global", "depth": 1}])
-    assert "2 steps" in formatters._render_trace_text(two)
-
-
-def test_trace_render_shows_arg_register_and_field_load_meta():
-    # header labels the traced arg with its register and, when it resolves, the
-    # callee -- never the callee's PARAMETER name (#662: the value sliced is the
-    # caller's operand at the callsite, not a named parameter). A field_load step
-    # renders base/offset/width (#162, #166).
-    from bn import formatters
-    value = {
-        "function": "parse", "function_address": "0x1000", "target_address": "0x1040",
-        "arg_index": 1, "arg_label": {"index": 1, "register": "x1", "name": "buf"},
-        "truncated": False, "step_count": 1,
-        "trace": [{"ssa_var": "len#3", "ssa_label": "len#3", "depth": 0,
-                   "reason": "field_load", "terminates": True,
-                   "base": "obj#1", "offset": "0x8", "width": 4,
-                   "il_text": "len#3 = [obj#1 + 8]", "address": "0x1030"}],
-        "hints": [],
-    }
-    text = formatters._render_trace_text(value)
-    # #755: the callee slot is never silent, so an unresolved callee is stated
-    # rather than dropped; the register still renders after it.
-    assert "arg[1] of <unresolved callee> (x1)" in text
-    # #662: a stale `name` in arg_label must not leak back into the header.
-    assert '"buf"' not in text
-    assert "field load" in text
-    assert "base=obj#1" in text and "offset=0x8" in text and "width=4" in text
-
-
-def test_trace_render_output_pointer_hint_replaces_empty_trace_message():
-    # an empty trace WITH an output-pointer hint shows the hint, not the bare
-    # "constant or immediate" dead-end (#166).
-    from bn import formatters
-    value = {
-        "function": "h", "function_address": "0x1000", "target_address": "0x1040",
-        "arg_index": 1, "arg_label": {"index": 1, "register": "x1"},
-        "truncated": False, "step_count": 0, "trace": [],
-        "hints": ["arg 1 is a pointer (address-of); trace the pointee instead."],
-    }
-    text = formatters._render_trace_text(value)
-    assert "constant or immediate" not in text
-    assert "hint:" in text
-    assert "pointer" in text
-
-
 def test_xrefs_distinct_functionless_refs_are_not_merged_under_one_label():
     # Two function-less data refs with DIFFERENT symbols must render as two
     # distinct, correctly-labeled lines -- not collapse into one group stamped
@@ -2374,7 +2137,6 @@ def test_xrefs_any_points_string_addresses_at_strings_with_xrefs(monkeypatch, ca
     assert "[string]" not in rows["log_print"]
     assert "tip: 2 probed address(es) point into strings" in out
     assert "bn strings --query <text> --with-xrefs" in out
-
 
 
 def test_function_search_count_auto_retries_regex_on_zero_matches(monkeypatch, capsys):
@@ -3645,7 +3407,7 @@ def test_decompile_routes_the_commands_its_warnings_print_1045(fake_transport, c
     # #1045 review: `bn proto get 0x400750` from a decompile run with two
     # targets open exits 2 ("requires --target"). The warning prose -- text
     # summary, --explain detail and JSON `warnings` -- carries this call's
-    # -i/-t, as trace and callsites hints do.
+    # -i/-t, as callsites hints do.
     detail = ("call arity: ... Read a call's real arguments in its disassembly with "
               "`bn callsites 0x400750 --within 0x400900 --context 4`. "
               "`bn proto get 0x400750` shows the prototype BN has.")

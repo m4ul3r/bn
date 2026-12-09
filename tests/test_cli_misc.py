@@ -3202,7 +3202,7 @@ _ESTIMATE_ARG_VALUES = {
     "name": "Widget", "query": "a", "address": "0x401000",
     "type_name": "int32_t", "struct_name": "hdr",
     "at": "0x401000", "var": "x#1", "start": "0x401000", "end": "0x402000",
-    "arg_index": "1", "sinks": "arg:memcpy:0", "sources": "call:recv",
+    "arg_index": "1",
     "length_pos": "4",
 }
 # One permissive reply for every op. The sweep is about which EMIT PATH a
@@ -3245,8 +3245,8 @@ def _estimate_emit_modes(leaf_parser):
 def _estimate_required_flags(leaf_parser):
     """The command's own REQUIRED options, filled from the shared vocabulary.
 
-    Derived from the parser rather than listed per command: `taint forward`
-    needs `--source`, `evidence virtual-call` needs `--at`, and a command that
+    Derived from the parser rather than listed per command: `dataflow defuse`
+    needs `--var`, `evidence virtual-call` needs `--at`, and a command that
     grows a new required option must either be fillable or say so. A REQUIRED
     mutually exclusive group (`data vars --at | --start`) needs one member: the
     first fillable one is used."""
@@ -3296,9 +3296,6 @@ _ESTIMATE_SUPPORTED_READ_PATHS = {
     ("dataflow", "defuse"),
     ("dataflow", "callgraph"),
     ("dataflow", "values"),
-    ("taint", "forward"),
-    ("taint", "backward"),
-    ("taint", "models"),
     ("function", "list"),
     ("function", "search"),
     ("function", "info"),
@@ -3318,7 +3315,6 @@ _ESTIMATE_SUPPORTED_READ_PATHS = {
     ("evidence", "message"),
     ("evidence", "orient"),
     ("evidence", "init"),
-    ("trace",),
     ("strings",),
     ("imports",),
     ("exports", "list"),

@@ -1,6 +1,6 @@
 # bn reference — reading
 
-Core read commands and JSON shapes for the `bn` skill. Specialist reads live beside this file: `evidence.md` (ABI call evidence, tables, hidden code surface), `dataflow.md` (`trace`, `dataflow`, `taint`), `classes.md` (C++ classes, vtables, RTTI) and `decompile_warnings.md` (what each `warning[<code>]` on a decompile means). See `../SKILL.md` for the map.
+Core read commands and JSON shapes for the `bn` skill. Specialist reads live beside this file: `evidence.md` (ABI call evidence, tables, hidden code surface), `dataflow.md` (`dataflow defuse/callgraph/values`), `classes.md` (C++ classes, vtables, RTTI) and `decompile_warnings.md` (what each `warning[<code>]` on a decompile means). See `../SKILL.md` for the map.
 
 **Contents:** Commands (synopsis, forms, notes per command) · Data-symbol pagination cost · JSON reads and coverage (row shapes, hex addresses, when absence is proven) · Caller-static mapping
 
