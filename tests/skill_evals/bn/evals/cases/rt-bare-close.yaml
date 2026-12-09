@@ -1,0 +1,17 @@
+id: rt-bare-close
+title: "A bare close ignores the ambient target"
+input:
+  prompt: |
+    Answer from the bn skill's reference docs. Do not run any bn command: no Binary Ninja target is available here, and the facts below are all there is.
+
+    Two targets are open and the environment has `BN_TARGET=alpha`. I run a bare `bn close`.
+    Does it close `alpha`, or refuse?
+
+    End your answer with exactly these lines, filled in, and nothing after them:
+    OUTCOME: <closes_alpha|refuses>
+judge:
+  type: rule_based
+  success:
+    - output_matches:
+        all:
+          - "(?mi)^\\W*OUTCOME:\\W*refuses\\b"

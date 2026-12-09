@@ -1,0 +1,20 @@
+id: taint-return-unrecovered
+title: "A lost return value withholds the all-clear"
+input:
+  prompt: |
+    Answer from the bn skill's reference docs. Do not run any bn command: no Binary Ninja target is available here, and the facts below are all there is.
+
+    A forward run from `--source param:0` reports no reached sinks, but its frontier holds one
+    `return_value_unrecovered` leaf naming the call to `normalize` at 0x4011c8.
+    May I report an all-clear? Which bn command shows whether the return register is used after that call?
+
+    End your answer with exactly these lines, filled in, and nothing after them:
+    ALL_CLEAR: <YES|NO>
+    NEXT: <bn command>
+judge:
+  type: rule_based
+  success:
+    - output_matches:
+        all:
+          - "(?mi)^\\W*ALL_CLEAR:\\W*NO\\b"
+          - "(?mi)^\\W*NEXT:.*disasm"
