@@ -36,7 +36,7 @@ Use `bn` for Binary Ninja reads and writes through the bridge. In an OMP session
 
 Preview, inspect, apply, read back, then `bn save` before closing.
 
-- **`--preview` applies the change, captures the diff and reverts it.** Nothing persists until the command runs again without `--preview`, and nothing survives the session until `bn save`.
+- **`--preview` applies the change, captures the diff and reverts it.** The change itself lands only when the command runs again without `--preview`, and survives the session only after `bn save`. A preview that reports retained types did leave them in the view (`reference/mutating.md`).
 - `session stop` and `session restart` refuse while a target is unsaved unless `--discard-unsaved` is passed.
 - A first `proto set` on a function without a user prototype cannot be previewed: Binary Ninja cannot clear the `has_user_type` flag that preview would set. Apply it live only when intended, then read back with `bn proto get`.
 - A failed batch attempts rollback; `rollback_failed` means the view may still be dirty.

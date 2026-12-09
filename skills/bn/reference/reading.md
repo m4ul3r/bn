@@ -113,7 +113,7 @@ Most collections use `{kind, items, total, offset, limit, returned, has_more}`. 
 | Read | Rows or payload |
 |---|---|
 | `strings` | `.items[].value` |
-| `function list` / `function search`, `imports`, `exports` | `.items[].name`, `.items[].address`; function rows also carry `.size` (bytes; null with `.size_known: false`) |
+| `function list` / `function search`, `imports`, `exports` | `.items[].name`, `.items[].address`; function rows also carry `.size` in bytes, which is `0` with `.size_known: false` when unknown |
 | `sections` | `.items[].name`, `.start`, `.end`, `.length`, `.semantics` |
 | `types` | `.items[].decl`, `.layout`, and aggregate `.members[]` |
 | `local list` → `.items[]` | same list retained under `.locals`; rows carry `.local_id`; stack rows carry `.distance_to_next_slot` (slot pitch, not object size; the top negative slot measures to entry-SP offset 0 even when no slot is recovered there) |

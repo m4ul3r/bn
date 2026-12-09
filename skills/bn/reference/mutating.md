@@ -32,7 +32,7 @@ bn batch apply [--preview] [--summary] [--verbose] manifest  # Apply a JSON mani
 ```
 <!-- synopsis:end -->
 
-A typical session. Each line is run live; add `--preview` to any of them first to see the diff without keeping it:
+A typical session, run live. A mutation line can be run with `--preview` first to see the diff without keeping it, except the first `proto set` on a function (see "The loop"); the reads and `save` take no `--preview`:
 
 ```bash
 bn symbol rename sub_401000 parse_record
