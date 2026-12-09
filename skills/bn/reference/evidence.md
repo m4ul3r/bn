@@ -1,12 +1,12 @@
 # bn reference — evidence
 
-The `evidence` family: per-call ABI evidence, pointer/record tables, constructors and code Binary Ninja did not make functions. Core reads are in `reading.md`.
+The `evidence` family: per-call ABI evidence, pointer/record tables, constructors and code Binary Ninja did not make functions. Core reads are in `reading.md`; what a vtable's header, address point and slots mean is in `classes.md`.
 ## Commands
 
 <!-- synopsis:begin -->
 ```bash
 # Every command also takes -i/--instance ID, --format {text,json,ndjson} and --out FILE; a command that reads a target takes -t/--target SELECTOR.
-# +paged = [--limit N] [--offset N]; +range = [--min-address ADDR] [--max-address ADDR]; +est = [--estimate-output]; +all = [--all-instances] [--all-targets]
+# A +label is shorthand, not an argument: +paged = [--limit N] [--offset N]; +est = [--estimate-output] (instead of --out, never with it); +all = [--all-instances] [--all-targets]
 bn evidence function [--context CONTEXT] [--address-window A:B] [--callee NAME|ADDR] [--exclude-callee NAME|ADDR] [--compact] [--verbose] [--mangled] identifier +paged +est  # Summarize generic function evidence: thunk candidates, calls, IL, and argument hints
 bn evidence xrefs identifier +paged +est  # List xrefs with section/segment/symbol/disassembly context
 bn evidence table [--entries ENTRIES] [--stride STRIDE] [--width WIDTH] [--decode {absolute,relative-int32}] [--base BASE] [--record-size RECORD_SIZE] [--ptr-fields PTR_FIELDS] [--field NAME:TYPE@OFF] address +est  # Interpret memory at an address as a pointer table or vtable-like table

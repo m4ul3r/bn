@@ -48,6 +48,30 @@ def test_the_checked_in_synopsis_blocks_are_what_the_generator_renders():
         "`uv run python -m bn.skill_synopsis` and commit the result")
 
 
+def test_a_synopsis_line_carries_no_terminal_colour(monkeypatch):
+    """Python 3.14 colours argparse usage when the environment asks for it; a
+    block generated in such a shell would be stale everywhere else."""
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("PYTHON_COLORS", raising=False)
+    line = skill_synopsis.usage(skill_synopsis.cli.build_parser(), ("function", "list"))
+    assert "\x1b" not in line, repr(line)
+
+
+def test_a_block_explains_exactly_the_labels_it_uses():
+    """A `+label` is not an argument, so a block that uses one unexplained
+    sends an agent to type it; one explained but unused is noise."""
+    parser = skill_synopsis.cli.build_parser()
+    index = skill_synopsis.index_commands((SKILL_DIR / "SKILL.md").read_text(encoding="utf-8"))
+    for reference, paths in index.items():
+        _, _, *lines = skill_synopsis.render_block(paths, parser).splitlines()
+        legend = [line for line in lines if line.startswith("# A +label")]
+        rows = [line.split("  # ", 1)[0] for line in lines if line.startswith("bn ")]
+        used = {word for row in rows for word in row.split() if word in skill_synopsis._LEGEND}
+        explained = set(re.findall(r"(\+\w+) = ", legend[0])) if legend else set()
+        assert used == explained, (reference, sorted(used ^ explained))
+
+
 def test_a_synopsis_line_shows_every_flag_its_command_accepts():
     """The generator abbreviates shared flags to `+tags` and omits the universal
     ones; neither may cost a command a flag of its own."""

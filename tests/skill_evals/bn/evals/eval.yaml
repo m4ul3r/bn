@@ -64,6 +64,9 @@ cases:
     - evals/cases/rt-lines-window.yaml
     - evals/cases/rt-foreign-cache-entry.yaml
     - evals/cases/rt-py-exec-lock.yaml
+    - evals/cases/mut-partial-preview.yaml
+    - evals/cases/taint-opt-in-sinks.yaml
+    - evals/cases/rt-uninstall-discards-edits.yaml
   defaults:
     timeout_seconds: 300
     max_turns: 12

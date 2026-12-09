@@ -1,12 +1,12 @@
 # bn reference — C++ classes
 
-`class list` / `class show`, vtables and RTTI, and the vtable notes other reads print. Core reads are in `reading.md`; `class apply-types` is a mutation in `mutating.md`.
+`class list` / `class show`, vtables and RTTI, and the vtable notes other reads print. Core reads are in `reading.md`. To make virtual calls through a class render with names, run the `class apply-types` mutation described in `mutating.md`.
 ## Commands
 
 <!-- synopsis:begin -->
 ```bash
 # Every command also takes -i/--instance ID, --format {text,json,ndjson} and --out FILE; a command that reads a target takes -t/--target SELECTOR.
-# +paged = [--limit N] [--offset N]; +range = [--min-address ADDR] [--max-address ADDR]; +est = [--estimate-output]; +all = [--all-instances] [--all-targets]
+# A +label is shorthand, not an argument: +paged = [--limit N] [--offset N]; +est = [--estimate-output] (instead of --out, never with it); +all = [--all-instances] [--all-targets]
 bn class list [--include-hidden] [--no-stl] [--no-vendor [NAMESPACES]] [--local] [--vtable-budget SECONDS] [--query QUERY] [--count] +paged +est +all  # List C++ classes recovered from symbols/RTTI
 bn class show name +est  # Show a C++ class: methods, vtable, size, bases, instances
 ```

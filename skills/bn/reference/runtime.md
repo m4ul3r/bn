@@ -2,12 +2,13 @@
 
 Use this reference for target routing, headless sessions, databases, quick loads, output, and the Python escape hatch.
 
+**Contents:** Commands · Target and instance selection · Sessions (unsaved work, restart settings, GUI bridges, shutdown) · Databases, saves and provenance (which file a load opens, the shared cache, saving, inherited annotations) · Quick loads and waiting · Output and artifacts · Discovery and troubleshooting · Python escape hatch
+
 ## Commands
 
 <!-- synopsis:begin -->
 ```bash
 # Every command also takes -i/--instance ID, --format {text,json,ndjson} and --out FILE; a command that reads a target takes -t/--target SELECTOR.
-# +paged = [--limit N] [--offset N]; +range = [--min-address ADDR] [--max-address ADDR]; +est = [--estimate-output]; +all = [--all-instances] [--all-targets]
 bn capabilities  # Index of every command, what it's for, and when to pick it over a neighbor (JSON for agents; no target needed)
 bn load [--instance-id INSTANCE] [--no-bndb] [--quick] path  # Load a binary into headless bridge
 bn save [--path PATH_FLAG] [path]  # Save the current analysis database (.bndb)
@@ -39,7 +40,7 @@ How a command finds its bridge and its target, first match wins:
 
 | | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|
-| Instance | `-i <id>` | `BN_INSTANCE` | project sticky pin | the sole (or only project-associated) live instance, else auto-spawn |
+| Instance | `-i <id>` | `BN_INSTANCE` | project sticky pin | the sole live instance, or the one associated with this project; several with no unique match are refused (pass `-i`); none auto-spawns where the command allows it |
 | Target | `-t <selector>` | `BN_TARGET` | project sticky pin | the single open target |
 
 - Selectors come from `bn target list`: the listed `selector`, a target id, or an unambiguous filename or path. Flags go before or after the command.
@@ -47,7 +48,7 @@ How a command finds its bridge and its target, first match wins:
 - `BN_TARGET` is an ambient default, not an explicit selection. A bare `bn close` ignores it: it closes the sole open view or refuses with a target list. Use `-t`, a path, or `--all` deliberately. A valid ambient target does steer a bare `bn save`, so pass `-t` for the database you intend to write. An empty `BN_TARGET` or empty sticky target is refused when a command would use it.
 - For `batch apply`, a manifest `"target"` wins over ambient defaults and loses to an explicit `-t`.
 - A bare `bn close <name>` (no `/`, no such file in the cwd) closes only the target whose file name is exactly `<name>`; use `-t` for any other selector. `bn close -t foo` and `bn target close foo` refuse when `foo` names `foo.bndb` only through its `.bndb`-stripped name, and print the command with the listed selector.
-- After `bn save` on a raw view and `bn load` of that `.bndb`, the raw view's own name still means the raw view and the database answers to its `.bndb` name, while the `.bndb` is the file this bridge wrote.
+- After `bn save` on a raw view and `bn load` of that `.bndb`, the raw view's own name still means the raw view and the database answers to its `.bndb` name. That holds only while the `.bndb` is still the file this bridge wrote and was not loaded as unverified; otherwise the name is ambiguous again, so list targets.
 - Every listing row in a refusal is a complete command you can run. A value starting with `-` is attached (`--target=<sel>`). `Open targets:` rows mark the active target with `(active)`.
 - With several bridges running, a bare command routes to the one associated with this project root and says so on stderr. `bn instance list --mine` lists only those.
 - When a request gets an empty or cut-off reply, bn reports what it observed (whether the bridge process is running, whether its registry entry is present) and names no cause.

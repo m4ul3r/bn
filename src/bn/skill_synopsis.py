@@ -39,12 +39,17 @@ _SHARED = {
     "+est": frozenset({"--estimate-output"}),
     "+all": frozenset({"--all-instances", "--all-targets"}),
 }
-_HEADER = (
-    "# Every command also takes -i/--instance ID, --format {text,json,ndjson} and --out FILE;"
-    " a command that reads a target takes -t/--target SELECTOR.\n"
-    "# +paged = [--limit N] [--offset N];"
-    " +range = [--min-address ADDR] [--max-address ADDR];"
-    " +est = [--estimate-output]; +all = [--all-instances] [--all-targets]")
+# What each label stands for, as the block's legend prints it. `--out` is
+# universal and so not shown per command, which hides that argparse makes it
+# exclusive with `--estimate-output`: the legend has to say so.
+_LEGEND = {
+    "+paged": "[--limit N] [--offset N]",
+    "+range": "[--min-address ADDR] [--max-address ADDR]",
+    "+est": "[--estimate-output] (instead of --out, never with it)",
+    "+all": "[--all-instances] [--all-targets]",
+}
+_HEADER = ("# Every command also takes -i/--instance ID, --format {text,json,ndjson} and --out FILE;"
+           " a command that reads a target takes -t/--target SELECTOR.")
 
 _INDEX_LINE = re.compile(r"\s*[-*+] +\*\*[^*]+\*\* — (?P<entries>.*) → `(?P<pointer>[^`]+)`\s*$")
 _INDEX_ENTRY = re.compile(
@@ -101,19 +106,28 @@ def usage(parser: argparse.ArgumentParser, path: tuple[str, ...]) -> str:
     abbreviated = frozenset().union(*(_SHARED[tag] for tag in tags))
     shown = [action for action in shown
              if id(action) in grouped or not set(action.option_strings) & abbreviated]
-    formatter = argparse.HelpFormatter("bn " + " ".join(path), width=1 << 20)
+    # `color=False`: Python 3.14 colours usage by default when the environment
+    # asks for it, and an escape sequence must never reach a checked-in block.
+    formatter = argparse.HelpFormatter("bn " + " ".join(path), width=1 << 20, color=False)
     formatter.add_usage(None, shown, leaf._mutually_exclusive_groups, prefix="")
     return " ".join([*formatter.format_help().split(), *tags])
 
 
 def render_block(paths: list[tuple[str, ...]], parser: argparse.ArgumentParser) -> str:
     helps = {spec["path"]: spec["help"] for spec in cli._COMMANDS}
-    lines = [BEGIN, "```bash", _HEADER]
+    rows: list[str] = []
+    used: set[str] = set()
     for path in paths:
         if path not in helps:
             raise ValueError(f"the Command index names an unregistered command: {' '.join(path)}")
-        lines.append(f"{usage(parser, path)}  # {' '.join(helps[path].split())}")
-    return "\n".join([*lines, "```", END])
+        line = usage(parser, path)
+        used.update(word for word in line.split() if word in _LEGEND)
+        rows.append(f"{line}  # {' '.join(helps[path].split())}")
+    header = [_HEADER]
+    if used:
+        header.append("# A +label is shorthand, not an argument: " + "; ".join(
+            f"{tag} = {meaning}" for tag, meaning in _LEGEND.items() if tag in used))
+    return "\n".join([BEGIN, "```bash", *header, *rows, "```", END])
 
 
 def sync(skill_dir: Path, *, write: bool) -> list[Path]:

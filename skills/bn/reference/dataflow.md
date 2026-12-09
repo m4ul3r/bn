@@ -2,12 +2,14 @@
 
 `trace`, `dataflow` and `taint`: where a value comes from and where it goes. Core reads are in `reading.md`.
 
+**Contents:** Commands · Picking one · trace, defuse, values, callgraph · Taint: what you may claim · Backward frontier leaves · Forward frontier leaves and caveats · Model overlays (`--models FILE`)
+
 ## Commands
 
 <!-- synopsis:begin -->
 ```bash
 # Every command also takes -i/--instance ID, --format {text,json,ndjson} and --out FILE; a command that reads a target takes -t/--target SELECTOR.
-# +paged = [--limit N] [--offset N]; +range = [--min-address ADDR] [--max-address ADDR]; +est = [--estimate-output]; +all = [--all-instances] [--all-targets]
+# A +label is shorthand, not an argument: +est = [--estimate-output] (instead of --out, never with it)
 bn trace [--arg ARG] [--view {mlil,hlil}] [--max-depth MAX_DEPTH] [--interprocedural] [--ip-depth IP_DEPTH] [--mangled] identifier address +est  # Backward slice: trace a call argument through SSA use-def chains to its origin
 bn dataflow defuse --var VAR identifier +est  # Show the SSA definition site and use sites of a variable (argument set-up for a call whose under-recovered callee dropped its stack-passed args is disclosed as a call-model truncation)
 bn dataflow callgraph [--direction {callees,callers,both}] [--no-resolve-indirect] [--per-site] [--mangled] identifier +est  # Resolved callees/callers (indirect targets via value-set)
@@ -56,7 +58,7 @@ Everything taint reports is relative to Binary Ninja's lifted MLIL and to the mo
 
 | To claim | Require | Even then |
 |---|---|---|
-| No modeled flow reaches a sink (forward) | `diagnostics.safe_to_report_all_clear: true` | It is absence of a *modeled* sink flow, not absence of bugs; report every entry of `diagnostics.all_clear_caveats` with it |
+| No modeled flow reached an enabled sink class in this run (forward) | `diagnostics.safe_to_report_all_clear: true` | It is not absence of bugs. Report every entry of `diagnostics.all_clear_caveats` with it. `file_write`, `net_write` and `recv_overflow` sinks are off unless enabled with `--sink-class`, so name the classes the run covered |
 | This slice is the whole origin set (backward) | `diagnostics.safe_to_report_complete_slice: true` | False whenever a frontier leaf remains, the run was truncated, or a slice `origin.kind` is `unresolved` |
 | The sink argument is bounded | `bounded: true` on that sink in `sink_status[]` | A fact about that argument's value, not about bytes a pointer argument reads |
 | A specific access has this width or address | The instruction in `bn disasm <fn>` or `bn il <fn> --view llil` agrees with the MLIL | A lift that erases machine semantics (an x86-64 `0x67` address-size store lifted as a full-width one) is inherited by every claim; bn does not repair the lift |
@@ -108,7 +110,7 @@ How the walk reads a buffer, for interpreting those leaves:
 | `diagnostics.all_clear_caveats` (text `not covered:`) | For those same buffer seeds, what the callback gate does not cover: other copies of the pointer, indirect calls inside callees, pinned or value-set targets, computed jumps. Empty for `param:`, `var:`, `ret:` and scalar `arg:` seeds | Check those gaps by hand |
 | `return_value_unrecovered` | BN's IL lost a return value: the callee's returns carry no value while the result is used, or a descended internal call with tainted arguments has no MLIL result. A void function taking tainted arguments also trips it | `bn disasm` after the call: is the return register used? |
 | `source_seed_misanchored` | A scanf-family `call:` source seeds the model's whole destination range, and BN recovered a stale extra argument. No destination is dropped | Compare the call's real arguments in `bn disasm` |
-| `format_destination_unrecovered` | A constant format writes more destinations than BN recovered arguments; names the missing count | Seed those pointers by hand |
+| `format_destination_unrecovered` | A constant format writes more destinations than BN recovered arguments; names the missing count. Its absence does not prove every destination was recovered: only the format's start is checked for read-only storage, and a positional format (`%2$s`) is not checked at all | Seed those pointers by hand |
 | `varargs_not_followed` | A correctly variadic callee received `...` arguments the walk does not track. Not evidence that the prototype is wrong | Model the callee with `--models` |
 | `prototype_status_unknown` | BN could not determine whether the callee is variadic | `bn proto get <callee>` before diagnosing |
 | `signature_under_recovered` | Confirmed extra arguments disagree with a nonvariadic prototype | Repair with `bn proto set`, re-run |

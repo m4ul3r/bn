@@ -2,12 +2,13 @@
 
 Use this reference when changing a BNDB. Every mutation verifies its requested state by readback; a saved `.bndb` is the durable artifact. `bundle function` is a read/export command in `reference/reading.md`.
 
+**Contents:** Commands · The loop · Statuses and exit codes · Output and compact status (compact status keys) · Per-command notes (comments and tags, `symbol rename`, type strings, `proto set`, `types declare`, `struct field set`, `function create`, `function delete`, `class apply-types`, `go rename`) · Previews and library types · Batch apply (op kinds and required fields)
+
 ## Commands
 
 <!-- synopsis:begin -->
 ```bash
 # Every command also takes -i/--instance ID, --format {text,json,ndjson} and --out FILE; a command that reads a target takes -t/--target SELECTOR.
-# +paged = [--limit N] [--offset N]; +range = [--min-address ADDR] [--max-address ADDR]; +est = [--estimate-output]; +all = [--all-instances] [--all-targets]
 bn symbol rename [--kind {auto,function,data}] [--preview] [--summary] [--verbose] identifier new_name  # Rename a symbol
 bn proto set [--preview] [--summary] [--verbose] identifier prototype  # Set a prototype
 bn local rename [--preview] [--summary] [--verbose] function variable new_name  # Rename a local
@@ -31,19 +32,19 @@ bn batch apply [--preview] [--summary] [--verbose] manifest  # Apply a JSON mani
 ```
 <!-- synopsis:end -->
 
-A typical session:
+A typical session. Each line is run live; add `--preview` to any of them first to see the diff without keeping it:
 
 ```bash
-bn symbol rename sub_401000 parse_record --preview
+bn symbol rename sub_401000 parse_record
 bn proto set parse_record 'int parse_record(char *buf, int len)'
-bn local list parse_record --format json
-bn local rename parse_record <local_id> record_len --preview
-bn types declare 'struct Record { uint32_t length; };' --preview
-bn data retype 0x404000 'Record[8]' --preview
-bn struct field set Record 0x4 flags uint32_t --preview
-bn comment set --address 0x402010 'length comes from header' --preview
-bn tag add 0x402010 --type Bookmarks --data 'review bound' --preview
-bn batch apply -t <selector> /tmp/changes.json --preview
+bn local list parse_record --format json                 # take local_id from here
+bn local rename parse_record <local_id> record_len
+bn types declare 'struct Record { uint32_t length; };'
+bn data retype 0x404000 'Record[8]'
+bn struct field set Record 0x4 flags uint32_t
+bn comment set --address 0x402010 'length comes from header'
+bn tag add 0x402010 --type Bookmarks --data 'review bound'
+bn proto get parse_record                                # read back
 bn save
 ```
 
@@ -79,7 +80,7 @@ A failed batch returns one row per submitted op.
 
 | Exit | Meaning |
 |---|---|
-| 0 | Every op `verified` or `noop` |
+| 0 | A measured run with no classified failure. A partial preview also exits 0: inspect `preview_skipped` for `not_previewed` writes before applying |
 | 2 | CLI parser, file, routing, read or transport error; nothing was classified as a mutation failure |
 | 3 | A failure status: `unsupported`, `verification_failed`, `invalid_request`, `rollback_failed`, `internal_error`. A refusal before send carries `observed.request_sent: false`; a bridge-side one may carry `observed: {}` |
 | 4 | The result could not be measured (`measured: false`). Inspect the view; an unknown count is not zero |
@@ -97,7 +98,7 @@ Mutations print a compact **text status line** by default. Use `--format json --
 
 ### Compact status keys
 
-Keys of `--format json --summary`. Default text shows fewer; full JSON is the detailed audit. The first eleven rows are always present; the rest appear only when they apply.
+Keys of `--format json --summary`. Default text shows fewer; full JSON is the detailed audit. The keys through `dirty_after` are always present; the rest appear only when they apply.
 
 | key | meaning |
 |---|---|
@@ -193,7 +194,7 @@ bn local retype ns::dispatch <this_local_id> 'struct `ns::Widget`*'
 
 ## Previews and library types
 
-Binary Ninja cannot undo a type-library import, so **a preview never imports**.
+Binary Ninja cannot undo a type-library import, so **a preview parses without importing**. Analysis the preview triggers can still leave new type IDs behind, which is what the retained-type guard below catches.
 
 - When the text needs a type-library or type-archive type the view lacks (`pid_t`, `FILE*`, `struct timespec` by value), the operation fails `unsupported` (exit 3) with a message starting `not previewed:`, and nothing is imported. Run it live to import.
 - `observed.library_name_matches` is a by-name lookup of names in the text that a loaded library defines. It is not a dependency list: a member merely named `FILE` is listed too. `observed.library_types` (for a tag only pointed at, `struct timespec* p;`) comes from the parsed types' own references.

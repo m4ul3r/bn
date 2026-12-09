@@ -1,6 +1,6 @@
 # bn reference — installing the plugin and skills
 
-`bn plugin install/uninstall` and `bn skill install/uninstall` in detail: what each replaces, refuses and removes. Open only when an install or uninstall refuses or must be forced; `runtime.md` has the commands.
+`bn plugin install/uninstall` and `bn skill install/uninstall` in detail: what each replaces, refuses and removes. **Read this before any uninstall or `--force`:** both can discard local edits in a marked copy, and a bare `bn skill uninstall` acts on every known skills root. `runtime.md` has the commands.
 
 ```bash
 bn skill install --mode copy --force     # refresh a marked copy; discards its local edits

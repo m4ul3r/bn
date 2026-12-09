@@ -1,12 +1,15 @@
 # bn reference — reading
 
 Core read commands and JSON shapes for the `bn` skill. Specialist reads live beside this file: `evidence.md` (ABI call evidence, tables, hidden code surface), `dataflow.md` (`trace`, `dataflow`, `taint`), `classes.md` (C++ classes, vtables, RTTI) and `decompile_warnings.md` (what each `warning[<code>]` on a decompile means). See `../SKILL.md` for the map.
+
+**Contents:** Commands (synopsis, forms, notes per command) · Data-symbol pagination cost · JSON reads and coverage (row shapes, hex addresses, when absence is proven) · Caller-static mapping
+
 ## Commands
 
 <!-- synopsis:begin -->
 ```bash
 # Every command also takes -i/--instance ID, --format {text,json,ndjson} and --out FILE; a command that reads a target takes -t/--target SELECTOR.
-# +paged = [--limit N] [--offset N]; +range = [--min-address ADDR] [--max-address ADDR]; +est = [--estimate-output]; +all = [--all-instances] [--all-targets]
+# A +label is shorthand, not an argument: +paged = [--limit N] [--offset N]; +range = [--min-address ADDR] [--max-address ADDR]; +est = [--estimate-output] (instead of --out, never with it); +all = [--all-instances] [--all-targets]
 bn target info [--verbose] +est +all  # Show one target
 bn target list  # List open BinaryView targets
 bn function list [--count] [--sort {address,size,name}] [--reverse] [--mangled] [--min-size N] [--named | --unnamed] +paged +range +est +all  # List functions
@@ -110,7 +113,7 @@ Most collections use `{kind, items, total, offset, limit, returned, has_more}`. 
 | Read | Rows or payload |
 |---|---|
 | `strings` | `.items[].value` |
-| `function list` / `function search`, `imports`, `exports` | `.items[].name`, `.items[].address` |
+| `function list` / `function search`, `imports`, `exports` | `.items[].name`, `.items[].address`; function rows also carry `.size` (bytes; null with `.size_known: false`) |
 | `sections` | `.items[].name`, `.start`, `.end`, `.length`, `.semantics` |
 | `types` | `.items[].decl`, `.layout`, and aggregate `.members[]` |
 | `local list` → `.items[]` | same list retained under `.locals`; rows carry `.local_id`; stack rows carry `.distance_to_next_slot` (slot pitch, not object size; the top negative slot measures to entry-SP offset 0 even when no slot is recovered there) |
