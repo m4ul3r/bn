@@ -9,7 +9,7 @@ Use `bn` for Binary Ninja reads and writes through the bridge. In an OMP session
 
 ## Working rules
 
-- Discover syntax with `bn help <group>` or `bn <command> --help`; `bn capabilities --format json` is the registry-derived command index. Open the reference that matches the current task: `reference/reading.md` for read commands and JSON shapes, `reference/mutating.md` for writes, or `reference/runtime.md` for routing, sessions, and output.
+- Discover syntax with `bn help <group>` or `bn <command> --help`; `bn capabilities --format json` is the registry-derived command index. Open only the reference the Command index names for the command in hand; each is self-contained. Two more have no index line: `reference/decompile_warnings.md` explains each `warning[<code>]` a decompile prints, and `reference/install.md` covers plugin/skill install refusals and `--force`.
 - Select the target shown by `bn target list`. One open target needs no `-t`; several require `-t <selector>` or a deliberate pin. When concurrent agents share a project or process environment, pass `-i <instance>` and `-t <selector>` explicitly on target commands. Do not change shared `instance use` / `target use` pins during fan-out. Name a new headless bridge with `bn session start <path> --instance-id <id>`; that command returns the selector to use. `BN_CACHE_DIR` also scopes the instance registry: set it on every bn command or none. A shared cached database (`<cache>/bndb/`) is restored only for the instance or project that saved it; for any other, the load opens the raw bytes and its note prints the `bn load <entry>` that restores it. For a long load, `session start --detach` and then `session status <job> --wait`.
 - Check `analysis_state` before treating a short function or string list as complete. A quick-loaded view has partial function discovery, and analysis-dependent reads can refuse until `bn refresh`.
 - Bound large reads with `--limit`, `--lines`, `--out`, or `--estimate-output`. `BN_SPILL_TOKENS` opt-in replaces oversized stdout with an artifact envelope, so a pipe may search the envelope rather than the data. Check stderr and the envelope before concluding that a search had no match.
@@ -19,7 +19,10 @@ Use `bn` for Binary Ninja reads and writes through the bridge. In an OMP session
 
 ## Command index
 
-- **Read** — `target info/list`, `function list/search/info/cfg/structured-il`, `decompile`, `il`, `disasm`, `xrefs`, `callsites`, `evidence function/xrefs/table/message/init/calls/orient/surface/virtual-call`, `trace`, `dataflow defuse/callgraph/values`, `taint forward/backward/models`, `go functions`, `proto get`, `local list`, `data vars/symbols`, `read`, `types [show]`, `struct show`, `class list/show`, `strings`, `imports`, `exports`, `sections`, `tag list/get/types`, `comment list/get`, `bundle function` → `reference/reading.md`
+- **Read** — `target info/list`, `function list/search/info/cfg/structured-il`, `decompile`, `il`, `disasm`, `xrefs`, `callsites`, `go functions`, `proto get`, `local list`, `data vars/symbols`, `read`, `types [show]`, `struct show`, `strings`, `imports`, `exports`, `sections`, `tag list/get/types`, `comment list/get`, `bundle function` → `reference/reading.md`
+- **Evidence** — `evidence function/xrefs/table/message/init/calls/orient/surface/virtual-call` → `reference/evidence.md`
+- **Dataflow** — `trace`, `dataflow defuse/callgraph/values`, `taint forward/backward/models` → `reference/dataflow.md`
+- **Classes** — `class list/show` → `reference/classes.md`
 - **Mutate** — `symbol rename`, `proto set`, `local rename/retype`, `comment set/delete`, `struct field set/rename/delete`, `types declare`, `class apply-types`, `data retype`, `function create/delete`, `tag add/remove`, `tag type create/remove`, `go rename`, `batch apply` → `reference/mutating.md`
 - **Discover** — `capabilities` → `reference/runtime.md`
 - **Session** — `load`, `save`, `close`, `refresh`, `session start/list/stop/restart/status`, `instance list/find/gc`, `target close` → `reference/runtime.md`

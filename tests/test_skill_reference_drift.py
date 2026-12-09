@@ -13,7 +13,9 @@ fail when either side drifts:
 * every batch op kind and its required fields appear in `mutating.md` -- the batch
   path has no argparse layer, so an undocumented field name is discovered only by an
   atomic apply failing and reverting N good ops;
-* the shipped `function list` / mutation flags agents re-invented stay documented;
+* the mutation output flags agents re-invented stay documented (each command's own
+  flags are no longer hand-kept: `tests/test_skill_synopsis.py` holds the generated
+  synopsis to the parser);
 * the compact mutation-status key table names exactly the keys the formatters emit
   -- #684 made that schema the signal that stops an agent discarding real work, so
   an omitted key is a consumer that never learns to check it;
@@ -53,9 +55,9 @@ COMMAND_INDEX_HEADING = "## Command index"
 # find `tag list` on the Read line does not run it.
 REQUIRED_INDEX_GROUPS = {
     "capabilities": ("Discover",),
-    "dataflow": ("Read",),
+    "dataflow": ("Dataflow",),
     "exports": ("Read",),
-    "taint": ("Read",),
+    "taint": ("Dataflow",),
     "tag": ("Read", "Mutate"),
     "go": ("Read", "Mutate"),
 }
@@ -1073,7 +1075,8 @@ def test_the_command_index_is_readable(skill):
 # no test noticing. A rename must update this pin AND every skill sentence that
 # names the category, in the same commit.
 EXPECTED_INDEX_CATEGORIES = {
-    SKILL: frozenset({"Read", "Mutate", "Discover", "Session", "Tooling", "Escape hatch"}),
+    SKILL: frozenset({"Read", "Evidence", "Dataflow", "Classes", "Mutate", "Discover",
+                      "Session", "Tooling", "Escape hatch"}),
     PROJECT_SKILL: frozenset({"Projects", "Findings"}),
 }
 
@@ -1181,15 +1184,6 @@ def test_mutating_reference_documents_the_output_flags(mutation_engine):
     # The compact default itself has to be stated, or an agent still expects the
     # old full-JSON default and parses the wrong thing.
     assert "status line" in text or "status summary" in text
-
-
-def test_reading_reference_documents_the_function_list_flags():
-    """#650: `--sort` / `--reverse` / `--min-size` / `--mangled` all ship, and all
-    were absent from `reading.md` -- so two agents wrote the same python to sort
-    functions by size."""
-    text = READING.read_text(encoding="utf-8")
-    for flag in ("--sort", "--reverse", "--min-size", "--mangled", "--named", "--unnamed"):
-        assert flag in text, f"`function list` flag {flag!r} undocumented in reading.md"
 
 
 def test_reading_reference_leaf_keys_match_the_handlers(mutation_engine):

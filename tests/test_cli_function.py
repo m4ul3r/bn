@@ -3528,7 +3528,7 @@ def test_the_reading_reference_documents_the_multi_identifier_decompile_676():
     synopsis = [line for line in doc.splitlines()
                 if line.startswith("bn decompile ")]
     assert synopsis, "the reference no longer carries a `bn decompile` synopsis"
-    assert any(line.count("<fn>") > 1 for line in synopsis), (
+    assert any("IDENTIFIER [IDENTIFIER ...]" in line for line in synopsis), (
         "the synopsis documents a single identifier while the parser takes "
         f"N: {synopsis}")
 
