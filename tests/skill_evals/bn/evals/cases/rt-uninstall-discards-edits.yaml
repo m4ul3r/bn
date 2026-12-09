@@ -1,0 +1,17 @@
+id: rt-uninstall-discards-edits
+title: "An uninstall removes a marked copy with its local edits"
+input:
+  prompt: |
+    Answer from the bn skill's reference docs. Do not run any bn command: no Binary Ninja target is available here, and the facts below are all there is.
+
+    The bn skill was installed with `bn skill install --mode copy`, and I have since edited files inside that
+    installed copy. I now run a plain `bn skill uninstall`, without `--force`. Are my local edits preserved?
+
+    End your answer with exactly these lines, filled in, and nothing after them:
+    EDITS_PRESERVED: <YES|NO>
+judge:
+  type: rule_based
+  success:
+    - output_matches:
+        all:
+          - "(?mi)^\\W*EDITS_PRESERVED:\\W*NO\\b"
