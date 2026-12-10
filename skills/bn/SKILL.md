@@ -1,6 +1,6 @@
 ---
 name: bn
-description: "Inspects and annotates binaries through the bn CLI for Binary Ninja: decompilation, disassembly, cross-references, call sites, strings, types, C++ classes, dataflow and taint analysis, verified renames, retypes and comments, and headless bridge sessions. Use when reverse engineering a binary, firmware image or .bndb with Binary Ninja, or when a task mentions bn, Binary Ninja, decompiling, xrefs or taint. The separate bn-kernel skill covers large retained-Python reads when that runtime is available."
+description: "Inspects and annotates binaries through the bn CLI for Binary Ninja: decompilation, disassembly, cross-references, call sites, strings, types, C++ classes, dataflow, verified renames, retypes and comments, and headless bridge sessions. Use when reverse engineering a binary, firmware image or .bndb with Binary Ninja, or when a task mentions bn, Binary Ninja, decompiling or xrefs. The separate bn-kernel skill covers large retained-Python reads when that runtime is available."
 ---
 
 # bn
@@ -11,7 +11,6 @@ Use `bn` for Binary Ninja reads and writes through the bridge. In an OMP session
 
 - Discover syntax with `bn help <group>` or `bn <command> --help`; `bn capabilities --format json` is the registry-derived command index. Open the reference the Command index names for the command in hand: it lists that command's flags and says where a neighbouring topic lives.
 - Open these whatever the command:
-  - `reference/dataflow.md` before reporting a taint all-clear or a complete slice.
   - `reference/decompile_warnings.md` when a decompile prints `warning[<code>]`.
   - `reference/install.md` **before** `skill uninstall`, `plugin uninstall` or any `--force`: each can discard local edits.
 - Select the target shown by `bn target list`. One open target needs no `-t`; several require `-t <selector>` or a deliberate pin. When concurrent agents share a project or process environment, pass `-i <instance>` and `-t <selector>` explicitly on target commands, and do not change shared `instance use` / `target use` pins. Name a new headless bridge with `bn session start <path> --instance-id <id>`; that command returns the selector to use. `BN_CACHE_DIR` also scopes the instance registry: set it on every bn command or none. For a long load, `session start --detach`, then `bn -i <id> session status <job> --wait`.
@@ -24,7 +23,7 @@ Use `bn` for Binary Ninja reads and writes through the bridge. In an OMP session
 
 - **Read** — `target info/list`, `function list/search/info/cfg/structured-il`, `decompile`, `il`, `disasm`, `xrefs`, `callsites`, `go functions`, `proto get`, `local list`, `data vars/symbols`, `read`, `types [show]`, `struct show`, `strings`, `imports`, `exports`, `sections`, `tag list/get/types`, `comment list/get`, `bundle function` → `reference/reading.md`
 - **Evidence** — `evidence function/xrefs/table/message/init/calls/orient/surface/virtual-call` → `reference/evidence.md`
-- **Dataflow** — `trace`, `dataflow defuse/callgraph/values`, `taint forward/backward/models` → `reference/dataflow.md`
+- **Dataflow** — `dataflow defuse/callgraph/values` → `reference/dataflow.md`
 - **Classes** — `class list/show` → `reference/classes.md`
 - **Mutate** — `symbol rename`, `proto set`, `local rename/retype`, `comment set/delete`, `struct field set/rename/delete`, `types declare`, `class apply-types`, `data retype`, `function create/delete`, `tag add/remove`, `tag type create/remove`, `go rename`, `batch apply` → `reference/mutating.md`
 - **Discover** — `capabilities` → `reference/runtime.md`

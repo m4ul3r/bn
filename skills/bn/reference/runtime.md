@@ -126,7 +126,7 @@ bn -i triage-1 target info
 bn -i triage-1 refresh
 ```
 
-- `--quick` skips the full analysis pass. Sections and imports are usable at once; function listings are partial, strings can refuse, and xrefs, callsites and taint need analysis. **All mutations refuse a quick-loaded target until `bn refresh`.** Check `analysis_state` before a complete survey.
+- `--quick` skips the full analysis pass. Sections and imports are usable at once; function listings are partial, strings can refuse, and xrefs and callsites need analysis. **All mutations refuse a quick-loaded target until `bn refresh`.** Check `analysis_state` before a complete survey.
 - `decompile --force-analysis` analyzes one existing function; it does not replace `bn refresh`.
 - `--quick` never restores a cached database; the note names the skipped entry and the `bn load <entry>` that restores it.
 - **While `bn refresh` runs, reads answer at once and writes queue**: `py exec`, every mutation, `save`, `close` and `decompile --force-analysis` wait until it finishes. After about two seconds the CLI prints `bn: <op> is waiting for the running refresh (started Ns ago) to finish` on stderr. A second `bn refresh` refuses immediately.

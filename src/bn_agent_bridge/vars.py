@@ -1,6 +1,6 @@
 """State-free variable discovery and serialization helpers.
 
-These are the read-only variable helpers shared by decompile, bundle, taint, and
+These are the read-only variable helpers shared by decompile, bundle, and
 the mutation verify/restore paths. They operate purely on Binary Ninja ``func``/
 ``var`` objects (no bridge instance state), so they live here as module-level
 free functions. The bridge keeps a thin delegating shim for each one.

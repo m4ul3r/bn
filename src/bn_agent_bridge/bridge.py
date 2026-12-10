@@ -38,7 +38,6 @@ from . import read_go
 from . import read_listing
 from . import read_misc
 from . import read_tags
-from . import read_taint_slice
 from . import read_types
 from . import read_xrefs
 from . import vars as vars_mod
@@ -84,7 +83,7 @@ except Exception:  # ImportError or UIPluginInHeadlessError
 PLUGIN_BUILD_ID = build_id_for_file(Path(__file__).resolve())
 # Whole-package fingerprint captured at import time: the code this live process
 # is actually running. `doctor` compares it to the on-disk package so an edited
-# engine module (e.g. taint_engine.py) is flagged stale, not just bridge.py (#161).
+# engine module (e.g. mutation_engine.py) is flagged stale, not just bridge.py (#161).
 ENGINE_BUILD_ID = build_id_for_package(Path(__file__).resolve().parent)
 # The checkout this process's code came from (symlinks resolved, so a GUI
 # plugin symlinked into BN's plugins dir names its source tree). Published in
@@ -4836,12 +4835,6 @@ class BinaryNinjaBridge:
     def _pvs_determined(self, *a, **k):
         return il_format._pvs_determined(*a, **k)
 
-    def _taint(self, *a, **k):
-        return read_taint_slice._taint_op(self.ctx, *a, **k)
-
-    def _taint_models(self, *a, **k):
-        return read_taint_slice._taint_models_op(self.ctx, *a, **k)
-
     def _call_destination_value(self, *a, **k):
         return read_evidence._call_destination_value(self.ctx, *a, **k)
 
@@ -4896,32 +4889,6 @@ class BinaryNinjaBridge:
 
     def _iter_il_instructions(self, *a, **k):
         return il_format._iter_il_instructions(*a, **k)
-
-    @staticmethod
-    def _ssa_vars_from(*a, **k):
-        return read_taint_slice._ssa_vars_from(*a, **k)
-
-    def _build_backward_trace(self, *a, **k):
-        return read_taint_slice._build_backward_trace(self.ctx, *a, **k)
-
-    def _is_parameter_ssa_var(self, *a, **k):
-        return read_taint_slice._is_parameter_ssa_var(self.ctx, *a, **k)
-
-    def _resolve_callee(self, *a, **k):
-        return read_taint_slice._resolve_callee(self.ctx, *a, **k)
-
-    def _resolve_thunk(self, *a, **k):
-        return read_taint_slice._resolve_thunk(self.ctx, *a, **k)
-
-    @staticmethod
-    def _extract_dest_address(*a, **k):
-        return read_taint_slice._extract_dest_address(*a, **k)
-
-    def _find_return_vars(self, *a, **k):
-        return read_taint_slice._find_return_vars(self.ctx, *a, **k)
-
-    def _backward_slice(self, *a, **k):
-        return read_taint_slice._backward_slice(self.ctx, *a, **k)
 
     def _xrefs(self, *a, **k):
         return read_xrefs._xrefs(self.ctx, *a, **k)
@@ -5510,8 +5477,7 @@ class BinaryNinjaBridge:
     # Every method body moved to mutation_engine.py as a free function taking
     # the BridgeContext (self.ctx). These thin shims keep the bridge method
     # names alive so the op binders and the test suite (which call many of
-    # these directly) keep working -- the existing _taint -> taint_engine
-    # pattern.
+    # these directly) keep working.
     def _guess_type_affected_functions(self, *a, **k):
         return mutation_engine._guess_type_affected_functions(self.ctx, *a, **k)
 
@@ -6316,15 +6282,6 @@ def _bind_possible_values(bridge, params, target):
     return bridge._possible_values(target, params["identifier"], params["at"])
 
 
-@op("taint", lock="read")
-def _bind_taint(bridge, params, target):
-    return bridge._taint(target, params)
-
-
-@op("taint_models", lock="read")
-def _bind_taint_models(bridge, params, target):
-    return bridge._taint_models(target, params)
-
 
 @op("cfg", lock="read")
 def _bind_cfg(bridge, params, target):
@@ -6499,21 +6456,6 @@ def _bind_init_arrays(bridge, params, target):
     return bridge._init_arrays(
         target,
         limit=int(params.get("limit", 64)),
-    )
-
-
-@op("backward_slice", lock="read")
-def _bind_backward_slice(bridge, params, target):
-    return bridge._backward_slice(
-        target,
-        str(params["identifier"]),
-        str(params["address"]),
-        arg_index=int(params.get("arg_index", 0)),
-        view=str(params.get("view", "mlil")),
-        max_depth=int(params.get("max_depth", 50)),
-        interprocedural=_validate_bool(params.get("interprocedural"), label="interprocedural", default=False),
-        ip_depth=int(params.get("ip_depth", 2)),
-        mangled=_validate_bool(params.get("mangled"), label="mangled", default=False),
     )
 
 

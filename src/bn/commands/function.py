@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import cli
-from ..cli import _call, _depth_int, _effective_limit, _mutate, _non_negative_int, _parse_line_range, _pick, _positive_depth_int, _positive_int, _refuse_count_only_slices, arg, command, demangle_compat_arg, mangled_arg, mutex, mutation_output_args, preview_arg, read_text_input
+from ..cli import _call, _effective_limit, _mutate, _non_negative_int, _parse_line_range, _pick, _positive_int, _refuse_count_only_slices, arg, command, demangle_compat_arg, mangled_arg, mutex, mutation_output_args, preview_arg, read_text_input
 from ..formatters import (
     disclosure_boundary,
     _render_call_descriptors_text,
@@ -27,7 +27,6 @@ from ..formatters import (
     _render_orient_text,
     _render_pointer_table_text,
     _render_structured_il_text,
-    _render_trace_text,
     _render_xrefs_any_text,
     _render_xrefs_text,
     _quick_partial_prefix,
@@ -1315,54 +1314,4 @@ def _evidence_init(args: argparse.Namespace) -> int:
         require_target=True,
         text_renderer=_render_init_arrays_text,
         stem="init-arrays",
-    )
-
-
-@command("trace",
-         help="Backward slice: trace a call argument through SSA use-def chains to its origin",
-         target=True,
-         prefer_when="backward-slice a single call argument to its origin; "
-                     "use taint backward for general sink-to-source slicing",
-         see_also=("taint backward",),
-         args=[
-             arg("identifier", help="Function name or entry address containing the call"),
-             arg("address", help="Address of the call instruction to trace from (hex 0x.. or decimal)"),
-             arg("--arg", type=_non_negative_int, default=0,
-                 help="Zero-based argument index to trace (default: 0)"),
-             arg("--view", default="mlil", choices=("mlil", "hlil"),
-                 help="IL view for SSA walking (default: mlil, broadest call coverage; "
-                      "hlil misses calls whose return value is assigned)"),
-             arg("--max-depth", type=_positive_depth_int, default=50,
-                 help="Maximum trace steps before truncation (>= 1; default: 50)"),
-             arg("--interprocedural", action="store_true", default=False,
-                 help="Follow return values across call boundaries into callees. "
-                      "Out-pointer/output-parameter writes are NOT followed; a value "
-                      "loaded from a local an earlier call filled by-address is "
-                      "reported as `interprocedural_out_param_not_followed` (naming "
-                      "the callee), not traced into the callee (#416). The same "
-                      "out-pointer fill is reported as `out_param_not_followed` in "
-                      "intra mode (this flag off), for a call in the same function."),
-             arg("--ip-depth", type=_depth_int, default=2,
-                 help="Max call depth for interprocedural tracing (default: 2; 0 disables crossing)"),
-             mangled_arg(),
-         ],
-         estimable=True)
-def _trace(args: argparse.Namespace) -> int:
-    return _call(
-        args,
-        "backward_slice",
-        {
-            "identifier": args.identifier,
-            "address": args.address,
-            "arg_index": args.arg,
-            "view": args.view,
-            "max_depth": args.max_depth,
-            "interprocedural": args.interprocedural,
-            "ip_depth": args.ip_depth,
-            "mangled": args.mangled,
-        },
-        require_target=True,
-        contextual_hints=True,
-        text_renderer=lambda v: _render_trace_text(v, mangled=args.mangled),
-        stem="trace",
     )

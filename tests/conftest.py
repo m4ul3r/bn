@@ -703,9 +703,6 @@ _COLOR_FORCING_VARS = ("FORCE_COLOR", "CLICOLOR_FORCE", "PYTHON_COLORS")
 #: the per-test and per-session gates cannot scrub different sets:
 #:
 #: - the color-forcing trio above;
-#: - `BN_TAINT_MODELS`, which the CLI reads directly (dataflow.py, #615 review
-#:   F6): an ambient overlay silently changes taint semantics, and a malformed
-#:   one fails the run outright;
 #: - `BN_INSTANCE`, which is "the same effect as always passing -i"
 #:   (runtime.md) and silently redirects instance resolution for any test that
 #:   does not pin one -- most visibly `session stop`'s no-sticky-fallback
@@ -723,7 +720,6 @@ _COLOR_FORCING_VARS = ("FORCE_COLOR", "CLICOLOR_FORCE", "PYTHON_COLORS")
 #: which runs after both gates.
 SCRUBBED_ENV_VARS = (
     *_COLOR_FORCING_VARS,
-    "BN_TAINT_MODELS",
     "BN_INSTANCE",
     "BN_SPILL_TOKENS",
     "BN_TARGET",
@@ -746,8 +742,8 @@ def _apply_hermetic_env(patch: pytest.MonkeyPatch) -> None:
     #
     # HERE rather than in `_hermetic_env`, for the reason this function exists:
     # a rule that lives only at function scope misses every session-scoped
-    # spawner, which is exactly how an ambient `BN_TAINT_MODELS` reached the
-    # shared bridge (#730). Pinned, not scrubbed: a name that is both would
+    # spawner, which is exactly how an ambient variable reached the shared
+    # bridge (#730). Pinned, not scrubbed: a name that is both would
     # make `tests/test_suite_isolation.py`'s polluted child contradict the
     # scrub it asserts.
     patch.setenv("BN_IDLE_TIMEOUT", str(_TEST_BRIDGE_IDLE_TIMEOUT))
@@ -760,10 +756,9 @@ def _hermetic_session_env() -> Iterator[None]:
     `_hermetic_env` below is function-scoped, and pytest builds session-scoped
     fixtures FIRST -- so anything that spawns a process at session scope
     captured `os.environ` before a single variable had been scrubbed. The
-    shared bridge is exactly that: it inherited an ambient `BN_TAINT_MODELS`
-    into a process that OUTLIVES the test which started it, where no later
-    `monkeypatch.delenv` can reach it, and the taint lane then ran against the
-    developer's model overlay (a malformed one failing the run outright).
+    shared bridge is exactly that: it inherited the ambient environment into a
+    process that OUTLIVES the test which started it, where no later
+    `monkeypatch.delenv` can reach it.
     Before the shared bridge existed every bridge was spawned inside a test,
     after the per-test scrub, which is why the hole only opened now.
 

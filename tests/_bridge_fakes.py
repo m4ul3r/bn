@@ -144,7 +144,7 @@ def _load_bridge(monkeypatch):
     package_name = "bn_test_bridge"
     module_name = f"{package_name}.bridge"
     # Purge every cached bn_test_bridge.* submodule (bridge + its helper modules
-    # il_format/vars/seam/_shared/op_registry/taint_engine/...) so each load
+    # il_format/vars/seam/_shared/op_registry/il_walk/...) so each load
     # re-imports them against THIS call's fake `binaryninja`. Without this, a
     # helper module loaded by an earlier _load_bridge stays bound to a stale
     # fake_bn, and patches against the fresh `bridge.bn` never reach it.
@@ -1616,7 +1616,7 @@ class _ClosableBV:
 
 
 # ---------------------------------------------------------------------------
-# backward_slice tests
+# MLIL SSA fakes
 # ---------------------------------------------------------------------------
 
 class SSAVariable:

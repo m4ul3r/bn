@@ -374,262 +374,6 @@ def test_text_renderer_failure_becomes_clean_error(fake_transport, capsys):
     assert "<unknown>" in capsys.readouterr().out
 
 
-# --- arg_under_recovered frontier rendering (Thread A) -----------------------
-
-def test_render_arg_under_recovered_leaf():
-    from bn.formatters import _render_grouped_leaves
-    leaf = {"kind": "arg_under_recovered", "address": "0x40130a",
-            "callee": {"name": "_M_create", "address": "0x3000"},
-            "recovered_params": 1, "dropped_args": [1],
-            "note": 'tainted arg(s) [1] ... apply `bn proto set _M_create "<prototype>"` ...'}
-    out = "\n".join(_render_grouped_leaves([leaf]))
-    assert "arg_under_recovered @ 0x40130a" in out
-    assert "_M_create" in out
-    assert "recovered 1 param" in out
-    assert "proto set _M_create" in out
-
-
-def test_arg_under_recovered_leaves_group_per_callee():
-    from bn.formatters import _render_grouped_leaves
-    mk = lambda addr: {"kind": "arg_under_recovered", "address": addr,
-                       "callee": {"name": "f", "address": "0x3000"},
-                       "recovered_params": 1, "dropped_args": [1], "note": "n"}
-    out = "\n".join(_render_grouped_leaves([mk("0x10"), mk("0x20")]))
-    assert "[2 leaves]" in out                             # two call sites of f collapse
-
-
-# --- demangled names in taint / trace text (#1001 item 4) --------------------
-
-_CXX_TAINT = {
-    "direction": "forward",
-    "function": {"name": "_Z9load_userPK4Conn", "display_name": "load_user",
-                 "address": "0x402000"},
-    "sources": ["arg:recv:1"],
-    "reached_sinks": [{
-        "sink": {"class": "path_injection",
-                 "callee": "ZN5store4openEPKc", "callee_symbol": "_ZN5store4openEPKc",
-                 "callee_display_name": "store::open",
-                 "address": "0x402080", "tainted_arg_index": 1},
-        "path": [],
-        "metrics": {"steps": 4, "fns_spanned": 2, "traverses_unresolved": False},
-        "signature": {"rendered": "arg:recv:1 → _Z8read_keyPc → [path_injection] ZN5store4openEPKc",
-                      "rendered_display": "arg:recv:1 → read_key → [path_injection] store::open",
-                      "rendered_symbol": "arg:recv:1 → _Z8read_keyPc → [path_injection] _ZN5store4openEPKc"},
-    }],
-    "leaves": [{"kind": "unmodeled_callee", "address": "0x402040",
-                "callee": {"name": "_ZN5cache3getEi", "display_name": "cache::get",
-                           "address": "0x403000"},
-                "tainted_args": [0]}],
-}
-
-
-def test_taint_text_names_functions_demangled_unless_mangled_1001():
-    from bn.formatters import _render_taint_text
-    out = _render_taint_text(_CXX_TAINT)
-    assert out.splitlines()[0] == "forward taint in load_user @ 0x402000"
-    assert ("[path_injection] store::open @ 0x402080 (arg 1)   "
-            "arg:recv:1 → read_key → [path_injection] store::open") in out
-    assert "unmodeled_callee @ 0x402040  -> cache::get @ 0x403000" in out
-    raw = _render_taint_text(_CXX_TAINT, mangled=True)
-    assert raw.splitlines()[0] == "forward taint in _Z9load_userPK4Conn @ 0x402000"
-    # --mangled prints the REAL symbol, not the model key (leading `_` restored),
-    # in the row head and its signature alike.
-    assert ("[path_injection] _ZN5store4openEPKc @ 0x402080 (arg 1)   "
-            "arg:recv:1 → _Z8read_keyPc → [path_injection] _ZN5store4openEPKc") in raw
-    assert "-> _ZN5cache3getEi @ 0x403000" in raw
-
-
-def test_trace_header_names_function_and_callee_demangled_unless_mangled_1001():
-    from bn.formatters import _render_trace_text
-    value = {"function": "_Z8run_toolPK3Req", "function_display_name": "run_tool",
-             "function_address": "0x401660", "target_address": "0x401804", "arg_index": 1,
-             "arg_label": {"index": 1, "register": "x1", "callee": "_ZN3app4execEPPc",
-                           "callee_display_name": "app::exec"},
-             "callee": "_ZN3app4execEPPc", "trace": [], "hints": []}
-    assert _render_trace_text(value).splitlines()[:2] == [
-        "backward trace of arg[1] of app::exec (x1) in run_tool @ 0x401804",
-        "  run_tool @ 0x401660  •  0 steps"]
-    assert _render_trace_text(value, mangled=True).splitlines()[0] == (
-        "backward trace of arg[1] of _ZN3app4execEPPc (x1) in _Z8run_toolPK3Req @ 0x401804")
-
-
-def test_trace_steps_and_frontiers_name_callees_demangled_unless_mangled_1001():
-    from bn.formatters import _render_trace_text
-    step = {"ssa_label": "x0#9", "address": "0x4016e4", "il_text": "x0#9 = 0x4011d0()",
-            "terminates": True, "reason": "call_or_jump_boundary",
-            "callee": "_ZN3app6appendEPKc", "callee_display_name": "app::append"}
-    value = {"function": "f", "function_address": "0x401660", "target_address": "0x401884",
-             "arg_index": 1, "trace": [step],
-             "frontiers": [{"reason": "call_or_jump_boundary", "count": 1,
-                            "examples": [{k: step[k] for k in ("callee", "callee_display_name")}]}]}
-    out = _render_trace_text(value)
-    assert "x0#9  —  call boundary (app::append)" in out
-    assert "call boundary  [1 step] (app::append)" in out
-    raw = _render_trace_text(value, mangled=True)
-    assert "call boundary (_ZN3app6appendEPKc)" in raw
-    assert "call boundary  [1 step] (_ZN3app6appendEPKc)" in raw
-
-
-def test_trace_out_param_fill_names_its_callee_demangled_unless_mangled_1001():
-    from bn.formatters import _render_trace_text
-    step = {"ssa_label": "n#0", "terminates": True, "reason": "out_param_not_followed",
-            "out_param_callee": "_ZN2ns4fillEPl", "out_param_callee_display_name": "ns::fill"}
-    value = {"function": "f", "function_address": "0x401660", "target_address": "0x401884",
-             "arg_index": 0, "trace": [step],
-             "frontiers": [{"reason": "out_param_not_followed", "count": 1,
-                            "examples": [{k: step[k] for k in ("out_param_callee",
-                                                               "out_param_callee_display_name")}]}]}
-    out = _render_trace_text(value)
-    assert "out-param fill not followed (via ns::fill)" in out
-    assert "out-param fill not followed  [1 step] (ns::fill)" in out
-    raw = _render_trace_text(value, mangled=True)
-    assert "(via _ZN2ns4fillEPl)" in raw and "[1 step] (_ZN2ns4fillEPl)" in raw
-
-
-def test_backward_slice_row_names_its_sink_demangled_unless_mangled_1001():
-    from bn.formatters import _render_taint_text
-    value = {"direction": "backward",
-             "function": {"name": "main", "display_name": "main", "address": "0x401380"},
-             "sinks": [], "slices": [{
-                 "sink": {"kind": "arg", "callee": "_Z8run_toolPK3Req",
-                          "callee_symbol": "_Z8run_toolPK3Req", "callee_display_name": "run_tool",
-                          "address": "0x4013d8", "seed": "x0#6"},
-                 "origin": {"kind": "call", "callee": "_Z12save_profilePK3Req"},
-                 "origin_callee_display_name": "save_profile",
-                 "metrics": {"steps": 4, "fns_spanned": 1},
-                 "signature": {"rendered": "_Z12save_profilePK3Req → _Z8run_toolPK3Req",
-                               "rendered_display": "save_profile → run_tool"}}]}
-    assert "[arg] run_tool @ 0x4013d8 (seed x0#6)   save_profile → run_tool" in _render_taint_text(value)
-    assert ("[arg] _Z8run_toolPK3Req @ 0x4013d8 (seed x0#6)   "
-            "_Z12save_profilePK3Req → _Z8run_toolPK3Req") in _render_taint_text(value, mangled=True)
-    assert "origin: call save_profile" in _render_taint_text(value, full=True)
-    assert "origin: call _Z12save_profilePK3Req" in _render_taint_text(value, full=True, mangled=True)
-
-
-# --- compact-default taint output (Thread C) ---------------------------------
-
-_FWD_FLOW = {
-    "direction": "forward",
-    "function": {"name": "parse_request", "address": "0x401000"},
-    "sources": ["arg:recv:1"],
-    "reached_sinks": [{
-        "sink": {"class": "overflow_len", "callee": "memcpy", "address": "0x401f30",
-                 "tainted_arg_index": 2, "detail": "attacker-controlled length"},
-        "path": [{"address": "0x401f30", "op": "MLIL_CALL_SSA", "il_text": "memcpy(...)"}],
-        "metrics": {"steps": 11, "fns_spanned": 3, "traverses_unresolved": False},
-        "signature": {"source": "arg:recv:1", "chain": ["parse_hdr", "copy_field"],
-                      "sink_class": "overflow_len", "sink_callee": "memcpy",
-                      "rendered": "arg:recv:1 → parse_hdr → copy_field → [overflow_len] memcpy"},
-    }],
-    "leaves": [], "assumptions": [], "soundness": "may-analysis",
-    "stats": {"functions_visited": 3},
-}
-
-
-def test_taint_compact_default_one_line_per_flow():
-    from bn.formatters import _render_taint_text
-    out = _render_taint_text(_FWD_FLOW)                  # full defaults False
-    assert "arg:recv:1 → parse_hdr → copy_field → [overflow_len] memcpy" in out
-    assert "steps=11" in out and "fns=3" in out and "unresolved=n" in out
-    assert "memcpy(...)" not in out                      # SSA path suppressed by default
-    assert "soundness" in out                            # honesty guard kept
-
-
-_FWD_ZERO_WITH_DIAG = {
-    "direction": "forward",
-    "function": {"name": "ipc_read", "address": "0x1000"},
-    "sources": [{"kind": "arg", "callee": "recv", "index": 1}],
-    "reached_sinks": [],
-    "leaves": [{"kind": "unmodeled_callee", "address": "0x1008",
-                "callee": {"name": "parse_event", "address": "0x3000"}}],
-    "assumptions": [],
-    "soundness": "may-analysis",
-    "stats": {"functions_visited": 1, "leaves": 1, "truncated": False, "max_depth": 0},
-    "diagnostics": {
-        "source_callsites": 1,
-        "tainted_values": 2,
-        "last_use": {"label": "rsi#1", "address": "0x1008", "reason": "arg to parse_event"},
-        "unmodeled_calls_reached": True,
-        "frontier": {"unresolved": 1, "coarse_memory": 0,
-                     "by_kind": {"unmodeled_callee": 1}},
-        "next_action": "recover the callee prototype with `bn proto set`",
-    },
-}
-
-
-def test_taint_zero_result_renders_frontier_diagnostics_559():
-    """#559: a zero-result forward run surfaces its diagnostic block in text mode
-    so an agent doesn't misread the empty result as a clean breadth check."""
-    from bn.formatters import _render_taint_text
-    out = _render_taint_text(_FWD_ZERO_WITH_DIAG)
-    assert "diagnostics:" in out
-    assert "matched 1 source callsite(s)" in out
-    assert "produced 2 tainted value(s)" in out
-    assert "last propagated use: rsi#1 @ 0x1008" in out
-    assert "unmodeled call(s) reached: yes" in out
-    assert "1 unresolved" in out
-    assert "bn proto set" in out
-
-
-def test_taint_zero_result_without_diagnostics_is_unchanged():
-    """A zero-result payload with no diagnostics block renders no diagnostics line."""
-    from bn.formatters import _render_taint_text
-    bare = {k: v for k, v in _FWD_ZERO_WITH_DIAG.items() if k != "diagnostics"}
-    out = _render_taint_text(bare)
-    assert "diagnostics:" not in out
-
-
-def test_taint_zero_result_renders_folded_claim_gate_562():
-    """#562: the honesty claim gate is FOLDED INTO the single diagnostics block
-    (#571 renderer), never a competing block. A false gate withholds the
-    all-clear and names the seed-misanchored frontier."""
-    from bn.formatters import _render_taint_text
-    payload = {k: v for k, v in _FWD_ZERO_WITH_DIAG.items()}
-    payload["diagnostics"] = {
-        **_FWD_ZERO_WITH_DIAG["diagnostics"],
-        "frontier": {"unresolved": 0, "coarse_memory": 0, "seed_misanchored": 1,
-                     "by_kind": {"source_seed_misanchored": 1}},
-        "safe_to_report_all_clear": False,
-        "all_clear_reason": "no modeled sink reached, but 1 blocking frontier "
-                            "leaf(s) (source_seed_misanchored) remain -- NOT an all-clear",
-    }
-    out = _render_taint_text(payload)
-    assert "safe_to_report_all_clear: false" in out
-    assert "NOT an all-clear" in out
-    assert "1 seed-misanchored" in out
-
-
-def test_taint_zero_result_renders_true_gate_as_may_analysis_562():
-    """A true gate must render as may-analysis, not a proof of safety."""
-    from bn.formatters import _render_taint_text
-    payload = {k: v for k, v in _FWD_ZERO_WITH_DIAG.items()}
-    payload["diagnostics"] = {
-        **_FWD_ZERO_WITH_DIAG["diagnostics"],
-        "safe_to_report_all_clear": True,
-        "all_clear_reason": "no modeled sink and no tainted frontier; still a "
-                            "may-analysis -- not a proof of safety",
-    }
-    out = _render_taint_text(payload)
-    assert "safe_to_report_all_clear: true (may-analysis, not a proof)" in out
-
-
-def test_taint_full_restores_ssa_path():
-    from bn.formatters import _render_taint_text
-    out = _render_taint_text(_FWD_FLOW, full=True)
-    assert "memcpy(...)" in out                          # SSA path shown
-
-
-def test_taint_two_distinct_sink_addresses_never_fold():
-    from bn.formatters import _render_taint_text
-    two = {**_FWD_FLOW, "reached_sinks": [
-        _FWD_FLOW["reached_sinks"][0],
-        {**_FWD_FLOW["reached_sinks"][0],
-         "sink": {**_FWD_FLOW["reached_sinks"][0]["sink"], "address": "0x402a10"}},
-    ]}
-    out = _render_taint_text(two)
-    assert "0x401f30" in out and "0x402a10" in out       # both sinks visible, not folded
-
-
 def test_render_field_xrefs_text_paging_note_532():
     from bn.formatters import _render_field_xrefs_text
     base_field = {"type_name": "Hot", "field_name": "f", "offset": 8, "field_type": "int"}
@@ -1029,31 +773,6 @@ def test_render_callgraph_malformed_function_field_does_not_raise():
     assert "<unknown> @ <unknown>" in out
 
 
-def test_render_taint_models_malformed_element_renders_placeholder():
-    from bn.formatters import _render_taint_models_text
-    value = {
-        "sources": [{"symbol": "gets", "to": "*arg:0"}, "bad"],
-        "sinks_by_class": {"unbounded_input": ["bad", {
-            "symbol": "gets", "tainted_args": [0], "present": True,
-        }]},
-        "propagators": ["bad", {"symbol": "strcpy", "from_to": "arg1 -> arg0"}],
-        "overlays": [None, {"path": "extra_models.json"}],
-    }
-    out = _render_taint_models_text(value)
-    assert "gets" in out
-    assert "strcpy" in out
-    assert "extra_models.json" in out
-    assert "'bad'" in out
-
-
-def test_render_taint_models_sink_entry_missing_symbol_does_not_raise():
-    # #619: a sink entry dict missing "symbol" must degrade, not KeyError.
-    from bn.formatters import _render_taint_models_text
-    value = {"sinks_by_class": {"unbounded_input": [{"tainted_args": [0], "present": True}]}}
-    out = _render_taint_models_text(value)
-    assert "<unknown>" in out
-
-
 def test_render_field_xrefs_offset_none_renders_unknown_not_zero():
     # #619: a None/uncoercible offset must render as an explicit placeholder,
     # never the fabricated "+0x0" (indistinguishable from a real offset-0 field).
@@ -1178,42 +897,6 @@ def test_render_class_list_dict_base_rows_render_names():
     out = _render_class_list_text(
         {"items": [{"name": "Widget", "bases": [{"name": "Base"}]}]})
     assert "Base" in out
-
-
-def test_render_taint_non_dict_nested_fields_degrade():
-    from bn.formatters import _render_taint_text
-    out = _render_taint_text({"function": "main", "direction": "forward",
-                              "reached_sinks": ["bad"], "leaves": ["bad"],
-                              "by_source": {"0x1": "bad"}})
-    assert "forward taint in <unknown> @ <unknown>" in out
-    assert "'bad'" in out
-
-
-def test_render_taint_backward_non_dict_slices_degrade():
-    from bn.formatters import _render_taint_text
-    out = _render_taint_text({"function": {"name": "f", "address": "0x1"},
-                              "direction": "backward", "slices": ["bad"],
-                              "sink_status": ["bad"]})
-    assert "backward taint in f @ 0x1" in out
-    assert "'bad'" in out
-
-
-def test_render_taint_models_non_dict_sinks_by_class_degrades():
-    from bn.formatters import _render_taint_models_text
-    out = _render_taint_models_text({"sources": [{"symbol": "gets"}],
-                                     "sinks_by_class": ["bad"]})
-    assert "gets" in out
-    # Dropping the whole sink section silently would read as "no sinks modeled".
-    assert "malformed sinks_by_class field" in out
-
-
-def test_render_taint_models_sink_entry_non_dict_callsite_degrades():
-    from bn.formatters import _render_taint_models_text
-    value = {"sinks_by_class": {"unbounded_input": [
-        {"symbol": "gets", "callsites": ["bad"]}]}}
-    out = _render_taint_models_text(value)
-    assert "gets" in out
-    assert "'bad'" in out
 
 
 def test_render_surface_non_dict_summary_degrades():
@@ -1500,15 +1183,6 @@ def test_render_orient_non_dict_imports_summary_is_disclosed_not_dropped():
     from bn.formatters import _render_orient_text
     out = _render_orient_text({"imports_summary": "bad"})
     assert "malformed imports_summary field" in out
-
-
-def test_render_grouped_leaves_distinct_malformed_leaves_each_render():
-    # Grouping malformed leaves by TYPE collapsed every distinct one behind an
-    # `[N leaves]` count on the first, so all but one were unreadable.
-    from bn.formatters import _render_grouped_leaves
-    out = "\n".join(_render_grouped_leaves(["alpha", "beta", "alpha"]))
-    assert "'alpha'" in out and "'beta'" in out
-    assert "[2 leaves]" in out    # two IDENTICAL malformed leaves still collapse
 
 
 def test_render_data_symbols_non_dict_row_degrades():
@@ -4619,7 +4293,6 @@ def test_the_function_count_line_never_states_a_count_it_could_not_read():
         assert quiet == "Total functions: 0", (payload, quiet)
 
 
-
 # The raw numeric spellings this module still carries, MEASURED rather than
 # described. Each is a count read that does not go through `_count_field` --
 # `<payload lookup> or 0`, `.get(<literal>, 0)`, `int(<payload lookup>)` -- so
@@ -4634,8 +4307,6 @@ def test_the_function_count_line_never_states_a_count_it_could_not_read():
 # transform put there (`None` for a refused counter, which is why `changed=None`
 # prints), so a blanket zero-assertion would be wrong where an inventory is
 # right.
-# 49 -> 48 (#858 review r5): `_render_trace_text`'s `arg_index` was the last
-# raw numeric spelling in that renderer and now goes through `_stated_count`.
 # 48 -> 46 (#770): `_render_field_xrefs_text`'s bespoke paging footer read
 # `value.get('offset', 0)` twice (bare and `or 0`) to build its own note; the
 # renderer now delegates to `_paging_footer`, which reads all three counts
@@ -4664,7 +4335,8 @@ def test_the_function_count_line_never_states_a_count_it_could_not_read():
 # every derived count `None` -- so, like `changed_count` above, they are
 # residue over an already-disclosed value rather than a fabricated number.
 # The payload's own counts are never read raw.
-_RAW_COUNT_SPELLINGS = 39
+# 39 -> 31: eight spellings went with the renderers that carried them.
+_RAW_COUNT_SPELLINGS = 31
 
 
 def test_the_raw_count_residue_is_exactly_this_big():
@@ -4728,9 +4400,7 @@ def test_the_raw_count_residue_is_exactly_this_big():
 # reached the read. A builder that stops reaching it fails, instead of the list
 # quietly certifying a read nothing runs.
 # One builder PER CALL SITE, not per (function, key) pair -- see the uniqueness
-# half of the test below. `_leaf_group_key` reads `callee` behind two different
-# leaf kinds, and a single builder would have exempted both while exercising
-# one.
+# half of the test below.
 _RESIDUE_DIRECT_COVER = {
     "_blast_radius_line.affected_summary":
         ("dict", [lambda v: {"affected_summary": v}]),
@@ -4914,8 +4584,8 @@ def test_no_renderer_raises_on_a_field_the_absent_payload_survived():
     population from its base's 4840 to 4848 -- the population follows the
     renderers, which is the point of deriving it. #820's quick-load warning adds
     the four scalar `partial` reads that take it from 4848 to 4880 the same way.)
-    Two of those renderers
-    (`_render_function_info_text`, `_render_taint_text`) are only in the
+    One of those renderers
+    (`_render_function_info_text`) is only in the
     population at all because round 8 fixed the arity rule to admit a renderer
     that takes a defaulted flag beside its payload -- which is the argument for
     deriving the population instead of listing it."""
@@ -5081,8 +4751,8 @@ def test_the_malformed_disclosure_never_fires_on_a_well_formed_payload():
 
 def test_well_formed_realistic_payloads_carry_no_disclosure():
     # The mirror again, on data shaped like reality rather than one key at a
-    # time: an empty listing, a 0-import target, a zero-class result and a taint
-    # run with nothing to report are all CORRECT empty answers.
+    # time: an empty listing, a 0-import target and a zero-class result are all
+    # CORRECT empty answers.
     from bn import formatters
     clean = [
         formatters._render_imports_summary_text(
@@ -5090,10 +4760,6 @@ def test_well_formed_realistic_payloads_carry_no_disclosure():
         formatters._render_class_list_text({"items": [], "total": 0}),
         formatters._render_local_list_text(
             {"function": {"name": "f", "address": "0x1"}, "items": []}),
-        formatters._render_taint_text(
-            {"function": {"name": "f", "address": "0x1"}, "direction": "forward",
-             "sources": [{"address": "0x2"}], "reached_sinks": [], "leaves": [],
-             "stats": {"functions_visited": 3}}),
         formatters._render_surface_text(
             {"summary": {"init_sections": 0, "candidate_tables": 0,
                          "missing_function_candidates": 0}}),
@@ -5104,20 +4770,6 @@ def test_well_formed_realistic_payloads_carry_no_disclosure():
             {"name": "Widget", "bases": [], "methods": [], "confidence": "rtti"}),
     ]
     assert not [out for out in clean if "malformed" in out]
-
-
-def test_a_truncated_taint_run_with_a_skewed_stats_field_says_so():
-    # The worst case in this class: `stats` is coerced inside the verdict helper
-    # the renderer hands its WHOLE payload to, so a declaration on the renderer
-    # never saw it. A truncated run whose stats arrive skewed silently loses the
-    # "truncated @depth" clause and the visited-function count, and an
-    # INCOMPLETE analysis then reads byte-identically to a complete one.
-    from bn.formatters import _render_taint_text
-    payload = {"function": {"name": "f", "address": "0x1"}, "direction": "forward",
-               "sources": [{"address": "0x2"}], "reached_sinks": [], "leaves": []}
-    skewed = _render_taint_text({**payload, "stats": "bad"})
-    assert "malformed stats field" in skewed
-    assert skewed != _render_taint_text(payload)
 
 
 def test_class_show_skewed_primary_vtable_slots_say_more_than_the_empty_case():
@@ -5256,59 +4908,12 @@ def test_mutation_renderer_discloses_a_skewed_affected_types_list():
     assert "malformed affected_types field" in out
 
 
-def test_taint_sink_entry_discloses_a_skewed_callsite_list():
-    from bn.formatters import _render_taint_models_text
-    out = _render_taint_models_text({"sinks_by_class": {"unbounded_input": [
-        {"symbol": "gets", "callsites": "bad"}]}})
-    assert "gets" in out
-    assert "malformed callsites field" in out
-
-
 def test_render_instance_find_non_dict_item_degrades():
     from bn.formatters import _render_instance_find_text
     out = _render_instance_find_text({"query": "q", "items": [
         {"selector": "s", "instance_id": "i", "binary": "b"}, "bad"]})
     assert "s  (instance i)" in out
     assert "'bad'" in out
-
-
-def test_render_taint_models_class_rows_are_counted_by_what_was_examined():
-    # Two directions, both of them a mis-count of an inventory an auditor reads
-    # as ground truth. Wrapping a malformed entry list as a one-element list
-    # counted it as one modeled sink (a fabricated row); filtering the class out
-    # when its entry list was falsy then DROPPED a class that was examined from
-    # "in N class(es)" (a claim that fewer classes were looked at than were).
-    # The class row is what "examined" means, the entries are what "found"
-    # means, and the two counts are independent.
-    from bn.formatters import _render_taint_models_text
-
-    # PRESENT AND EMPTY: a real result -- we looked at this class and found no
-    # modeled sink. Still listed, still counted, and not called malformed.
-    empty = _render_taint_models_text(
-        {"sinks_by_class": {"exec": [{"symbol": "system"}], "empty_cls": []}})
-    assert "sinks (1 in 2 class(es))" in empty
-    assert "[empty_cls]" in empty
-    assert "malformed" not in empty
-
-    # ABSENT (explicit null): nothing was claimed for the class, so there is no
-    # skew to disclose -- but the class key is still there and still counted.
-    nulled = _render_taint_models_text({"sinks_by_class": {"unbounded_input": None}})
-    assert "sinks (0 in 1 class(es))" in nulled
-    assert "[unbounded_input]" in nulled
-    assert "malformed" not in nulled
-
-    # PRESENT BUT WRONG SHAPE: zero sink rows (never one per character), the
-    # class still listed and counted, and the skew disclosed by name.
-    skewed = _render_taint_models_text({"sinks_by_class": {"unbounded_input": "gets"}})
-    assert "sinks (0 in 1 class(es))" in skewed
-    assert "[unbounded_input]" in skewed
-    assert "malformed unbounded_input field" in skewed
-
-    # And the FALSY wrong shape, which read as absent until presence replaced
-    # truthiness inside the recording helpers.
-    falsy = _render_taint_models_text({"sinks_by_class": {"unbounded_input": {}}})
-    assert "sinks (0 in 1 class(es))" in falsy
-    assert "malformed unbounded_input field" in falsy
 
 
 def test_a_falsy_wrong_shaped_container_is_disclosed_not_read_as_absent():
@@ -5816,7 +5421,6 @@ def test_render_evidence_function_witness_lines_default_to_contradictions_1037()
     assert "hidden" not in verbose
 
 
-
 def test_render_evidence_function_shows_recorded_local_tailcall_target_704():
     # #704 round 4: `_function_thunk_summary` records a resolved LOCAL branch
     # target (`is_candidate: False`, `target` populated) so a genuine
@@ -6317,162 +5921,6 @@ def test_disasm_linear_steer_note_suppressed_for_an_exact_decimal_start():
         "resolved_from": {"requested_address": "0x401010", "offset": "+0x10"},
     }
     assert "--linear" in _disasm_linear_steer_note(interior, sliced=True)
-
-
-def test_render_trace_text_header_names_callee_not_parameter():
-    # #662: the header names the resolved CALLEE, not a callee parameter name
-    # -- the value being sliced is the caller's operand at the callsite, not
-    # necessarily anything the callee's parameter is called.
-    from bn.formatters import _render_trace_text
-    value = {
-        "function": "encrypt",
-        "function_address": "0x401180",
-        "target_address": "0x4011f2",
-        "arg_index": 1,
-        "arg_label": {"index": 1, "register": "rsi", "name": "count", "callee": "rotl8"},
-        "trace": [
-            {"ssa_var": "arg1#1", "ssa_label": "arg1#1", "depth": 0,
-             "terminates": True, "reason": "function_parameter"},
-        ],
-    }
-    out = _render_trace_text(value)
-    assert "backward trace of arg[1] of rotl8 (rsi) in encrypt @ 0x4011f2" in out
-    assert '"count"' not in out
-    assert "count" not in out.splitlines()[0]
-
-
-def test_render_trace_text_header_discloses_an_unresolved_callee_755():
-    """#755: the header used to OMIT the callee when the payload said it did not
-    resolve, so the output claimed nothing about which call it answered -- two
-    indirect calls in one function then rendered headers differing only by
-    address, and an analyst who copied a nearby address got an equally confident
-    slice about a different call with no signal at all.
-
-    The callee slot is never silent when the producer computed one; the register
-    stays optional."""
-    from bn.formatters import _render_trace_text
-    value = {
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "arg_label": {"index": 0}, "trace": [],
-    }
-    out = _render_trace_text(value)
-    assert "backward trace of arg[0] of <unresolved callee> in f @ 0x1010" in out
-    # No register in the label, so the header must not invent one: the arg
-    # descriptor ends at the callee and carries no parenthesised register.
-    assert "<unresolved callee> in f" in out and "(" not in out.splitlines()[0]
-    resolved = _render_trace_text(dict(value, arg_label={"index": 0, "callee": "memcpy"}))
-    assert "backward trace of arg[0] of memcpy in f @ 0x1010" in resolved
-    assert "(" not in resolved.splitlines()[0]
-
-
-def test_render_trace_text_makes_no_callee_claim_when_none_was_computed_755():
-    """#755 review: the disclosure must not become its own absent-vs-null
-    conflation. Only an `arg_label` that arrived as an OBJECT means the producer
-    computed a callee slot; a missing key and an explicit null both claim
-    nothing, which is `_field_present`'s stated rule, how `_field_list` and
-    `_field_dict` already read a nulled field, and the reading the mirror test
-    relies on when it feeds `{key: None}` as a benign payload for every
-    discovered read.
-
-    Round 1 used `_field_declared` -- whose docstring says it answers the
-    DIFFERENT question of which envelope shape arrived -- so an explicit
-    `"arg_label": null` still rendered the affirmative finding. All three states
-    are pinned here so neither direction can drift again."""
-    from bn.formatters import _render_trace_text
-    bare = {
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "trace": [],
-    }
-
-    # 1. Absent: nothing was computed, so nothing is claimed.
-    out = _render_trace_text(bare)
-    assert "backward trace of arg[0] in f @ 0x1010" in out
-    assert "unresolved callee" not in out
-
-    # 2. Explicit null, on either key: still claims nothing (round-2 finding).
-    for nulled in ({"arg_label": None}, {"callee": None},
-                   {"arg_label": None, "callee": None}):
-        nulled_out = _render_trace_text({**bare, **nulled})
-        assert "backward trace of arg[0] in f @ 0x1010" in nulled_out, nulled
-        assert "unresolved callee" not in nulled_out, nulled
-
-    # 3. An arg_label OBJECT is the positive signal: computed, and if its callee
-    #    is missing or null the row says so rather than going silent.
-    for computed in ({"index": 0}, {"index": 0, "callee": None}):
-        assert "of <unresolved callee>" in _render_trace_text(
-            dict(bare, arg_label=computed)), computed
-
-    # A name still wins from either key.
-    assert "of parse_header" in _render_trace_text(
-        dict(bare, arg_label={"index": 0, "callee": "parse_header"}))
-    assert "of parse_header" in _render_trace_text(dict(bare, callee="parse_header"))
-
-
-def test_render_trace_text_renders_caveats_from_assumptions():
-    # #671: a non-empty `assumptions` list renders a `caveats (N):` block,
-    # mirroring `_render_taint_text`.
-    from bn.formatters import _render_trace_text
-    value = {
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "arg_label": {}, "truncated": True,
-        "trace": [
-            {"ssa_var": "v#1", "ssa_label": "v#1", "depth": 0,
-             "terminates": True, "reason": "undefined_or_global"},
-        ],
-        "assumptions": ["depth cap reached (1); slice is incomplete -- raise --max-depth to continue"],
-    }
-    out = _render_trace_text(value)
-    assert "caveats (1):" in out
-    assert "depth cap reached (1)" in out
-
-
-def test_render_trace_text_empty_trace_still_renders_caveats():
-    # Defensive hardening (round-2 finding F): an empty `trace` short-circuited
-    # before the caveats block, which would silently drop any `assumptions` if
-    # a future producer ever populated `assumptions` on a zero-step result.
-    from bn.formatters import _render_trace_text
-    value = {
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "arg_label": {}, "trace": [],
-        "assumptions": ["crossing was not attempted at one or more call boundaries "
-                        "because the --ip-depth budget was spent before reaching "
-                        "them; the slice may be incomplete beyond those boundaries"],
-    }
-    out = _render_trace_text(value)
-    assert "caveats (1):" in out
-    assert "--ip-depth budget was spent" in out
-
-
-def test_render_trace_text_omits_caveats_when_assumptions_empty():
-    from bn.formatters import _render_trace_text
-    value = {
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "arg_label": {},
-        "trace": [
-            {"ssa_var": "v#1", "ssa_label": "v#1", "depth": 0,
-             "terminates": True, "reason": "function_parameter"},
-        ],
-        "assumptions": [],
-    }
-    out = _render_trace_text(value)
-    assert "caveats" not in out
-
-
-def test_render_trace_text_intra_out_param_reason_shows_callee():
-    # #672: the intra-mode reason renders the same "(via <callee>)" suffix as
-    # the interprocedural one.
-    from bn.formatters import _render_trace_text
-    value = {
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "arg_label": {},
-        "trace": [
-            {"ssa_var": "local#1", "ssa_label": "local#1", "depth": 0,
-             "terminates": True, "reason": "out_param_not_followed",
-             "out_param_callee": "parse_input"},
-        ],
-    }
-    out = _render_trace_text(value)
-    assert "out-param fill not followed (via parse_input)" in out
 
 
 def test_mutation_summaries_preserve_failure_explanations():
@@ -7205,7 +6653,6 @@ _STRING_SHAPE_GUARDS = {
     ("_layout_field_deltas", "layout_diff", 0): "routed_in",
     ("_layout_size", "layout", 0): "routed_in",
     ("_unmeasured_cause", "first_error", 0): "routed_in",
-    ("_leaf_group_key", "kind", 0): "reaches_the_output",
     ("_operation_row_text", "op", 0): "reaches_the_output",
     ("_render_comment_text", "comment", 0): "reaches_the_output",
     ("_render_fallback_text", "value", 0): "reaches_the_output",
@@ -7223,7 +6670,6 @@ _STRING_SHAPE_GUARDS = {
     # #1037 item 1: the clip only shortens a string value; any other shape is
     # rendered whole by the json.dumps that follows.
     ("_render_strings_rows", "text", 0): "reaches_the_output",
-    ("_render_trace_frontiers", "reason", 0): "reaches_the_output",
     ("_render_type_info_text", "decl", 0): "reaches_the_output",
     ("_render_type_info_text", "layout", 0): "reaches_the_output",
     ("render", "text", 0): "reaches_the_output",
@@ -8513,7 +7959,6 @@ def test_no_NESTED_list_ELEMENT_costs_the_whole_render():
         f"{raised[:6]}")
 
 
-
 def test_no_renderer_mutates_the_payload_it_was_handed():
     """The recording helpers hand back the payload's OWN list, so a renderer that
     appended to one would silently edit the caller's result -- and the JSON path
@@ -9164,108 +8609,6 @@ def test_the_go_rename_ok_key_reads_the_same_on_both_cli_paths(fake_transport, c
             f"{detail_rc} vs {compact_rc}")
 
 
-@pytest.mark.parametrize(
-    "bad", [{"name": "x"}, 0, 1, True, ["x"]],
-    ids=["dict", "zero", "int", "bool", "list"],
-)
-def test_render_trace_text_discloses_a_wrong_shaped_callee_755(bad):
-    """#858 review round-2 minor: the top-level `callee` read was a bare `.get`,
-    so a wrong-shaped value rendered straight into the header -- a dict became
-    the raw Python repr `arg[0] of {'name': 'x'}`, and a number read as
-    "unresolved" in silence. Routed through `_text_value`, the module's string
-    sibling of `_field_list`/`_field_dict`/`_count_field`, so a key present in a
-    shape no name reads out of is DISCLOSED rather than interpolated."""
-    from bn.formatters import _render_trace_text
-    out = _render_trace_text({
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "arg_label": {"index": 0}, "callee": bad, "trace": [],
-    })
-    assert "malformed callee field" in out
-    # Never the value itself, and never a silent claim of a resolved name.
-    assert "{'name'" not in out and "['x']" not in out
-    assert "of <unresolved callee>" in out
-
-
-@pytest.mark.parametrize(
-    "bad", [{"reg": "rdi"}, 0, 7, True, ["rdi"]],
-    ids=["dict", "zero", "int", "bool", "list"],
-)
-def test_render_trace_text_discloses_a_wrong_shaped_register_755(bad):
-    """#858 review round 3 MAJOR: the `register` read one line below the repaired
-    `callee` read was still a bare `.get`, interpolating a wrong-shaped value
-    straight into the header (`arg[0] ({'reg': 'rdi'})`) with no disclosure. Same
-    reader, same rule -- and the PR body's claim that `arg_label` had exactly one
-    consumer, so there was no sibling to fix, was wrong: this was the sibling."""
-    from bn.formatters import _render_trace_text
-    out = _render_trace_text({
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "arg_label": {"index": 0, "callee": "memcpy", "register": bad},
-        "trace": [],
-    })
-    assert "malformed register field" in out
-    assert "{'reg'" not in out and "['rdi']" not in out
-    # The rest of the header still renders: one unusable field must not cost the
-    # callee name it sits beside.
-    assert "backward trace of arg[0] of memcpy in f @ 0x1010" in out
-
-
-def test_render_trace_text_records_a_skew_on_either_callee_key_755():
-    """#858 review round 3 minor: `_text_value(a) or _text_value(b)` short-circuits,
-    so a skew on the SECOND key went unrecorded whenever the first was truthy --
-    the alias trap `_field_list`'s docstring names. Both keys are read."""
-    from bn.formatters import _render_trace_text
-    out = _render_trace_text({
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": 0, "arg_label": {"index": 0, "callee": "memcpy"},
-        "callee": {"name": "shadow"},          # skewed, and second in precedence
-        "trace": [],
-    })
-    assert "malformed callee field" in out
-    # The usable name still wins, and the unusable one never reaches the header.
-    assert "of memcpy in f" in out and "shadow" not in out
-
-
-@pytest.mark.parametrize(
-    "bad", [{"a": 1}, ["x"], True, float("nan"), "abc"],
-    ids=["dict", "list", "bool", "nan", "non-numeric-string"],
-)
-def test_render_trace_text_discloses_a_wrong_shaped_arg_index_755(bad):
-    """#858 review round 5: `arg_index` was the THIRD component of this one arg
-    descriptor still read with a bare `.get`, after `callee` (round 2) and
-    `register` (round 4). A wrong-shaped value was interpolated raw --
-    `backward trace of arg[{'a': 1}] of memcpy in f @ 0x1010` -- with no
-    disclosure. Routed through `_stated_count`, the int sibling of `_text_value`:
-    the skew is recorded for the enclosing boundary and the slot states `?`."""
-    from bn.formatters import _render_trace_text
-    out = _render_trace_text({
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": bad, "arg_label": {"index": 0, "callee": "memcpy"}, "trace": [],
-    })
-    assert "malformed arg_index field" in out
-    assert "backward trace of arg[?] of memcpy in f @ 0x1010" in out
-    # The value itself never reaches the header.
-    for leak in ("{'a'", "['x']", "nan", "abc"):
-        assert f"arg[{leak}]" not in out
-
-
-def test_render_trace_text_states_a_readable_arg_index_755():
-    """The readable side, so the reader swap cannot quietly turn every index into
-    `?`: an int renders as itself, and a numeric string still reads (the
-    `_count_field` contract) rather than being disclosed as malformed."""
-    from bn.formatters import _render_trace_text
-    base = {
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_label": {"index": 2, "callee": "memcpy"}, "trace": [],
-    }
-    assert "arg[2] of memcpy" in _render_trace_text(dict(base, arg_index=2))
-    assert "arg[2] of memcpy" in _render_trace_text(dict(base, arg_index="2"))
-    assert "malformed arg_index" not in _render_trace_text(dict(base, arg_index=2))
-    # Absent is a real default, not a skew: the op always sends one, and a
-    # missing key must not manufacture a disclosure.
-    assert "arg[0] of memcpy" in _render_trace_text(base)
-    assert "malformed arg_index" not in _render_trace_text(base)
-
-
 def test_close_single_entry_carries_the_unsaved_marker():
     """#824: the marker belongs to the ROW, not the listing form -- the
     single-entry branch dropped it while the multi-entry branch printed it."""
@@ -9302,7 +8645,6 @@ def test_empty_results_use_one_vocabulary():
         _render_tag_get_text,
         _render_tag_list_text,
         _render_tag_types_text,
-        _render_taint_models_text,
         _render_target_list_text,
     )
 
@@ -9322,7 +8664,6 @@ def test_empty_results_use_one_vocabulary():
     assert _render_comment_text({"comment": ""}) == "(no comment)"
     assert _render_close_text({"closed": []}) == "(no binaries closed)"
     assert _render_session_status_text({"items": []}) == "(no load jobs)"
-    assert _render_taint_models_text({}) == "(no models matching the filter)"
 
     # Same state, two sibling reads: an empty window and an empty page must not
     # read differently, which is precisely what the partial sweep introduced.
@@ -9649,45 +8990,32 @@ def test_a_duplicate_start_row_is_labelled_in_text_757():
 
 # --- #866: a count is stated only when the value IS that integer -------------
 # `_count_field` read with a bare `int(raw)`, so every shape carrying a fraction
-# was TRUNCATED into a confident integer the payload never stated (`arg[1]` for
-# `1.5`) with no disclosure -- the undisclosed-raw-repr half of the same seam was
-# closed by routing `arg_index` through the choke point, this is the other half.
+# was TRUNCATED into a confident integer the payload never stated (`1` for
+# `1.5`) with no disclosure.
 # The values below are the shapes a forward-compat / hand-built / third-party
 # payload can spell; `_MALFORMED`-style junk is already covered elsewhere.
 _NON_INTEGRAL_COUNTS = [
-    (1.5, "1", "float"),
-    (Decimal("2.5"), "2", "decimal"),
-    (Fraction(7, 2), "3", "fraction"),
-    (b"1", "1", "bytes"),
-    (bytearray(b"2"), "2", "bytearray"),
+    (1.5, "float"),
+    (Decimal("2.5"), "decimal"),
+    (Fraction(7, 2), "fraction"),
+    (b"1", "bytes"),
+    (bytearray(b"2"), "bytearray"),
 ]
 
 
-@pytest.mark.parametrize("stated,truncated,label", _NON_INTEGRAL_COUNTS,
-                         ids=[c[2] for c in _NON_INTEGRAL_COUNTS])
-def test_count_field_refuses_a_value_that_is_not_that_integer_866(stated, truncated, label):
+@pytest.mark.parametrize("stated,label", _NON_INTEGRAL_COUNTS,
+                         ids=[c[1] for c in _NON_INTEGRAL_COUNTS])
+def test_count_field_refuses_a_value_that_is_not_that_integer_866(stated, label):
     """#866: a count read must not REWRITE the number it was handed.
 
-    `1.5` -> `arg[1]` is worse than the `?` the same reader gives a dict: the
-    truncated value is a plausible index nobody stated, so an agent cannot tell
-    the payload disagreed with the header. `_count_field`'s own docstring calls
-    anything that is not a plain integer a skew, and the header must say so.
+    `1.5` -> `1` is worse than refusing: the truncated value is a plausible
+    count nobody stated. `_count_field`'s own docstring calls anything that is
+    not a plain integer a skew.
     """
-    from bn.formatters import _count_field, _render_trace_text
+    from bn.formatters import _count_field
 
     reviewed = _count_field({"count": stated}, "count")
     assert reviewed == 0, f"{label}: {stated!r} read as the count {reviewed}"
-
-    out = _render_trace_text({
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": stated, "arg_label": {"index": 0, "callee": "memcpy"},
-        "trace": [],
-    })
-    assert "malformed arg_index field" in out, out
-    assert "backward trace of arg[?] of memcpy in f" in out, out
-    # Neither the truncated index nor the value itself reaches the header.
-    assert f"arg[{truncated}]" not in out, out
-    assert f"arg[{stated!r}]" not in out, out
 
 
 def test_count_field_reads_an_integral_number_866():
@@ -9701,7 +9029,7 @@ def test_count_field_reads_an_integral_number_866():
     (`"2.0"`). The contract is "the payload stated this integer", not "the payload
     rendered it the way Python would" -- a producer that pads, signs or zero-fills
     a count is stating it, and refusal here costs a line of real output."""
-    from bn.formatters import _count_field, _field_skewed, _render_trace_text
+    from bn.formatters import _count_field, _field_skewed
 
     for stated in (2, 2.0, Decimal("2"), Decimal("2.0"), Fraction(4, 2), "2",
                    "+2", "02", "0002", "2.0", "2e0", " 2 "):
@@ -9717,12 +9045,6 @@ def test_count_field_reads_an_integral_number_866():
     # (base read `"-02"` as -2, and a headline must not gain 4 out of nowhere).
     for stated in (-2, "-02", " -2 "):
         assert _count_field({"count": stated}, "count") == -2, repr(stated)
-    out = _render_trace_text({
-        "function": "f", "function_address": "0x1000", "target_address": "0x1010",
-        "arg_index": Decimal("2"), "arg_label": {"index": 0, "callee": "memcpy"},
-        "trace": [],
-    })
-    assert "arg[2] of memcpy" in out and "malformed arg_index" not in out, out
 
 
 def test_the_three_divergent_paging_footers_converge_770():
@@ -9778,330 +9100,6 @@ def test_the_three_divergent_paging_footers_converge_770():
                   "data_refs": []}}]}
     small_out = _render_message_lens_text(small)
     assert "total, showing first" not in small_out, small_out
-# ---------------------------------------------------------------------------
-# #812 / #811 / #805: the four taint renderings the census counters above only
-# COUNT. A census differential moves when a renderer gains a read, so it holds
-# the disclosure contract -- but it never asserts what any of these four
-# actually print, and every one of them is a line a reader acts on.
-# ---------------------------------------------------------------------------
-
-
-def _per_source_frontier_payload():
-    """A forward result whose per-callsite rows carry the bridge's own blocking
-    frontier count, in the three states the row can be in."""
-    return {
-        "direction": "forward",
-        "function": {"name": "server", "address": "0x10"},
-        "sources": [{"kind": "arg", "callee": "recv", "index": 1}],
-        "reached_sinks": [], "leaves": [], "assumptions": [],
-        "by_source": {
-            # Three leaves, two of them BLOCKING -- and neither of the two is
-            # `unmodeled_callee`, the single kind the CLI used to count.
-            "0x14": {"reached_sinks": [], "frontier": 2,
-                     "leaves": [{"kind": "coarse_memory_store"},
-                                {"kind": "pointer_escape"},
-                                {"kind": "arg_dropped_partial"}]},
-            # Leaves, but none of them blocking: a marker here would be noise.
-            "0x1c": {"reached_sinks": [], "frontier": 0,
-                     "leaves": [{"kind": "arg_dropped_partial"}]},
-            # No `frontier` key at all -- a bridge older than this CLI.
-            "0x24": {"reached_sinks": [],
-                     "leaves": [{"kind": "coarse_memory_store"}]},
-        },
-        "soundness": "may-analysis",
-    }
-
-
-def test_per_source_frontier_marker_uses_the_bridge_count_812():
-    # #812's headline defect, CLI end: this marker used to be recomputed here by
-    # counting ONE hard-coded leaf kind (`unmodeled_callee`) out of the ten
-    # that block a claim, so a callsite whose frontier was a coarse store or a
-    # pointer escape printed no marker at all -- on the row a reader uses to
-    # choose which callsite to triage. The count is now the bridge's, computed
-    # against the canonical vocabulary the CLI cannot import.
-    from bn.formatters import _render_taint_text
-    rows = {ln.strip().split(":", 1)[0]: ln.strip()
-            for ln in _render_taint_text(_per_source_frontier_payload()).splitlines()
-            if ln.startswith("  0x")}
-    assert rows["0x14"] == "0x14: no sinks; 3 leaf(s) (2 frontier)", rows
-    # A zero count prints no marker: "(0 frontier)" reads as a finding about
-    # the frontier when it is the absence of one.
-    assert rows["0x1c"] == "0x1c: no sinks; 1 leaf(s)", rows
-    # Absent key -> no marker. The CLI must not fall back to a number it cannot
-    # derive correctly; that fallback IS the bug.
-    assert rows["0x24"] == "0x24: no sinks; 1 leaf(s)", rows
-
-
-def test_per_source_frontier_marker_ignores_an_unreadable_count_812():
-    # The count arrives over JSON, so a malformed row must degrade to no marker
-    # rather than interpolating a string into a "(N frontier)" claim.
-    from bn.formatters import _render_taint_text
-    payload = _per_source_frontier_payload()
-    # A bool is the one that got through: `isinstance(True, int)` is True in
-    # Python, so a bridge that sent a FLAG where a count belongs used to render
-    # "(True frontier)" -- a number-shaped claim made out of a boolean. A
-    # NEGATIVE count is the same defect one step further along: it is readable
-    # as a number and says a thing no count can mean, so "(-3 frontier)" would
-    # be a fabricated disclosure that survived every shape check above it.
-    for bad in ("lots", True, 1.5, None, [2], -3):
-        payload["by_source"]["0x14"]["frontier"] = bad
-        row = next(ln.strip() for ln in _render_taint_text(payload).splitlines()
-                   if ln.startswith("  0x14"))
-        assert row == "0x14: no sinks; 3 leaf(s)", (bad, row)
-        assert "frontier)" not in row, (bad, row)
-
-
-def test_backward_text_renders_the_completeness_gate_812():
-    # #812: forward printed a diagnostics block and backward printed none, so a
-    # text reader could not tell a slice that reached every origin from one that
-    # abandoned caller sites at the ascent cap. The gate is deliberately
-    # `safe_to_report_complete_slice` -- backward starts AT a sink and never
-    # answers forward's "no sink was reached" question.
-    from bn.formatters import _render_taint_text
-    out = _render_taint_text({
-        "direction": "backward",
-        "function": {"name": "use_len", "address": "0x800"},
-        "sinks": [{"kind": "arg", "callee": "memcpy", "index": 2}],
-        "slices": [], "leaves": [], "assumptions": [],
-        "diagnostics": {
-            "sinks_seeded": 1, "slices": 0, "truncated": True,
-            "truncation_cause": ["caller_cap"],
-            "frontier": {"unresolved": 2, "coarse_memory": 1, "dropped_callers": 3,
-                         "by_kind": {"caller_sites_truncated": 3,
-                                     "field_load_unresolved": 2,
-                                     "coarse_memory_store": 1}},
-            "next_action": "re-run against a specific caller",
-            "safe_to_report_complete_slice": False,
-            "complete_slice_reason": "6 frontier leaf(s) remain",
-        },
-        "soundness": "may-analysis",
-    })
-    body = [ln.rstrip() for ln in out.splitlines()]
-    assert "diagnostics:" in body, out
-    assert "  walked: 1 seeded sink(s), 0 slice(s)" in body, out
-    # The dropped-caller clause is the one frontier a user can act on, so it is
-    # named on the same line rather than left to `by_kind` in the JSON.
-    assert "  frontier: 2 unresolved, 1 coarse-memory, 3 dropped-caller-site(s)" in body, out
-    assert "  safe_to_report_complete_slice: false" in body, out
-    assert "    reason: 6 frontier leaf(s) remain" in body, out
-    assert "  next: re-run against a specific caller" in body, out
-    # Forward's key must never appear on a backward render -- that was the whole
-    # reason the gate got its own name.
-    assert "safe_to_report_all_clear" not in out, out
-
-
-def test_backward_text_marks_a_complete_slice_as_may_analysis_812():
-    # The other side of the gate: a True value is still not a proof, and the
-    # qualifier is what stops the line reading as one. A backward run with no
-    # diagnostics block at all (an older bridge) must print no block, not an
-    # empty heading.
-    from bn.formatters import _render_taint_text
-    base = {
-        "direction": "backward",
-        "function": {"name": "use_len", "address": "0x800"},
-        "sinks": [{"kind": "arg", "callee": "memcpy", "index": 2}],
-        "slices": [], "leaves": [], "assumptions": [], "soundness": "may-analysis",
-    }
-    out = _render_taint_text(dict(base, diagnostics={
-        "sinks_seeded": 1, "slices": 1, "truncated": False, "truncation_cause": [],
-        "frontier": {"unresolved": 0, "coarse_memory": 0, "dropped_callers": 0,
-                     "by_kind": {}},
-        "next_action": "classify each origin",
-        "safe_to_report_complete_slice": True,
-        "complete_slice_reason": "every seeded sink was walked to its origins",
-    }))
-    assert ("  safe_to_report_complete_slice: true (may-analysis, not a proof)"
-            in [ln.rstrip() for ln in out.splitlines()]), out
-    # dropped_callers == 0 drops the clause entirely rather than printing a zero.
-    assert "dropped-caller-site" not in out, out
-    assert "diagnostics:" not in _render_taint_text(base)
-
-
-def test_analysis_incomplete_note_rides_a_run_that_found_sinks_811():
-    # #811: an unread callee body is a coverage hole that survives INTO a run
-    # WITH findings -- and a run with findings carries no diagnostics block at
-    # all, so leaving the disclosure JSON-only hid it in exactly the case a
-    # reader is most likely to stop reading early. It prints under the verdict
-    # it qualifies and NAMES the functions, so the reader knows which region the
-    # result does not speak for.
-    from bn.formatters import _render_taint_text
-    sink = {"callee": "memcpy", "address": "0x24", "tainted_arg_index": 2,
-            "class": "overflow_len", "detail": "tainted length"}
-    payload = {
-        "direction": "forward",
-        "function": {"name": "handler", "address": "0x10"},
-        "sources": [{"kind": "param", "index": 0}],
-        "reached_sinks": [{"sink": sink, "path": []}],
-        "leaves": [], "assumptions": [],
-        "stats": {"functions_visited": 2, "max_depth": 1, "sinks": 1, "leaves": 0,
-                  "truncated": False, "truncation_cause": [],
-                  "analysis_incomplete": True,
-                  "analysis_incomplete_functions": ["helper_a", "helper_b"]},
-        "soundness": "may-analysis",
-    }
-    lines = [ln.rstrip() for ln in _render_taint_text(payload).splitlines()]
-    note = next(i for i, ln in enumerate(lines) if "NOTE: analysis incomplete" in ln)
-    assert lines[note] == (
-        "  NOTE: analysis incomplete -- 2 callee body/bodies could not be read "
-        "(helper_a, helper_b); their contents were never examined"), lines[note]
-    # Directly under the verdict it qualifies -- a disclosure parked after the
-    # flows list is one a reader scanning the verdict never sees.
-    assert lines[note - 1].startswith("verdict:"), lines[note - 3:note + 1]
-
-    # Must-not-fire: a fully analysed run pays nothing, or every clean result
-    # would carry a permanent incompleteness warning.
-    clean = dict(payload, stats=dict(payload["stats"], analysis_incomplete=False,
-                                     analysis_incomplete_functions=[]))
-    assert "analysis incomplete" not in _render_taint_text(clean)
-
-    # The flag with no names still discloses -- an unnamed hole is still a hole,
-    # and a renderer that needs the list would print nothing at all here.
-    unnamed = dict(payload, stats=dict(payload["stats"],
-                                       analysis_incomplete_functions=[]))
-    assert ("  NOTE: analysis incomplete -- a callee body could not be read; "
-            "their contents were never examined"
-            in [ln.rstrip() for ln in _render_taint_text(unnamed).splitlines()])
-
-
-def _union_last_use_payload(by_source):
-    return {
-        "direction": "forward",
-        "function": {"name": "server", "address": "0x10"},
-        "sources": [{"kind": "call", "callee": "read"}],
-        "reached_sinks": [], "leaves": [], "assumptions": [],
-        "diagnostics": {
-            "source_callsites": 2, "tainted_values": 4, "last_use": None,
-            "unmodeled_calls_reached": False, "truncated": False,
-            "truncation_cause": [], "analysis_incomplete": False,
-            "frontier": {"unresolved": 0, "coarse_memory": 0, "seed_misanchored": 0,
-                         "by_kind": {}},
-            "safe_to_report_all_clear": True, "all_clear_reason": "r",
-            "next_action": "n", "last_use_by_source": by_source,
-        },
-        "soundness": "may-analysis",
-    }
-
-
-def test_per_callsite_last_use_is_not_rendered_as_no_propagation_805():
-    # #805: a per-callsite attributed union has NO single last use, so the
-    # scalar is deliberately null and `last_use_by_source` carries the real
-    # answer. Rendering only the scalar printed "seed did not propagate" for a
-    # run that propagated from every callsite -- the union's null means
-    # AMBIGUOUS, not ABSENT, and the two must not share a line.
-    from bn.formatters import _render_taint_text
-    out = _render_taint_text(_union_last_use_payload({
-        "0x20": {"label": "ta#1", "address": "0x24",
-                 "reason": "assignment/copy of tainted value"},
-        "0x30": None,
-    }))
-    body = [ln.rstrip() for ln in out.splitlines()]
-    assert "  last propagated use: differs per source callsite --" in body, out
-    assert "    0x20: ta#1 @ 0x24 (assignment/copy of tainted value)" in body, out
-    # A callsite that genuinely did not propagate is named as such, per row --
-    # that is the distinction the shared line destroyed.
-    assert "    0x30: <none — this callsite did not propagate>" in body, out
-    assert "seed did not propagate" not in out, out
-
-
-def test_the_genuinely_absent_last_use_still_says_so_805():
-    # The must-not-fire twin. The per-callsite branch may only pre-empt the
-    # "<none>" line when there is something to show: an all-null map (every
-    # callsite seeded and none propagated) is the ABSENT case, and suppressing
-    # the honest "<none>" there would replace a fact with an empty heading.
-    from bn.formatters import _render_taint_text
-    for by_source in ({}, {"0x20": None, "0x30": None}):
-        out = _render_taint_text(_union_last_use_payload(by_source))
-        assert "  last propagated use: <none — seed did not propagate>" in [
-            ln.rstrip() for ln in out.splitlines()], (by_source, out)
-        assert "differs per source callsite" not in out, by_source
-
-
-def test_taint_forward_threads_the_iteration_budget_to_the_bridge_812(fake_transport):
-    # #812: a fixpoint-truncated result tells the user to "raise --max-iters".
-    # The flag has to reach the engine for that advice to be actionable, and the
-    # request params are the only place the CLI can be held to it. Asserted with
-    # the flag and without, because the default is what every existing run gets.
-    def _run(extra):
-        calls = fake_transport({
-            "taint": {"ok": True, "result": {
-                "direction": "forward",
-                "function": {"name": "handler", "address": "0x10"},
-                "sources": [], "reached_sinks": [], "leaves": [],
-                "assumptions": [], "soundness": "may"}},
-        })
-        rc = bn.cli.main(["taint", "forward", "-f", "handler", "--source", "param:0",
-                          "--target", "active", "--format", "json"] + extra)
-        assert rc == 0
-        assert calls[-1]["op"] == "taint"
-        return calls[-1]["params"]
-
-    assert _run(["--max-iters", "7"])["max_iters"] == 7
-    # The documented default, echoed back by the bridge in `run_params`; the
-    # engine's own constructor default is the same number.
-    assert _run([])["max_iters"] == 256
-
-
-def test_taint_forward_refuses_a_zero_iteration_budget_812(fake_transport, capsys):
-    # An iteration budget of 0 analyses nothing, so the floor is 1 and the
-    # argparse error must say "iterations" -- the shared `_depth_int` validator
-    # would have blamed "depth", naming a different flag than the one that was
-    # wrong. Both halves are asserted: exit 2 alone stays green when the label
-    # reverts, and the label alone would not catch a floor of 0.
-    #
-    # `fake_transport({})` refuses every op, so if the validator ever stops
-    # rejecting, this fails loudly on an unexpected dispatch instead of falling
-    # through to a real bridge. The rejection happens during parsing, so at HEAD
-    # the stub is never consulted.
-    fake_transport({})
-    with pytest.raises(SystemExit) as exc:
-        bn.cli.main(["taint", "forward", "-f", "handler", "--source", "param:0",
-                     "--target", "active", "--max-iters", "0"])
-    assert exc.value.code == 2
-    err = capsys.readouterr().err
-    assert "iterations must be an integer >= 1, got 0" in err, err
-    # The label, not the flag name: argparse echoes the whole usage line, which
-    # legitimately contains `--max-depth`. What must not appear is the other
-    # validator's message blaming the wrong quantity.
-    assert "depth must be an integer" not in err, err
-
-
-
-def test_taint_path_discloses_a_phi_join_in_the_text_view_827():
-    # #827 item 1: the bridge follows ONE predecessor per step and discloses the
-    # join as an `alternate_parents` count. That count is the ONLY half of item 1
-    # this PR delivers, and it was JSON-only -- so a text reader saw a phi-join
-    # step rendered byte-identically to a linear one and learned nothing, while
-    # the PR body claimed they learn how many parents were dropped. It rides the
-    # rendered SSA path, which is a `--full` detail, so unlike this PR's two
-    # sibling disclosures (analysis_incomplete, the per-callsite frontier) it is
-    # NOT on the compact default view: the chain it qualifies is not printed
-    # there either, and annotating a step the reader cannot see would disclose
-    # nothing. This test drives the path renderer directly for that reason.
-    from bn.formatters import _render_taint_path
-    out = _render_taint_path([
-        {"address": "0x10", "op": "MLIL_SET_VAR_SSA", "il_text": "a#1 = src",
-         "reason": "seed"},
-        {"address": "0x30", "op": "MLIL_VAR_PHI", "il_text": "x#1 = phi(a#1, b#1)",
-         "reason": "phi join", "alternate_parents": 1},
-    ])
-    joined = "\n".join(out)
-    assert ("        <- joins 1 other tainted parent(s) not shown "
-            "(this is one of several provenance paths)") in out, joined
-    # The linear step must NOT be annotated -- an unconditional marker would be
-    # a permanent false alarm on every ordinary chain.
-    assert joined.count("not shown") == 1, joined
-    # A count of 0, an absent key, an unreadable value, a NEGATIVE count and a
-    # value that is merely COERCIBLE to one all render nothing. This is a
-    # disclosure, so a fabricated one is the same defect as a missing one: 1.5
-    # parents do not exist, and the count helper reads a float or a numeric
-    # string as a number by design (it serves counters where that is right), so
-    # the disclosure has to require the real thing -- exactly as the sibling
-    # frontier marker does.
-    for bad in (0, None, "two", True, -3, 1.5, -1.5, "2", [2], {}, float("nan")):
-        step = {"address": "0x30", "op": "MLIL_VAR_PHI", "il_text": "x#1 = phi(...)"}
-        if bad is not None:
-            step["alternate_parents"] = bad
-        assert "not shown" not in "\n".join(_render_taint_path([step])), bad
 
 
 def test_render_class_show_text_prints_the_declared_note_675():
@@ -10324,7 +9322,6 @@ def test_strings_with_xrefs_names_functions_by_display_name_978():
     assert out.endswith("[xrefs: widget::init]"), out
 
 
-
 def test_dynamic_section_notes_reach_every_text_face_987():
     from bn.formatters import (_render_imports_summary_text, _render_name_address_list_text,
                                _render_target_info_text)
@@ -10358,60 +9355,6 @@ def test_failed_import_preview_counts_reverted_siblings_and_all_kept_types_1012(
     text = _render_mutation_summary_text(summary)
     assert "reverted=1" in text
     assert "kept library imports (a rollback cannot remove them): passwd, __uid_t" in text
-
-
-# --------------------------------------------------------------------------
-# #1041 item 6: taint output volume
-# --------------------------------------------------------------------------
-
-@pytest.mark.parametrize(("name", "elided"), [
-    ("std::_Hashtable<std::string, std::pair<std::string const, int>>::clear",
-     "std::_Hashtable<…>::clear"),
-    ("std::operator<< <std::char_traits<char> >", "std::operator<< <…>"),
-    ("cmp::operator<(cmp const&)", "cmp::operator<(cmp const&)"),
-    ("Widget::operator->()", "Widget::operator->()"),
-    ("broken<int", "broken<int"),                  # unbalanced: untouched
-    ("call:recv → <memory store>", "call:recv → <memory store>"),  # a placeholder, not a template
-])
-def test_compact_flow_line_elides_template_arguments_1041(name, elided):
-    from bn.formatters import _elide_template_args
-    assert _elide_template_args(name) == elided
-
-
-def test_compact_flow_line_keeps_full_names_under_mangled_1041():
-    from bn.formatters import _render_flow_line
-    sig = {"rendered": "call:recv → _ZN3fooIiE3barEv → [alloc_size] _Znam",
-           "rendered_display": "call:recv → foo<int>::bar() → [alloc_size] operator new[]"}
-    flow = {"sink": {"class": "alloc_size", "callee": "Znam", "address": "0x10",
-                     "tainted_arg_index": 0}, "signature": sig, "metrics": {}}
-    assert "foo<…>::bar()" in _render_flow_line(flow)
-    assert "_ZN3fooIiE3barEv" in _render_flow_line(flow, mangled=True)
-
-
-def test_taint_models_text_caps_callsite_rows_and_counts_the_rest_1041():
-    from bn.formatters import _render_taint_models_text
-    rows = [{"address": hex(0x1000 + i), "function": f"f{i}"} for i in range(25)]
-    value = {"sinks_by_class": {"alloc_size": [
-        {"symbol": "Znwm", "tainted_args": [0], "present": True,
-         "callsite_count": 25, "callsites": rows}]}}
-
-    capped = _render_taint_models_text(value, callsite_limit=10).splitlines()
-    assert sum(1 for ln in capped if ln.strip().startswith("0x")) == 10
-    assert any("+15 more callsite(s)" in ln for ln in capped)
-    every = _render_taint_models_text(value, callsite_limit=0).splitlines()
-    assert sum(1 for ln in every if ln.strip().startswith("0x")) == 25
-    assert not any("more callsite" in ln for ln in every)
-
-
-def test_compact_flow_line_lists_candidate_sources_of_a_multiple_flow_1050():
-    from bn.formatters import _render_flow_line
-    flow = {"sink": {"class": "overflow_len", "callee": "memcpy", "address": "0x14",
-                     "tainted_arg_index": 2},
-            "signature": {"rendered": "multiple → [overflow_len] memcpy"},
-            "metrics": {}, "source_candidates": ["param:0", "param:1"]}
-    assert "(reached by each of: param:0, param:1)" in _render_flow_line(flow)
-    flow["source_candidates"] = ["param:1"]
-    assert "reached by each of" not in _render_flow_line(flow)
 
 
 def test_mutation_text_says_how_a_placeholder_name_resolved_1048():

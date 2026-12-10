@@ -790,7 +790,7 @@ def test_findings_links_invalidate_when_a_project_provider_disappears(rootfs_lan
         "claim": "The caller has the captured project-library assignments.",
         "scope": [{"file": database_id}],
         "evidence": [{"check": "links", "file": database_id}],
-        "limitations": ["Bindings alone do not prove runtime-loader resolution or cross-library taint."],
+        "limitations": ["Bindings alone do not prove runtime-loader resolution or cross-library data flow."],
     }))
     finding = lane.json("project", "finding", "add", str(claim_path), "--author", "link-analyst")
     assert finding["freshness"] == "current", finding["freshness_reasons"]

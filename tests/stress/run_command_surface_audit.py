@@ -125,9 +125,6 @@ def main() -> int:
     }
     # commands with no positional synth + need explicit options
     special = {
-        ("taint", "forward"): ["taint", "forward", "--function", func],
-        ("taint", "backward"): ["taint", "backward", "--function", func, "--sink", func],
-        ("trace",): ["trace", func, addr],
     }
 
     ran = handled = 0

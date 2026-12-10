@@ -589,7 +589,6 @@ _GROUP_HELP: dict[tuple[str, ...], str] = {
     ("project", "finding"): "Record, review, and check evidence-backed project findings",
     ("function",): "Function discovery helpers",
     ("dataflow",): "Structured data-flow primitives (def-use, value-set, call graph)",
-    ("taint",): "Taint analysis (forward source->sink, backward sink slicing)",
     ("evidence",): "Evidence-oriented reversing helpers",
     ("class",): "C++ object-model lens (classes, vtables, RTTI)",
     ("go",): "Go binary symbol recovery (.gopclntab)",
@@ -994,7 +993,7 @@ def _render_result(
         # paying for it. Stderr only, so stdout/pipes stay clean. The remedy comes
         # from the SAME derived hint as the other two paths: this branch's hardcoded
         # "--limit/--offset/--lines" was wrong for every command that lacks them
-        # (`taint models`, `local list`, `batch apply`).
+        # (`local list`, `batch apply`).
         print(
             "note: output is within 20% of the spill threshold; a slightly larger next "
             "read (next page / bigger scope) will spill to disk -- "
@@ -2327,8 +2326,8 @@ def _contextualize_diagnostic_hints(
     # `summary`/`warnings` are decompile's warning prose (#1045 review): its
     # printed `bn proto get 0x…` / `bn evidence table …` advice needs this
     # call's routing to run with several targets open.
-    prose_keys = {"error", "hints", "assumptions", "note", "detail", "next_action",
-                  "recovery_advice", "summary", "warnings"}
+    prose_keys = {"error", "hints", "note", "detail", "next_action",
+                  "summary", "warnings"}
 
     def visit(item: Any, *, prose: bool = False) -> None:
         if isinstance(item, dict):
@@ -2889,13 +2888,6 @@ def _int_at_least(minimum: int, label: str) -> Callable[[str], int]:
 # Count flags (``--limit``) require >= 1; index flags (``--offset``) allow 0.
 _positive_int = _int_at_least(1, "count")
 _non_negative_int = _int_at_least(0, "index")
-# A depth-labeled non-negative validator so e.g. `--max-depth -1` reads
-# "depth must be an integer >= 0", not the generic "index ..." (#49).
-_depth_int = _int_at_least(0, "depth")
-# `trace --max-depth` is a *step budget* -- a depth of 0 collects nothing, which
-# the bridge rejects as `Invalid max_depth: 0`. Require >= 1 at parse time so the
-# CLI contract matches the bridge instead of round-tripping to an error (#129).
-_positive_depth_int = _int_at_least(1, "depth")
 
 
 def _pick(positional: Any, flag: Any, label: str, *, required: bool = True) -> Any:
@@ -3058,8 +3050,6 @@ def build_parser() -> argparse.ArgumentParser:
             "    xrefs      general cross-references (code and data, plus symbol presence)\n"
             "\n"
             "  Where does a value come from or go?\n"
-            "    taint      follow data source -> sink across calls (forward / backward)\n"
-            "    trace      backward-slice one call argument to its origin\n"
             "    dataflow   per-function def/use, possible values, and local call graph\n"
             "\n"
             "  C++ classes and raw structure?\n"

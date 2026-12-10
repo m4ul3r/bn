@@ -32,7 +32,7 @@ except ModuleNotFoundError:  # importable without the Binary Ninja runtime (test
     bn = None  # type: ignore[assignment]
 
 from . import il_format
-from . import taint_engine as _taint
+from . import il_walk
 from ._shared import _parse_address, _require_mapped_address, _validate_count
 from .bridge_state import require_analysis
 
@@ -178,7 +178,7 @@ def _is_thunk_like(bv, fn) -> bool:
     if bool(getattr(fn, "is_thunk", False)):
         return True
     try:
-        resolved = _taint.follow_thunk(bv, fn)
+        resolved = il_walk.follow_thunk(bv, fn)
     except Exception:
         resolved = None
     return resolved is not None and int(getattr(resolved, "start", -1)) != int(getattr(fn, "start", -2))

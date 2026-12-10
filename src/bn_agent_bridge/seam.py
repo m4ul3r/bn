@@ -500,9 +500,9 @@ class BridgeContext:
         # that ends in a misleading "Function not found".
         #
         # `contained` opts into resolving a mid-function (interior) address to its
-        # containing function (#193 Part 4): taint/trace report sinks at
+        # containing function (#193 Part 4): callsite and xref rows carry
         # instruction addresses, usually inside a callee, and the function-scoped
-        # READ verbs should accept them so a sink address feeds straight into the
+        # READ verbs should accept them so such an address feeds straight into the
         # next command. It stays strict by default so a mutation can't rename or
         # retype the wrong (containing) function from a stray interior address.
         looks_like_hex = str(identifier).strip().lower().startswith("0x")

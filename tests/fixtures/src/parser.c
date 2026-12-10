@@ -1,6 +1,6 @@
 /* Synthetic, license-clean stress fixture for bn. No target data.
- * A tiny length-prefixed record parser (a source->sink shape for taint demos,
- * exercised by the stress harness only for analysis, never executed on input). */
+ * A tiny length-prefixed record parser (a source->sink shape, exercised by
+ * the stress harness only for analysis, never executed on input). */
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>

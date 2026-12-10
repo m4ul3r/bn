@@ -12,7 +12,6 @@ from _cli_helpers import *  # noqa: F401,F403
 # imported from the one holding the larger group rather than copied, because
 # two copies of a hang guard drift and the stale one is the copy nobody is
 # looking at when the reader regresses.
-from test_cli_types import _must_not_hang
 
 
 def test_spill_warns_about_pipe_trap_when_stdout_is_a_pipe(monkeypatch, capsys):
@@ -136,8 +135,8 @@ def test_every_advised_flag_is_accepted_by_the_command_it_names():
     is true by construction. The assertion that matters is that the advice RUNS:
     every flag a hint names must be accepted by the command it names it for.
 
-    Hand-maintained stem lists failed exactly this. Live: `taint models --limit`
-    and `local list --limit` exit 2, and `disasm --linear N --lines a:b` is
+    Hand-maintained stem lists failed exactly this. Live:
+    `local list --limit` exits 2, and `disasm --linear N --lines a:b` is
     refused by the mutex group (dogfood pass 3, 4 structural divergences).
     """
     import re
@@ -199,7 +198,7 @@ def test_every_command_with_a_size_lever_names_it_instead_of_only_out():
     the write-to-a-file fallback.
     """
     for path in (
-        ("read",), ("trace",), ("taint", "forward"), ("taint", "backward"),
+        ("read",),
         ("evidence", "orient"), ("evidence", "surface"), ("evidence", "table"),
     ):
         hint = bn.cli._slice_hint_for_command(path, True) or ""
@@ -226,10 +225,7 @@ def test_an_admin_path_envelope_carries_the_derived_hint(monkeypatch, capsys, tm
 
 
 def test_the_derived_hint_drops_the_flags_its_command_rejects():
-    """The three live counterexamples, pinned by command."""
-    taint = bn.cli._slice_hint_for_command(("taint", "models"), True) or ""
-    assert "--limit" not in taint and "--offset" not in taint
-
+    """The live counterexamples, pinned by command."""
     local = bn.cli._slice_hint_for_command(("local", "list"), True) or ""
     assert "--limit" not in local
 
@@ -536,8 +532,6 @@ def test_count_flags_accept_hex_literals():
 @pytest.mark.parametrize(
     "argv",
     [
-        ["taint", "forward", "-f", "h", "--source", "param:0", "--max-depth", "-1", "--target", "active"],
-        ["taint", "backward", "-f", "h", "--sink", "arg:memcpy:0", "--max-depth", "-1", "--target", "active"],
         ["evidence", "message", "q", "--table-entries", "-1", "--target", "active"],
     ],
 )
@@ -548,108 +542,6 @@ def test_sibling_count_flags_reject_negative(argv):
     with pytest.raises(SystemExit) as excinfo:
         parser.parse_args(argv)
     assert excinfo.value.code == 2
-
-
-def test_max_depth_validator_says_depth_not_index(capsys):
-    # Depth flags get a "depth" label, not the generic "index" (#49).
-    with pytest.raises(SystemExit) as exc:
-        bn.cli.main(["taint", "forward", "-f", "main", "--source", "param:0",
-                     "--max-depth", "-1", "--target", "active"])
-    assert exc.value.code == 2
-    _, err = capsys.readouterr()
-    assert "depth must be an integer >= 0" in err
-    assert "index must be" not in err
-
-
-def test_both_taint_directions_share_one_resolve_map_policy(monkeypatch, capsys, tmp_path):
-    """#824 item 4: taint forward and taint backward each carried their own
-    byte-identical copy of the --resolve-map read/refuse policy, so an edit to
-    how that file is parsed or refused lands on one direction and silently
-    misses the other. One copy now (`_add_resolve_map`, mirroring the
-    `_add_user_models` precedent the issue names), and this pins the THREE
-    observable consequences a divergence would break: the same file parses to
-    the same param, a bad one is refused before the wire with the same
-    message, and -- the one that regular files cannot see -- a stream is
-    bounded and refused the same way in both directions.
-
-    That third case is what makes this cell load-bearing. The first two
-    compare two byte-identical copies, so they are green at the branch point
-    and stay green when a direction is re-inlined with the pre-fix unbounded
-    `Path(...).read_text()`: same parse, same message, one direction now
-    hanging forever. Only a stream separates them."""
-    good = tmp_path / "rmap.json"
-    good.write_text(json.dumps({"0x401000": ["0x401100"]}), encoding="utf-8")
-    bad = tmp_path / "broken.json"
-    bad.write_text("{not json", encoding="utf-8")
-
-    seen: list[dict] = []
-
-    def fake_send_request(op, *, params=None, target=None, timeout=30.0,
-                          instance_id=None, spawn_missing_named=False):
-        seen.append(params or {})
-        if op == "list_targets":
-            return {"ok": True, "result": [{"target_id": "1:1:1", "selector": "sample"}]}
-        assert op == "taint", f"unexpected op: {op}"
-        return {"ok": True, "result": {"direction": params["direction"],
-                                       "function": {"name": "f", "address": "0x1"},
-                                       "sources": [], "sinks": [], "slices": [],
-                                       "reached_sinks": [], "leaves": [],
-                                       "assumptions": [], "soundness": "x"}}
-
-    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
-    directions = (
-        ["taint", "forward", "-f", "dispatch", "--source", "param:1"],
-        ["taint", "backward", "-f", "emit", "--sink", "arg:send:1"],
-    )
-
-    parsed = []
-    for tail in directions:
-        seen.clear()
-        assert bn.cli.main([*tail, "--resolve-map", str(good), "--target", "active"]) == 0
-        parsed.append(seen[-1].get("resolve_map"))
-    assert parsed[0] == parsed[1] == {"0x401000": ["0x401100"]}
-
-    capsys.readouterr()
-    refusals = []
-    for tail in directions:
-        seen.clear()
-        assert bn.cli.main([*tail, "--resolve-map", str(bad), "--target", "active"]) == 2
-        assert seen == []  # refused before the wire, both directions
-        refusals.append(capsys.readouterr().err.replace(str(bad), "<map>"))
-    assert "could not read --resolve-map" in refusals[0]
-    assert refusals[0] == refusals[1]
-
-    # A regular file cannot tell the two directions apart on the dimension
-    # that actually matters: whether the read goes through the BOUNDED shared
-    # reader. Re-inlining the pre-fix `Path(...).read_text()` into one
-    # direction keeps every assertion above green while that direction blocks
-    # forever on a stream -- #864's rc=124 with no envelope in one taint
-    # direction and a structured refusal in the other, from one flag. So the
-    # parity is asserted on a FIFO too, under the hang guard, which is also
-    # what makes this cell red at the branch point rather than green there.
-    monkeypatch.setattr(bn.cli, "_FIFO_IDLE_TIMEOUT", 0.3)
-    fifo = tmp_path / "stream.json"
-    os.mkfifo(fifo)
-    # A write-only open of a FIFO fails with ENXIO while no reader is attached,
-    # so hold one open for the duration; the writer the reader under test finds
-    # is attached and silent either way.
-    keep_reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-    silent_writer = os.open(fifo, os.O_WRONLY)
-    streamed = []
-    try:
-        for tail in directions:
-            seen.clear()
-            with _must_not_hang():
-                rc = bn.cli.main([*tail, "--resolve-map", str(fifo), "--target", "active"])
-            assert rc == 2
-            assert seen == []  # bounded and refused before the wire, both ways
-            streamed.append(capsys.readouterr().err.replace(str(fifo), "<map>"))
-    finally:
-        os.close(silent_writer)
-        os.close(keep_reader)
-
-    assert "went quiet" in streamed[0]
-    assert streamed[0] == streamed[1]
 
 
 def _json_nested_past_the_decoder(tmp_path):
@@ -680,14 +572,8 @@ def _json_nested_past_the_decoder(tmp_path):
         "the shape under test could not be staged")
 
 
-@pytest.mark.parametrize("argv", [
-    ["taint", "forward", "-f", "dispatch", "--source", "param:1", "--resolve-map"],
-    ["taint", "backward", "-f", "emit", "--sink", "arg:send:1", "--resolve-map"],
-    ["taint", "models", "--models"],
-    ["batch", "apply"],
-])
 def test_a_json_input_the_decoder_refuses_answers_with_an_envelope(
-        monkeypatch, capsys, tmp_path, argv):
+        monkeypatch, capsys, tmp_path):
     """#864 one call downstream of the reader it hardened. `read_text_input`
     guarantees no input SHAPE leaves it except as a structured envelope; the
     decode on the very next line reintroduced the escape for input
@@ -700,11 +586,6 @@ def test_a_json_input_the_decoder_refuses_answers_with_an_envelope(
     The document is ~400 KB, so the 64 MiB cap the reader now enforces is
     nowhere near it -- a bound on how much text is READ is not a bound on
     what PARSING it costs, and only this cell can tell the two apart.
-
-    All four spellings, because the rule is shared and a per-site handler is
-    how three of them came to leak identically: the cross-direction parity
-    cell above cannot see this defect, since both directions leak the same
-    way.
     """
     nested = _json_nested_past_the_decoder(tmp_path)
     seen: list[str] = []
@@ -718,7 +599,7 @@ def test_a_json_input_the_decoder_refuses_answers_with_an_envelope(
 
     monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
 
-    rc = bn.cli.main([*argv, str(nested), "--target", "active"])
+    rc = bn.cli.main(["batch", "apply", str(nested), "--target", "active"])
 
     assert rc == 2
     assert seen == []  # refused before the wire, like every other bad input
@@ -746,8 +627,8 @@ def test_a_json_input_too_large_to_build_answers_with_an_envelope(
         raise MemoryError
 
     monkeypatch.setattr(bn.cli, "json", types.SimpleNamespace(loads=boom))
-    document = tmp_path / "rmap.json"
-    document.write_text('{"0x401000": ["0x401100"]}', encoding="utf-8")
+    document = tmp_path / "manifest.json"
+    document.write_text('{"ops": []}', encoding="utf-8")
     seen: list[str] = []
 
     def fake_send_request(op, *, params=None, target=None, timeout=30.0,
@@ -757,8 +638,7 @@ def test_a_json_input_too_large_to_build_answers_with_an_envelope(
 
     monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
 
-    rc = bn.cli.main(["taint", "forward", "-f", "dispatch", "--source", "param:1",
-                      "--resolve-map", str(document), "--target", "active"])
+    rc = bn.cli.main(["batch", "apply", str(document), "--target", "active"])
 
     assert rc == 2
     assert seen == []
@@ -891,8 +771,6 @@ def test_root_help_includes_capability_map():
 
     assert "Picking between overlapping commands:" in help_text
     assert "exact caller -> callsite address mapping" in help_text   # callsites vs xrefs
-    assert "follow data source -> sink across calls" in help_text    # taint vs dataflow vs evidence
-    assert "backward-slice one call argument" in help_text           # trace vs taint backward
     assert "C++ class hierarchy" in help_text                        # class (RTTI lens) vs evidence
     assert "match by name or regex" in help_text                     # function list vs search
     # The pre-existing spill-envelope note must survive (RawDescription must not
@@ -971,27 +849,27 @@ def test_every_leaf_help_shows_its_registered_description():
 
 
 def test_build_id_for_package_detects_engine_edit(tmp_path):
-    # #161: the whole-package fingerprint changes when ANY .py / model .json in
+    # #161: the whole-package fingerprint changes when ANY .py / .json in
     # the package changes -- not just bridge.py.
     from bn.version import build_id_for_package
     pkg = tmp_path / "pkg"
     pkg.mkdir()
     (pkg / "bridge.py").write_text("print('a')\n", encoding="utf-8")
-    (pkg / "taint_engine.py").write_text("X = 1\n", encoding="utf-8")
-    (pkg / "taint_models.json").write_text("{}\n", encoding="utf-8")
+    (pkg / "engine.py").write_text("X = 1\n", encoding="utf-8")
+    (pkg / "plugin.json").write_text("{}\n", encoding="utf-8")
     before = build_id_for_package(pkg)
     assert before
     # Editing a sibling module (NOT bridge.py) must change the package id.
-    (pkg / "taint_engine.py").write_text("X = 2\n", encoding="utf-8")
+    (pkg / "engine.py").write_text("X = 2\n", encoding="utf-8")
     after = build_id_for_package(pkg)
     assert after and after != before
-    # Ownership is installation metadata, not engine/model content.
+    # Ownership is installation metadata, not engine content.
     marker = pkg / ".bn-copy-install.json"
     marker.write_text('{"format":"bn-copy-install-v1","artifact":"bn_agent_bridge"}\n')
     assert build_id_for_package(pkg) == after
     marker.write_text("changed installation metadata")
     assert build_id_for_package(pkg) == after
-    (pkg / "taint_models.json").write_text('{"models":[]}\n')
+    (pkg / "plugin.json").write_text('{"models":[]}\n')
     assert build_id_for_package(pkg) != after
 
 
@@ -1033,7 +911,6 @@ def test_list_count_flag_forwards_count_only(fake_transport, capsys, cmd, op, to
     assert calls[-1]["op"] == op
     assert (calls[-1]["params"] or {}).get("count_only") is True
     assert total_label in capsys.readouterr().out
-
 
 
 def test_types_count_text_includes_partial_prefix_854(fake_transport, capsys):
@@ -1103,20 +980,9 @@ def test_paged_callsites_spill_hint_suggests_limit_offset(monkeypatch, capsys):
     assert stderr.count("/tmp/callsites.txt") == 1
 
 
-def test_negative_ip_depth_rejected_with_exit_2():
-    parser = bn.cli.build_parser()
-    with pytest.raises(SystemExit) as excinfo:
-        parser.parse_args(["trace", "f", "0x1000", "--target", "active", "--ip-depth", "-1"])
-    assert excinfo.value.code == 2
-    # ip-depth 0 (disable crossing) is allowed
-    ns = parser.parse_args(["trace", "f", "0x1000", "--target", "active", "--ip-depth", "0"])
-    assert ns.ip_depth == 0
-
-
 @pytest.mark.parametrize("argv", [
     ["strings", "--target", "active", "--min-length", "-5"],
     ["callsites", "memcpy", "--target", "active", "--context", "-1"],
-    ["trace", "main", "0x1000", "--target", "active", "--arg", "-2"],
 ])
 def test_negative_count_flags_rejected(argv, capsys):
     # #100 Problem B: these flags now use the shared non-negative validator.
@@ -1177,8 +1043,6 @@ def test_spill_no_marker_when_not_piped(monkeypatch, capsys):
     assert rc == 0
     stdout, _ = capsys.readouterr()
     assert "__BN_SPILLED__" not in stdout
-
-
 
 
 def test_decompile_lines_out_of_range_exits_nonzero(monkeypatch, capsys):
@@ -1407,7 +1271,6 @@ def test_out_path_is_process_local_leaves_ordinary_destinations_bridge_writable(
 
 def test_out_path_is_process_local_of_none_is_false():
     assert bn.cli._out_path_is_process_local(None) is False
-
 
 
 def test_relative_out_writes_and_echoes_absolute_path(fake_transport, monkeypatch, tmp_path, capsys):

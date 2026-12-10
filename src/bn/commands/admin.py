@@ -191,8 +191,8 @@ def _doctor(args: argparse.Namespace) -> int:
     source_bridge = source_dir / "bridge.py"
     install_build_id = cli.build_id_for_file(install_bridge)
     source_build_id = cli.build_id_for_file(source_bridge)
-    # Whole-package fingerprint (all *.py + model DB), so an edited engine module
-    # (e.g. taint_engine.py) is flagged even though bridge.py is unchanged (#161).
+    # Whole-package fingerprint (all *.py + *.json), so an edited engine module
+    # (e.g. mutation_engine.py) is flagged even though bridge.py is unchanged (#161).
     install_engine_id = cli.build_id_for_package(install_dir)
     source_engine_id = cli.build_id_for_package(source_dir)
     requested = getattr(args, "instance", None)

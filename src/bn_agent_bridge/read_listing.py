@@ -267,8 +267,8 @@ def _callsites_within_function(ctx, bv, callee, func, *, context: int,
     for insn in il_format._iter_llil_instructions(func):
         op_name = il_format._il_op_name(insn)
         # Count tail-branch references too (a `b`/branch into the sink rendered
-        # as `return <addr>(...) __tailcall`), not just bl/blx -- xrefs and
-        # taint backward already treat these as calls, so callsites must agree
+        # as `return <addr>(...) __tailcall`), not just bl/blx -- xrefs
+        # already treats these as calls, so callsites must agree
         # or it silently misses a reachable sink during triage (#47).
         if op_name not in {"LLIL_CALL", "LLIL_CALL_STACK_ADJUST", "LLIL_TAILCALL"}:
             continue

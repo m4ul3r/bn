@@ -92,7 +92,7 @@ def _unimplemented_instructions(func, *, cap: int = 64) -> dict[str, Any]:
     *only* signal today. A function whose core computation is unlifted (e.g. the
     AArch64 FP fused-multiply-add family ``fnmsub``/``fmadd``, which never reach
     MLIL while the surrounding integer ops do) otherwise reads as fully analyzed,
-    and a dataflow/taint pass flows through it as a silent hole (#206).
+    and a dataflow pass flows through it as a silent hole (#206).
 
     We scan LLIL first (closest to decode, so it catches FP/SIMD ops that never
     surface in MLIL) and fall back to MLIL. Returns ``{count, addresses,
@@ -575,8 +575,7 @@ _VARIADIC_FORMAT_FAMILY: dict[str, tuple[int, bool]] = {
     # build calls instead. A leading flag (and destlen/maxlen for the buffer
     # writers) shifts the format right; keyed after `_normalize_libc_name`,
     # so `__printf_chk` resolves here. The v* twins take a va_list and are
-    # not variadic. Where `taint_models.json` models the same callee, its
-    # format sink index must agree (pinned by a test).
+    # not variadic.
     "printf_chk": (1, False),
     "fprintf_chk": (2, False),
     "dprintf_chk": (2, False),
@@ -641,8 +640,8 @@ def _variadic_determination(callee_fn) -> bool | None:
     attribute is not a ``BoolWithConfidence`` but a stated bool (a declared
     signature, a test fake), and a stated value is a determination.
 
-    Shared by the call-evidence arity witness (#882) and the taint/trace
-    varargs diagnostics (#948). ``is_variadic`` in ``read_call_evidence`` stays
+    Used by the call-evidence arity witness (#882).
+    ``is_variadic`` in ``read_call_evidence`` stays
     the two-state :func:`_function_is_variadic`: for a diagnostic that only
     reports what the prototype SAYS (#558) and for `arity_mismatch` (#704), "not
     marked variadic" is the right reading. A caller that contradicts or
@@ -753,27 +752,6 @@ def _count_format_conversions(fmt: str, *, is_scanf: bool) -> int:
     string -- used only to estimate an expected argument count, never asserted
     as fact."""
     return sum(1 for spec in _format_specs(fmt, is_scanf=is_scanf) if not spec.suppressed)
-
-
-def unbounded_scanf_strings(fmt: str) -> list[tuple[int, str]] | None:
-    """The scanf conversions in *fmt* that write an input token of unbounded
-    length (#1041 item 4): ``%s`` / ``%[...]`` with no field width and no ``m``
-    allocation modifier. Returns ``(k, spec_text)`` per such conversion, ``k``
-    being its 0-based position among the assigning conversions -- the offset of
-    its destination from the first destination argument. None when the format
-    uses POSIX ``%n$`` positions, which do not consume arguments in order."""
-    specs = _format_specs(fmt, is_scanf=True)
-    if any(spec.positional for spec in specs):
-        return None
-    out: list[tuple[int, str]] = []
-    k = 0
-    for spec in specs:
-        if spec.suppressed:
-            continue
-        if spec.conv in ("s", "[") and spec.width is None and not spec.allocates:
-            out.append((k, "%s" if spec.conv == "s" else "%["))
-        k += 1
-    return out
 
 
 def _format_hlil_tree(ins, indent=0, *, _else_prefix=False, addresses: bool = True):

@@ -1730,7 +1730,7 @@ def test_doctor_flags_stale_engine(monkeypatch, tmp_path, capsys):
     source_dir.mkdir()
     for d in (install_dir, source_dir):
         (d / "bridge.py").write_text("print('bridge')\n", encoding="utf-8")
-        (d / "taint_engine.py").write_text("X = 1\n", encoding="utf-8")
+        (d / "engine.py").write_text("X = 1\n", encoding="utf-8")
 
     fake_instance = type("FakeInstance", (), {
         "instance_id": "abc123", "pid": 123, "socket_path": tmp_path / "bridge.sock",
