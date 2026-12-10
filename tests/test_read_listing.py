@@ -914,7 +914,6 @@ def test_annotation_summary_omits_the_dropped_key_when_nothing_was_dropped_793(m
     assert "symbol_exclusions_dropped" not in summary
 
 
-
 def test_records_with_an_unreadable_start_are_never_grouped_together_757(monkeypatch):
     """A record whose `start` cannot be read cannot be shown to be a duplicate
     of ANYTHING, so it must form its own group.
@@ -1928,7 +1927,6 @@ def test_also_in_does_not_depend_on_how_far_the_scan_reached_998(monkeypatch):
             for row in scoped["items"]] == [("f2", ["f1"]), ("f2", ["f1"])]
 
 
-
 def _rendered_lines(bridge, monkeypatch, batches):
     """(lines, gutter addresses) as the callsite excerpt sees them, through the
     real render + gutter parser rather than a hand-built pair."""
@@ -1986,28 +1984,6 @@ def test_callee_data_refs_require_actual_elf_vtable_extent(monkeypatch, is64, en
     expected = [hex(inside)] if extent == 24 else []
     assert [row["address"] for row in result["callee_data_ref_objects"]] == expected
     assert sum(size for _, size in reads) < 1024
-
-
-@pytest.mark.parametrize("failure", [
-    "symbol_cap", "byte_cap", "unread_symbols", "unread_strings",
-    "name_offset", "unterminated", "entry_size", "bad_link", "not_strings",
-])
-
-
-@pytest.mark.parametrize("import_type", [
-    "ImportAddressSymbol", "ImportedDataSymbol", "ImportedFunctionSymbol", "ExternalSymbol",
-])
-
-
-@pytest.mark.parametrize("failure", [
-    "size_zero", "short_extent", "notype", "unsupported_type", "absolute", "common",
-    "wrong_owner", "bad_bounds", "overflow", "invalid_index", "invalid_index_notype",
-    "xindex", "xindex_companion",
-])
-
-
-@pytest.mark.parametrize("surface", ["symbols_missing", "functions_missing", "symbol_budget",
-                                    "function_budget", "symbols_unbounded", "functions_unbounded"])
 
 
 def test_callsite_variadic_note_prints_commands_that_run_for_that_caller_1033():

@@ -450,39 +450,6 @@ def test_xrefs_resolve_multiline_strings_and_mark_truncation(monkeypatch):
     assert result["code_refs"][0]["context"]["disasm"] == "lea rsi, [rel 0x427840]"
 
 
-def test_message_lens_summarizes_type_string_xrefs_and_metadata_window(monkeypatch):
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    builder = _FakeFunction(0x586A2, "build_type_name")
-    memory = {0x6000: (0x586A3).to_bytes(4, "little") + (0x7000).to_bytes(4, "little")}
-    bv = _FakeBV(
-        functions=[builder],
-        arch=_FakeArch(name="armv7"),
-        strings=[_FakeStringRef(0x175B20, 19, "common.HeadUnitInfo")],
-        code_refs={0x175B20: [_FakeCodeRef(0x586C0, builder)]},
-        data_refs={0x175B20: [0x6008]},
-        disassembly={0x586C0: "adr r1, common.HeadUnitInfo"},
-        memory=memory,
-    )
-    # _message_lens now resolves the view through the BridgeContext seam
-    # (read_evidence), so patch the moved free function's resolution path.
-    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-
-    result = instance._message_lens("active", "HeadUnitInfo", limit=5, table_entries=2)
-
-    assert result["count"] == 1
-    assert result["kind"] == "messages"  # #275
-    match = result["items"][0]
-    assert match["type_string"]["value"] == "common.HeadUnitInfo"
-    assert match["xrefs"]["code_refs"][0]["function"] == "build_type_name"
-    assert match["metadata_table_windows"][0]["address"] == "0x6000"
-    assert match["metadata_table_windows"][0]["kind"] == "pointer_table"  # #275: embedded table canonical
-    assert match["metadata_table_windows"][0]["items"][0]["target"]["thumb_adjusted"] is True
-    # single match under the limit: honest total, not truncated
-    assert result["total"] == 1
-    assert result["truncated"] is False
-
-
 # --- xrefs import symbol resolution ---
 
 
@@ -663,7 +630,6 @@ def test_xrefs_import_scan_discloses_an_unanticipated_read_failure(monkeypatch):
     assert "LLIL" in result["scan_note"]
     assert "1 function(s)" in result["scan_note"]
     assert result["code_ref_count"] == 1          # the readable caller survives
-
 
 
 def test_find_function_exact_hit_walks_once_and_then_never_again(monkeypatch):
@@ -1238,7 +1204,6 @@ def test_name_lookup_walks_a_view_that_cannot_resolve_a_start_address(monkeypatc
     assert bv.functions.enumerations == 2, (
         "a view the index cannot serve must walk on every lookup"
     )
-
 
 
 def test_name_index_does_not_retain_a_closed_target(monkeypatch):
@@ -2291,44 +2256,3 @@ def test_field_xrefs_rejects_invalid_paging_532(monkeypatch):
     with pytest.raises(bridge.OperationFailure):
         instance._field_xrefs("active", "Hot.f", limit=0)
 
-
-def test_collected_strings_and_imports_count_every_collected_row_1037(monkeypatch):
-    """#1037 review finding 6: `all()`/`Client.collect` copied page one's
-    `unreferenced_strings` / `callers_unrecorded` onto the whole collection
-    (5 against 32 collected zero-reference rows). No per-page tally is
-    published now; the text counts the rows it is given, so a collected
-    listing states the collected count."""
-    import bn.client as client_module
-    from bn.client import Client
-    from bn.formatters import _render_name_address_list_text, _render_strings_text
-
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    fake_bn = sys.modules["binaryninja"]
-    user = _FakeFunction(0x401000, "user")
-    syms = []
-    for i in range(5):
-        sym = fake_bn.Symbol(fake_bn.SymbolType.ImportedFunctionSymbol, 0x1000 + i * 0x10,
-                             f"imp_{i}")
-        sym.short_name, sym.namespace = f"imp_{i}", ""
-        syms.append(sym)
-    bv = _FakeBV(
-        functions=[user], symbols=syms,
-        sections={".rodata": _FakeSection(".rodata", 0x402000, 0x403000),
-                  ".gcc_except_table": _FakeSection(".gcc_except_table", 0x403000, 0x403100)},
-        strings=[_FakeStringRef(0x402000 + i * 0x10, 6, f"str_{i}") for i in range(5)],
-        code_refs={0x402000: [_FakeCodeRef(0x401004, user)],
-                   0x1000: [_FakeCodeRef(0x401008, user)]})
-    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-
-    def reply(op, *, params, **kwargs):
-        result = instance._dispatch_on_main(op, dict(params), "active")
-        return {"ok": True, "result": result}
-
-    monkeypatch.setattr(client_module, "send_request", reply)
-    strings = Client(timeout=5).collect("strings", {"with_xrefs": True}, page_size=2)
-    assert len(strings["items"]) == 5
-    assert "// 4 listed string(s) show no references" in _render_strings_text(strings)
-    imports = Client(timeout=5).collect("imports", {"with_callers": True}, page_size=2)
-    assert len(imports["items"]) == 5
-    assert "// 4 import(s) show no recorded code refs" in _render_name_address_list_text(imports)

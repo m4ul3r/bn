@@ -23,17 +23,13 @@ engine:
 cases:
   files:
     - evals/cases/mut-first-proto-preview.yaml
-    - evals/cases/mut-batch-statuses.yaml
     - evals/cases/mut-unmeasured.yaml
     - evals/cases/mut-out-envelope.yaml
-    - evals/cases/mut-delete-in-batch.yaml
     - evals/cases/mut-field-overlap.yaml
-    - evals/cases/mut-rename-chain.yaml
     - evals/cases/mut-base-clause.yaml
     - evals/cases/mut-preview-library-type.yaml
     - evals/cases/mut-dirty-after-imports.yaml
     - evals/cases/mut-create-inside-function.yaml
-    - evals/cases/mut-apply-types-stripped.yaml
     - evals/cases/mut-this-parameter.yaml
     - evals/cases/rt-target-ladder.yaml
     - evals/cases/rt-bare-close.yaml
@@ -49,7 +45,6 @@ cases:
     - evals/cases/rt-lines-window.yaml
     - evals/cases/rt-foreign-cache-entry.yaml
     - evals/cases/rt-py-exec-lock.yaml
-    - evals/cases/mut-partial-preview.yaml
     - evals/cases/rt-uninstall-discards-edits.yaml
   defaults:
     timeout_seconds: 300

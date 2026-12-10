@@ -177,16 +177,16 @@ def test_a_window_family_prefers_the_flag_the_run_already_used():
 
 
 def test_paging_beats_summary_on_a_command_that_has_both():
-    """`imports` and `go functions` accept both, and `--summary` there is a MODE
+    """`imports` accepts both, and `--summary` there is a MODE
     whose answer has no `items` (102 rows -> 0 rows), so the size advice must be
     the paging pair. The `--summary` branch pre-empted it and turned the note into
     a regression against the pre-PR text (dogfood pass 4)."""
-    for path in (("imports",), ("go", "functions")):
+    for path in (("imports",),):
         hint = bn.cli._slice_hint_for_command(path, True) or ""
         assert "--limit" in hint and "--summary" not in hint, (path, hint)
 
     # A mutation has no read to page, so it still gets the status-preserving flag.
-    assert "--summary" in (bn.cli._slice_hint_for_command(("batch", "apply"), True) or "")
+    assert "--summary" in (bn.cli._slice_hint_for_command(("comment", "set"), True) or "")
 
 
 def test_every_command_with_a_size_lever_names_it_instead_of_only_out():
@@ -199,7 +199,6 @@ def test_every_command_with_a_size_lever_names_it_instead_of_only_out():
     """
     for path in (
         ("read",),
-        ("evidence", "orient"), ("evidence", "surface"), ("evidence", "table"),
     ):
         hint = bn.cli._slice_hint_for_command(path, True) or ""
         assert "smaller" in hint, (path, hint)
@@ -236,7 +235,7 @@ def test_the_derived_hint_drops_the_flags_its_command_rejects():
         assert flag in disasm, disasm
 
     # A mutation's `--summary` keeps the status parseable; `--out` replaces it.
-    assert "--summary" in (bn.cli._slice_hint_for_command(("batch", "apply"), True) or "")
+    assert "--summary" in (bn.cli._slice_hint_for_command(("comment", "set"), True) or "")
 
 
 def test_unrecognized_argument_routes_to_subcommand_usage(capsys):
@@ -494,10 +493,6 @@ def test_local_list_json_retains_ids(fake_transport, capsys):
         ["function", "list", "--target", "active", "--offset", "-1"],
         ["types", "--target", "active", "--limit", "-2"],
         ["xrefs", "sub_401000", "--target", "active", "--limit", "-1"],
-        # evidence message has its own per-command --limit (_positive_int);
-        # callsites declares no --limit, so the prior callsites row asserted
-        # nothing about the validator (it exited 2 via "unrecognized arguments").
-        ["evidence", "message", "token", "--target", "active", "--limit", "0"],
     ],
 )
 def test_negative_or_zero_pagination_args_rejected_with_exit_2(argv):
@@ -505,7 +500,7 @@ def test_negative_or_zero_pagination_args_rejected_with_exit_2(argv):
     # layer with argparse's exit code 2, never leak into Python negative-slice
     # semantics downstream (issue #9; #15 types --limit 0). Covers both the
     # shared paged path (function list / types) and per-command renderer limits
-    # (xrefs / evidence message).
+    # (xrefs).
     parser = bn.cli.build_parser()
     with pytest.raises(SystemExit) as excinfo:
         parser.parse_args(argv)
@@ -527,21 +522,6 @@ def test_count_flags_accept_hex_literals():
         ["function", "list", "--target", "active", "--limit", "0x10", "--offset", "0x4"])
     assert ns.limit == 16
     assert ns.offset == 4
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["evidence", "message", "q", "--table-entries", "-1", "--target", "active"],
-    ],
-)
-def test_sibling_count_flags_reject_negative(argv):
-    # Count siblings beyond --limit/--offset must also reject negatives at the
-    # arg layer, not silently degrade analysis or empty a window (#28).
-    parser = bn.cli.build_parser()
-    with pytest.raises(SystemExit) as excinfo:
-        parser.parse_args(argv)
-    assert excinfo.value.code == 2
 
 
 def _json_nested_past_the_decoder(tmp_path):
@@ -599,7 +579,7 @@ def test_a_json_input_the_decoder_refuses_answers_with_an_envelope(
 
     monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
 
-    rc = bn.cli.main(["batch", "apply", str(nested), "--target", "active"])
+    rc = bn.cli.main(["project", "finding", "add", str(nested), "--author", "agent"])
 
     assert rc == 2
     assert seen == []  # refused before the wire, like every other bad input
@@ -638,7 +618,7 @@ def test_a_json_input_too_large_to_build_answers_with_an_envelope(
 
     monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
 
-    rc = bn.cli.main(["batch", "apply", str(document), "--target", "active"])
+    rc = bn.cli.main(["project", "finding", "add", str(document), "--author", "agent"])
 
     assert rc == 2
     assert seen == []
@@ -646,16 +626,6 @@ def test_a_json_input_too_large_to_build_answers_with_an_envelope(
     assert "did not fit in memory while being parsed" in err
     assert "Traceback" not in err
     assert "MemoryError" not in err
-
-
-def test_entries_validator_hex_aware_and_rejects_zero(capsys):
-    # evidence table --entries is wired to the shared count validator: hex is
-    # accepted and a degenerate 0/negative is rejected with the standard message (#59).
-    with pytest.raises(SystemExit) as exc0:
-        bn.cli.main(["evidence", "table", "0x1000", "--entries", "0", "--target", "active"])
-    assert exc0.value.code == 2
-    _, err0 = capsys.readouterr()
-    assert "count must be an integer >= 1" in err0
 
 
 def test_removed_experimental_commands_are_not_present():
@@ -675,8 +645,6 @@ def test_removed_experimental_commands_are_not_present():
         parser.parse_args(["data", "vars"])          # the window is mandatory
     with pytest.raises(SystemExit):
         parser.parse_args(["data", "list"])          # the removed listing
-    with pytest.raises(SystemExit):
-        parser.parse_args(["bundle", "corpus"])
     with pytest.raises(SystemExit):
         parser.parse_args(["struct", "replace"])
     with pytest.raises(SystemExit):
@@ -709,29 +677,6 @@ def test_parse_line_range_accepts_bare_count():
     for bad in ("0", "-3", ""):
         with pytest.raises(argparse.ArgumentTypeError):
             _parse_line_range(bad)
-
-
-def test_class_and_go_subcommand_groups_have_help():
-    """The `class` and `go` top-level groups must show a one-line help in
-    `bn --help`, like every sibling group -- they were blank (#359)."""
-    from bn.cli import _GROUP_HELP
-    assert _GROUP_HELP.get(("class",))
-    assert _GROUP_HELP.get(("go",))
-    help_text = bn.cli.build_parser().format_help()
-    assert "C++ object-model lens" in help_text
-    assert "Go binary symbol recovery" in help_text
-
-
-def test_class_show_ambiguous_exits_nonzero_keeping_matches(fake_transport, capsys):
-    # #413: an ambiguous leaf still returns the informative matches, but with a
-    # NON-zero exit so a shell/agent can't read it as a clean single-class result.
-    fake_transport({"class_show": {"ok": True, "result": {
-        "ambiguous": True, "query": "Foo",
-        "matches": [{"name": "a::Foo"}, {"name": "b::Foo"}]}}})
-    rc = bn.cli.main(["class", "show", "--target", "active", "Foo", "--format", "json"])
-    assert rc == 2
-    out = capsys.readouterr().out
-    assert "a::Foo" in out and "b::Foo" in out
 
 
 def test_missing_subcommand_prints_exact_help(capsys):
@@ -771,7 +716,6 @@ def test_root_help_includes_capability_map():
 
     assert "Picking between overlapping commands:" in help_text
     assert "exact caller -> callsite address mapping" in help_text   # callsites vs xrefs
-    assert "C++ class hierarchy" in help_text                        # class (RTTI lens) vs evidence
     assert "match by name or regex" in help_text                     # function list vs search
     # The pre-existing spill-envelope note must survive (RawDescription must not
     # drop it).
@@ -918,7 +862,7 @@ def test_types_count_text_includes_partial_prefix_854(fake_transport, capsys):
     # the envelope carries `partial: true`, so a quick-loaded count is not read
     # as a complete one. The renderer now routes through _render_function_count_text
     # instead of a bare lambda, giving it the same partiality contract as
-    # `function list --count` and `class list --count`.
+    # `function list --count`.
     fake_transport(
         default={"ok": True, "result": {
             "count": 7, "total": 7,
@@ -1083,7 +1027,7 @@ def test_slice_text_lines_start_beyond_end_raises(monkeypatch):
 def test_instance_accepted_before_two_level_subcommand():
     # --instance is likewise carried by intermediate group parsers (#251).
     parser = bn.cli.build_parser()
-    ns = parser.parse_args(["bundle", "--instance", "inst9", "function", "_init"])
+    ns = parser.parse_args(["function", "--instance", "inst9", "info", "_init"])
     assert ns.instance == "inst9"
 
 def test_target_accepted_before_two_level_subcommand():
@@ -1092,14 +1036,14 @@ def test_target_accepted_before_two_level_subcommand():
     # and root-level -t. The intermediate group parser must carry -t.
     parser = bn.cli.build_parser()
 
-    pre = parser.parse_args(["bundle", "-t", "mytarget", "function", "_init"])
+    pre = parser.parse_args(["function", "-t", "mytarget", "info", "_init"])
     assert pre.target == "mytarget"
-    assert pre.identifier == "_init"
+    assert pre.identifier == ["_init"]
 
     # Post-leaf form must still resolve identically (SUPPRESS default = no clobber).
-    post = parser.parse_args(["bundle", "function", "_init", "-t", "mytarget"])
+    post = parser.parse_args(["function", "info", "_init", "-t", "mytarget"])
     assert post.target == "mytarget"
-    assert post.identifier == "_init"
+    assert post.identifier == ["_init"]
 
 def test_target_before_three_level_subcommand():
     # Three-level commands (struct field set) accept -t at any intermediate level.
@@ -1237,40 +1181,6 @@ def test_resolve_out_path_unresolvable_user_raises_clean_parser_error(capsys):
     payload = json.loads(out)
     assert payload["ok"] is False
     assert "--out" in payload["error"]
-
-
-@pytest.mark.parametrize("value", [
-    "/proc/self/fd/3",
-    "/proc/self/cwd/fns.json",
-    "/proc/thread-self/fd/3",
-    "/dev/fd/3",
-    "/dev/stdout",
-    "/dev/stderr",
-    "/dev/stdin",
-])
-def test_out_path_is_process_local_recognises_per_process_destinations(value):
-    # These resolve against whichever process calls open(), so a command that
-    # delegates the write to the bridge must keep them CLI-side (#665/#708).
-    assert bn.cli._out_path_is_process_local(_Path(value)) is True
-
-
-def test_out_path_is_process_local_recognises_our_own_pid_procfs():
-    assert bn.cli._out_path_is_process_local(_Path(f"/proc/{os.getpid()}/fd/3")) is True
-
-
-@pytest.mark.parametrize("value", [
-    "/tmp/fns.json",
-    "/dev/null",
-    "/dev/shm/fns.json",
-    "/proc/selfish/fns.json",
-    "/home/u/proc/self/fd/3",
-])
-def test_out_path_is_process_local_leaves_ordinary_destinations_bridge_writable(value):
-    assert bn.cli._out_path_is_process_local(_Path(value)) is False
-
-
-def test_out_path_is_process_local_of_none_is_false():
-    assert bn.cli._out_path_is_process_local(None) is False
 
 
 def test_relative_out_writes_and_echoes_absolute_path(fake_transport, monkeypatch, tmp_path, capsys):

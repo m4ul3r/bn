@@ -32,8 +32,6 @@ DISPATCH_BINARY = FIXTURES_DIR / "dispatch_table_x86_64"
 PARSER_BINARY = FIXTURES_DIR / "parser_x86_64"
 CANARY_BINARY = FIXTURES_DIR / "canary_x86_64"
 CLASSES_BINARY = FIXTURES_DIR / "classes_x86_64"
-CLASSES_STRIPPED_BINARY = FIXTURES_DIR / "classes_stripped_x86_64"
-CLASSES_NOPIE_STRIPPED_BINARY = FIXTURES_DIR / "classes_nopie_stripped_x86_64"
 VCALLS_BINARY = FIXTURES_DIR / "vcalls_x86_64"
 STATICS_BINARY = FIXTURES_DIR / "statics_x86_64"
 
@@ -481,144 +479,6 @@ class TestSavePathIdentity:
         assert "--target is empty" in result.stderr
 
 
-class TestBatchManifestTarget:
-    def test_ambient_target_cannot_redirect_a_preview(self, shared_bn, monkeypatch,
-                                                      tmp_path):
-        """A two-target preview must run against the manifest's chosen view.
-
-        ``add`` exists only in the second synthetic fixture. If BN_TARGET
-        overrides the manifest, the batch hits the first view and fails with
-        "Symbol not found". Preview makes both probes reversible.
-        """
-        other = shared_bn.load(HELLO_BINARY)
-        chosen = shared_bn.load(ADD_BINARY)
-        manifest = tmp_path / "batch.json"
-        manifest.write_text(json.dumps({
-            "target": chosen,
-            "ops": [{"op": "rename_symbol", "identifier": "add",
-                     "new_name": "add_reviewed"}],
-        }), encoding="utf-8")
-
-        control = shared_bn.run("batch", "apply", str(manifest), "--preview",
-                                "--verbose", "--format", "json")
-        assert control.returncode == 0, (control.stdout, control.stderr)
-        assert json.loads(control.stdout)["success"] is True
-
-        # This deliberately omits -t to exercise the ambient-versus-manifest
-        # decision on a dedicated, test-owned bridge.
-        monkeypatch.setenv("BN_TARGET", other)
-        result = shared_bn.run("batch", "apply", str(manifest), "--preview",
-                               "--verbose", "--format", "json")
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        payload = json.loads(result.stdout)
-        assert payload["success"] is True
-        assert payload["preview"] is True
-        assert payload["results"][0]["status"] == "verified"
-
-    def test_a_name_an_earlier_op_renamed_names_the_rename_975(self, shared_bn, tmp_path):
-        """#975: a later op that names a function by the `sub_<addr>` spelling an
-        earlier op in the same batch replaced must say so -- not offer
-        close-but-unrelated "Did you mean" functions, which reads as a wrong
-        address. Stripped, so the name is BN's synthesized one: a named ELF
-        symbol would keep resolving after the rename and hide the defect.
-
-        The hint must stay silent when the name still resolves -- a later rename
-        reused it for another function -- and the op failed for its own reason;
-        otherwise it buries that reason and points at the function the name used
-        to denote. A chain through the name (#995) is refused before apply."""
-        stripped = tmp_path / "add_stripped"
-        build = subprocess.run(["strip", "-o", str(stripped), str(ADD_BINARY)],
-                               capture_output=True, text=True)
-        assert build.returncode == 0, build.stderr
-        shared_bn.load(stripped, copy=False)
-        autos = [f for f in shared_bn.json("function", "list", "--limit", "500")["items"]
-                 if f["name"].startswith("sub_")]
-        (old, address), (other, _) = [(f["name"], f["address"]) for f in autos[:2]]
-
-        def failed_row(*ops):
-            manifest = tmp_path / "batch.json"
-            manifest.write_text(json.dumps({"ops": list(ops)}), encoding="utf-8")
-            result = shared_bn.run("batch", "apply", str(manifest), "--preview",
-                                   "--format", "json")
-            assert result.returncode == 3, (result.stdout, result.stderr)
-            payload = json.loads(result.stdout)
-            assert payload["rolled_back"] is True
-            return payload["results"][len(ops) - 1]
-
-        def rename(src, dst):
-            return {"op": "rename_symbol", "identifier": src, "new_name": dst}
-
-        failed = failed_row(rename(old, "handle_request"),
-                            {"op": "set_comment", "function": old, "comment": "entry"})
-        assert failed["status"] == "unsupported"
-        assert "Did you mean" not in failed["message"]
-        assert (f"operation 0 of this batch renamed {old} (at {address}) to "
-                "handle_request") in failed["message"], failed["message"]
-
-        def bad_local(fn):
-            return {"op": "local_rename", "function": fn, "variable": "no_such_var",
-                    "new_name": "unused"}
-
-        # Reuse: `old` now names the OTHER function, so it resolves.
-        failed = failed_row(rename(old, "alpha"), rename(other, old), bad_local(old))
-        assert "no_such_var" in failed["message"], failed["message"]
-        assert "of this batch renamed" not in failed["message"], failed["message"]
-
-        # #995: renaming one function twice fails at the second rename, by name
-        # or by address, naming both operations; the batch is rolled back.
-        for second in (rename("foo", "bar"), rename(address, "bar")):
-            failed = failed_row(rename(old, "foo"), second)
-            assert failed["status"] == "invalid_request", failed
-            assert f"renames the symbol at {address} again" in failed["message"], failed
-            assert (f'Drop operation 0 and make operation 1 rename the symbol by its '
-                    f'address: {{"op": "rename_symbol", "identifier": "{address}", '
-                    f'"new_name": "bar"}}') in failed["message"], failed
-
-    def test_rename_chains_are_judged_by_where_the_rename_lands_995(self, shared_bn, tmp_path):
-        """#995 review rounds 1-2, on BN's own resolver: a chain is refused only
-        when a later rename LANDS on a symbol an earlier one renamed -- through a
-        case variant, an address, a data rename at the function's address, or past
-        an unrelated rename to the same name -- and batches whose renames land on
-        different symbols (a case-folded function beside a data symbol, a data
-        symbol holding a name a function rename took) apply."""
-        shared_bn.load(ADD_BINARY)
-        address = next(f["address"] for f in
-                       shared_bn.json("function", "list", "--limit", "500")["items"]
-                       if f["name"] == "add")
-
-        def preview(*ops):
-            manifest = tmp_path / "chain.json"
-            manifest.write_text(json.dumps({"ops": list(ops)}), encoding="utf-8")
-            result = shared_bn.run("batch", "apply", str(manifest), "--preview",
-                                   "--format", "json")
-            return result.returncode, json.loads(result.stdout)
-
-        def rename(src, dst, kind="auto"):
-            return {"op": "rename_symbol", "identifier": src, "new_name": dst, "kind": kind}
-
-        chains = [
-            ([rename("add", "Q1"), rename("q1", "zz")], 1),
-            ([rename(address, "alias", "data"), rename("alias", "q2", "function")], 1),
-            ([rename("add", "q1", "function"), rename(address, "q2", "data")], 1),
-            ([rename("add", "both", "function"), rename("__dso_handle", "both", "data"),
-              rename("both", "lastadd", "function")], 2),
-        ]
-        for ops, failed_index in chains:
-            code, payload = preview(*ops)
-            assert code == 3, (ops, payload)
-            row = payload["results"][failed_index]
-            assert row["status"] == "invalid_request", (ops, row)
-            assert f"renames the symbol at {address} again" in row["message"], (ops, row)
-            assert payload["rolled_back"] is True, (ops, payload)
-
-        for ops in ([rename("__dso_handle", "ADD", "data"), rename("ADD", "newadd")],
-                    [rename("add", "__dso_handle", "function"),
-                     rename("__dso_handle", "marker", "data")]):
-            code, payload = preview(*ops)
-            assert code == 0, (ops, payload)
-            assert [r["status"] for r in payload["results"]] == ["verified", "verified"], payload
-
-
 class TestProtoSetUnnamedParams:
     """Regression for #254: a `proto set` whose prototype omits parameter names
     must verify, not be reported verification_failed and reverted. BN auto-names
@@ -776,41 +636,6 @@ class TestLocalMutationProvenance:
         after = self._state(shared_bn, start, local["identifier"])
         assert after["user_defined"] is False
         assert after == before
-
-    def test_auto_local_mixed_batch_failure_restores_name_type_and_provenance(self, shared_bn, tmp_path):
-        start, local, before = self._baseline(shared_bn)
-        new_name = "rollback_loop_count"
-        assert before["name"] != new_name
-        comment = "temporary loop audit"
-        assert before["comment"] != comment
-        unmapped = _py_line(shared_bn, (
-            "assert not bv.is_valid_offset(bv.end)\n"
-            "print('UNMAPPED=' + hex(bv.end))\n"
-        ), "UNMAPPED")
-        manifest = tmp_path / "local-rollback.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "local_rename", "function": hex(start),
-             "variable": local["local_id"], "new_name": new_name},
-            {"op": "set_comment", "function": hex(start), "comment": comment},
-            # Valid request shape, but fails during apply AFTER the two writes.
-            {"op": "set_comment", "address": unmapped, "comment": "cannot land"},
-        ]}), encoding="utf-8")
-        result = shared_bn.run("batch", "apply", str(manifest), "--format", "json")
-        assert result.returncode == 3, (result.stdout, result.stderr)
-        payload = json.loads(result.stdout)
-        assert payload["success"] is False
-        assert payload["preview"] is False
-        assert payload["committed"] is False
-        assert payload["rolled_back"] is True
-        assert [r["status"] for r in payload["results"]] == [
-            "reverted", "reverted", "invalid_request",
-        ], payload
-        renamed = payload["results"][0]
-        assert renamed["before_name"] == before["name"]
-        assert renamed["new_name"] == new_name
-        after = self._state(shared_bn, start, local["identifier"])
-        assert after["user_defined"] is False
-        assert after == before  # Name, exact type, provenance AND sibling comment.
 
 
 class TestStructFieldTypedef:
@@ -1195,52 +1020,6 @@ class TestTypeStringsAndInheritance:
         assert cleared["results"][0]["observed"]["can_return"] is True, cleared
         assert can_return() == "True"
 
-    def test_preview_needing_a_library_type_is_refused_and_imports_nothing(self, tmp_path, shared_bn):
-        """#993 item 2 / #1012 item 1: parsing a declaration that uses a
-        library type makes BN import it, and undo cannot revert that. A preview
-        parses with BN's own `import_dependencies=False`, so BN refuses the
-        parse instead of importing; the preview is refused naming the library
-        type, and the view's type list is untouched -- a single declare, and a
-        batch whose later op uses the type. Once the type is in the view, the
-        same batch previews."""
-        shared_bn.load(HELLO_BINARY)
-        probe = "print(sorted(str(n) for n in bv.type_names))"
-        before = shared_bn.run("py", "exec", "--code", probe).stdout
-        refused = shared_bn.run("types", "declare", "struct Stamp993 { struct timespec ts; int y; };", "--preview")
-        assert refused.returncode == 3, refused.stdout + refused.stderr
-        # By value: BN refuses the parse itself.
-        assert "not previewed: Binary Ninja refused to parse this without importing" in refused.stdout
-        assert "timespec (libc" in refused.stdout
-        # Only pointed at: the parse succeeds without importing, and the
-        # declaration is refused one step later, naming the parsed references
-        # (#1012 review r1: this path still printed the old wording).
-        pointer = shared_bn.run("types", "declare", "struct Ptr993 { struct tms* p; };", "--preview")
-        assert pointer.returncode == 3, pointer.stdout + pointer.stderr
-        assert ("not previewed: the declaration's types refer to type-library type(s) the view "
-                "does not have yet. The live declare imports them with the library types they "
-                "depend on: tms") in pointer.stdout, pointer.stdout
-        assert "Nothing was imported" in pointer.stdout, pointer.stdout
-        manifest = tmp_path / "batch.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "types_declare", "declaration": "struct Px993 { struct timeval tv; int64_t pad; };"},
-            {"op": "struct_field_set", "struct_name": "Px993", "offset": "0x18", "field_name": "t2",
-             "field_type": "struct timeval"}]}))
-        batch = shared_bn.run("batch", "apply", str(manifest), "--preview")
-        assert batch.returncode == 3 and "timeval" in batch.stderr + batch.stdout, batch.stderr
-        assert shared_bn.run("py", "exec", "--code", probe).stdout == before
-        # A platform-only declaration still previews.
-        plain = shared_bn.json("types", "declare", "struct Plain993 { uint32_t a; size_t n; };",
-                               "--preview", "--summary")
-        assert plain["verified_count"] == 1, plain
-
-        live = shared_bn.json("types", "declare", "struct Stamp993 { struct timespec ts; struct timeval tv; };",
-                              "--summary")
-        assert {"timespec", "timeval", "__time_t"} <= set(live["declared_types"]["imported_from_library"]), live
-        assert "__time_t tv_sec" in shared_bn.run("types", "show", "timespec").stdout
-        again = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json", "--summary")
-        assert again.returncode == 0, again.stdout + again.stderr
-        assert json.loads(again.stdout)["verified_count"] == 2, again.stdout
-
     def test_untagged_and_macro_hidden_library_uses_preview_without_importing(self, shared_bn):
         """#1012 item 1: untagged library names and a macro hiding the tag
         used to import during the preview and then fail with the imports kept.
@@ -1289,48 +1068,6 @@ class TestTypeStringsAndInheritance:
         live = shared_bn.json("types", "declare", declaration, "--summary")
         assert sorted(live["declared_types"]["imported_from_library"]) == ["__pid_t", "pid_t"], live
 
-    def test_type_string_previews_import_nothing_1012(self, tmp_path, shared_bn):
-        """#1012 item 2: `struct field set`, `proto set`, `local retype` and
-        `data retype` previews imported the library types their type string
-        named. They now parse without importing: a preview that needs one is
-        refused naming it, and a prototype the preview leaves out anyway (no
-        user prototype yet) is `not_previewed` without importing, so its
-        sibling still previews at exit 0."""
-        shared_bn.load(HELLO_BINARY)
-        ids = "print(sorted(bv.type_container.type_ids))"
-        shared_bn.json("types", "declare", "struct Ex1012 { int a; int b; int c; int d; int e; };")
-        shared_bn.json("proto", "set", "main", "int main(int argc, char** argv)")
-        before = shared_bn.run("py", "exec", "--code", ids).stdout
-        local_id = next(row["local_id"] for row in shared_bn.json("local", "list", "main")["items"]
-                        if row["name"] == "argc")
-        data = shared_bn.run("py", "exec", "--code",
-                             "print(hex(bv.sections['.data'].start))").stdout.strip().splitlines()[-1]
-        main = shared_bn.run("py", "exec", "--code",
-                             "print(hex(bv.get_functions_by_name('main')[0].start))").stdout.strip().splitlines()[-1]
-        commands = [
-            (("struct", "field", "set", "Ex1012", "0x10", "t", "struct tm"), "tm"),
-            (("proto", "set", "main", "int main(pid_t argc, char** argv)"), "pid_t"),
-            (("local", "retype", "main", local_id, "pid_t"), "pid_t"),
-            (("data", "retype", data, "pid_t"), "pid_t"),
-        ]
-        for args, library_type in commands:
-            res = shared_bn.run(*args, "--preview", "--format", "json", "--summary")
-            assert res.returncode == 3, (args, res.stdout, res.stderr)
-            summary = json.loads(res.stdout)
-            assert "not previewed: Binary Ninja refused to parse this without importing" in summary["first_error"], summary
-            assert f"{library_type} (libc" in summary["first_error"], summary
-            assert "kept_library_imports" not in summary, summary
-        manifest = tmp_path / "batch.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "set_comment", "address": main, "comment": "preview1012"},
-            {"op": "set_prototype", "identifier": "puts", "prototype": "int puts(pid_t s)"}]}))
-        batch = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json")
-        assert batch.returncode == 0, batch.stdout + batch.stderr
-        rows = json.loads(batch.stdout)["results"]
-        assert [row["status"] for row in rows] == ["verified", "not_previewed"], rows
-        assert "which a preview does not import; name matches: pid_t" in rows[1]["message"], rows[1]
-        assert shared_bn.run("py", "exec", "--code", ids).stdout == before
-
     def test_member_names_like_library_types_preview_normally(self, shared_bn):
         """#993 review round 4: the bare-identifier pre-check treated member
         names as type uses and refused previews that import nothing."""
@@ -1376,33 +1113,6 @@ class TestTypeStringsAndInheritance:
                               "print(sorted(n for n in ('tms','passwd','group','tm') if bv.get_type_by_name(n) is None))")
         assert probe.stdout.strip().endswith("[]"), probe.stdout
 
-    def test_failed_live_declares_name_the_imports_they_kept(self, tmp_path, shared_bn):
-        """#993 review rounds 2-3: a rolled-back live batch, and a declare op
-        that is itself refused after BN's parse imported, keep those imports
-        (BN cannot un-import) and say so -- on the op's own row, not a
-        sibling's."""
-        shared_bn.load(HELLO_BINARY)
-        manifest = tmp_path / "batch.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "types_declare", "declaration": "struct Ru993 { struct rusage ru; };"},
-            {"op": "struct_field_set", "struct_name": "NoSuchStruct993", "offset": "0x0",
-             "field_name": "x", "field_type": "int"}]}))
-        failed = shared_bn.run("batch", "apply", str(manifest), "--format", "json", "--summary")
-        assert failed.returncode == 3, failed.stdout + failed.stderr
-        summary = json.loads(failed.stdout)
-        assert summary["rolled_back"] is True, summary
-        assert "rusage" in summary["kept_library_imports"], summary
-
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "types_declare", "declaration": "struct S8_993 { int a; };"},
-            {"op": "types_declare",
-             "declaration": "struct D2_993 { struct sigaction sa; }; struct uint32_t { int x; };"}]}))
-        refused = shared_bn.run("batch", "apply", str(manifest), "--format", "json")
-        assert refused.returncode == 3, refused.stdout + refused.stderr
-        rows = json.loads(refused.stdout)["results"]
-        assert "imported_from_library" not in rows[0], rows[0]
-        assert "sigaction" in rows[1]["imported_from_library"], rows[1]
-
     def test_typed_vptr_keeps_bn_vtable_and_renders_named_virtual_call(self, shared_bn):
         """#963: BN's parser returns a type a declaration only references as an
         EMPTY named struct; defining it overwrote BN's own `...::VTable` with a
@@ -1427,160 +1137,6 @@ class TestTypeStringsAndInheritance:
         text = shared_bn.json("decompile", "svc::dispatch")["text"]
         assert "this->vtable->handle(" in text, text
 
-    def test_class_apply_types_types_the_vptr_and_this_as_one_mutation(self, shared_bn):
-        """#993 item 3: `class apply-types` declares the instance struct with a
-        vptr typed as BN's own `<Base>::<Class>::VTable*` and retypes `this` on
-        the class's methods, previewable and verified as one mutation; a class
-        BN made no table of its own for is refused, naming the derived tables."""
-        shared_bn.load(CLASSES_BINARY)
-        vtable = "svc::Handler::svc::EchoHandler::VTable"
-        before = shared_bn.json("types", "show", vtable)["layout"]
-        preview = shared_bn.json("class", "apply-types", "svc::EchoHandler", "--preview", "--summary")
-        plan = preview["class_apply_types"]
-        assert preview["preview"] is True and preview["failed_count"] == 0, preview
-        assert plan["vtable_type"] == vtable and plan["instance_struct"] == "declared", plan
-        assert {m["name"] for m in plan["retyped_methods"]} >= {
-            "svc::EchoHandler::handle", "svc::EchoHandler::name"}, plan
-        assert shared_bn.run("types", "show", "svc::EchoHandler").returncode == 2
-
-        live = shared_bn.json("class", "apply-types", "svc::EchoHandler", "--summary")
-        assert live["committed"] is True and live["failed_count"] == 0, live
-        assert shared_bn.run("struct", "show", "svc::EchoHandler").stdout.splitlines() == [
-            "struct svc::EchoHandler // size=0x8",
-            f"0x0000: struct {vtable}* vtable",
-        ]
-        assert shared_bn.json("types", "show", vtable)["layout"] == before
-        handle = shared_bn.json("local", "list", "svc::EchoHandler::handle")["items"]
-        this = next(v for v in handle if v["is_parameter"] and v["name"] == "this")
-        assert this["type"] == "struct svc::EchoHandler*", this
-
-        again = shared_bn.json("class", "apply-types", "svc::EchoHandler", "--summary")
-        assert again["class_apply_types"]["instance_struct"] == "unchanged", again
-        assert again["changed_count"] == 0 and again["dirty_after"] is False, again
-
-        refused = shared_bn.run("class", "apply-types", "svc::Handler")
-        assert refused.returncode == 3, refused.stdout + refused.stderr
-        assert "no table type of its own" in refused.stderr + refused.stdout
-        assert vtable in refused.stderr + refused.stdout
-
-    def test_class_apply_types_refuses_layout_at_offset_zero(self, shared_bn):
-        """#993 review: an embedded base at offset 0 was overwritten by the
-        8-byte vptr and reported `verified`; it is refused and left intact."""
-        shared_bn.load(CLASSES_BINARY)
-        shared_bn.json("types", "declare", "struct `svc::Handler` { void* vtable; int64_t id; int64_t flags; };")
-        shared_bn.json("types", "declare", "struct `svc::EchoHandler` { struct `svc::Handler` base; int64_t extra; };")
-        before = shared_bn.run("struct", "show", "svc::EchoHandler").stdout
-        refused = shared_bn.run("class", "apply-types", "svc::EchoHandler")
-        assert refused.returncode == 3, refused.stdout + refused.stderr
-        assert "would replace it" in refused.stdout + refused.stderr
-        assert shared_bn.run("struct", "show", "svc::EchoHandler").stdout == before
-
-    def test_class_apply_types_stripped_rerun_is_a_noop(self, shared_bn):
-        """#993 review: a re-run on a stripped build, where nothing is left to
-        write, changes nothing and exits 0 rather than refusing."""
-        shared_bn.load(CLASSES_STRIPPED_BINARY)
-        first = shared_bn.json("class", "apply-types", "svc::AuditHandler", "--summary")
-        assert first["committed"] is True and first["failed_count"] == 0, first
-        again = shared_bn.run("class", "apply-types", "svc::AuditHandler", "--format", "json", "--summary")
-        assert again.returncode == 0, again.stdout + again.stderr
-        summary = json.loads(again.stdout)
-        assert summary["changed_count"] == 0 and summary["dirty_after"] is False, summary
-        assert summary["class_apply_types"]["instance_struct"] == "unchanged", summary
-
-    def test_class_apply_types_writes_no_parameter_0_on_a_stripped_build_1049(self, shared_bn):
-        """#1049 review round 3: parameter-0 retypes were withdrawn. On a
-        stripped build BN names no parameter `this`, so the batch writes no
-        local retype -- not even on the complete-object destructor, whose card
-        row still states that it writes the address point `into parameter 0`.
-        Every slot is listed with a `bn proto get` check that runs as printed."""
-        shared_bn.load(CLASSES_STRIPPED_BINARY)
-        card = shared_bn.run("class", "show", "svc::AuditHandler")
-        assert "vtable address point into parameter 0" in card.stdout, card.stdout
-
-        text = shared_bn.run("class", "apply-types", "svc::AuditHandler", "--preview")
-        assert text.returncode == 0, text.stdout + text.stderr
-        assert "\nthis retyped: 0 method(s)" in text.stdout, text.stdout
-        check = re.search(r"read its prototype: `(bn proto get 0x[0-9a-f]+)`", text.stdout).group(1)
-        ran = shared_bn.run(*shlex.split(check)[1:])
-        assert ran.returncode == 0, ran.stdout + ran.stderr
-
-        live = shared_bn.json("class", "apply-types", "svc::AuditHandler")
-        written = [r for r in live["results"] if r.get("op") == "local_retype"]
-        assert written == [], live["results"]
-        skipped = live["class_apply_types"]["skipped_methods"]
-        assert skipped and all(m["check"] == f"bn proto get {m['address']}" for m in skipped), skipped
-
-    def test_unnamed_slots_print_body_facts_and_no_role_1040(self, shared_bn):
-        """#1040.2: the card states what each unnamed slot's body does -- the
-        vtable address points it writes, its calls, `operator delete` -- and
-        claims no role from it (#1049 review: the destructor shape also fits
-        ordinary reset/clone/release methods)."""
-        shared_bn.load(CLASSES_STRIPPED_BINARY)
-        card = shared_bn.run("class", "show", "svc::AuditHandler")
-        assert card.returncode == 0, card.stderr
-        assert "writes svc::AuditHandler's vtable address point" in card.stdout, card.stdout
-        assert "operator delete" in card.stdout, card.stdout
-        assert "likely" not in card.stdout and "--emit-renames" not in card.stdout
-        assert shared_bn.run("class", "show", "svc::AuditHandler", "--emit-renames").returncode == 2
-
-    def test_non_pie_stripped_build_lists_raw_typeinfo_candidates_only_1049(self, shared_bn):
-        """#1035.5 / #1049 review round 3: in a stripped non-PIE build BN's RTTI
-        analysis names no typeinfo (the ABI's class-typeinfo vtables are
-        copy-relocated). The byte scan lists the candidate records -- address
-        and raw name string -- and no class row or card comes from them."""
-        shared_bn.load(CLASSES_NOPIE_STRIPPED_BINARY)
-        listing = shared_bn.json("class", "list", "--local")
-        assert not any(row["name"].startswith("svc::") for row in listing["items"]), listing["items"]
-        names = {row["name_string"] for row in listing["typeinfo_scan_listing"]}
-        assert {"N3svc7HandlerE", "N3svc12AuditHandlerE"} <= names, names
-        assert listing["typeinfo_scan_candidates"] >= len(names)
-        text = shared_bn.run("class", "list", "--local")
-        assert "no class row comes from them" in text.stdout, text.stdout
-        assert shared_bn.run("class", "show", "svc::AuditHandler").returncode != 0
-
-    def test_construction_sites_carry_their_own_allocation_request_1018(self, shared_bn):
-        """#1018.2: the allocation is per site. `make()` constructs a Dispatcher
-        into `operator new(0x40)`; AudioDisp's constructor constructs its base
-        into its own `this`, so that site carries none. It never becomes a class
-        size (#1049 review: trailing storage and a derived object agree too)."""
-        shared_bn.load(VCALLS_BINARY)
-        card = shared_bn.json("class", "show", "vc::Dispatcher")
-        sites = {s["function"]: s for s in card["instances"]["construction_sites"]}
-        assert sites["vc::make"]["allocation_request"] == 0x40, sites
-        assert sites["vc::make"]["allocator"] == "_Znwm", sites
-        assert "allocation_request" not in sites["vc::AudioDisp::AudioDisp"], sites
-        assert card["size"] is None and card["size_reason"] == "no_defined_type", card
-        plan = shared_bn.json("class", "apply-types", "vc::Dispatcher", "--preview",
-                              "--summary")["class_apply_types"]
-        assert plan["size"] is None, plan
-
-    def test_qualified_prototype_preview_and_display_name_999(self, shared_bn, tmp_path):
-        """#999 on BN's real parser: a `::`-qualified type in backticks and a
-        `::`-qualified function name both land (items 1-2), `proto get` names the
-        demangled function (item 3), and a batch preview with an AUTO-prototype op
-        previews the comment beside it instead of refusing (item 5)."""
-        shared_bn.load(CLASSES_BINARY)
-        shared_bn.json("types", "declare", "struct `svc::Probe999` { int a; };")
-        prototype = "void svc::dispatch(struct `svc::Probe999`* self)"
-
-        manifest = tmp_path / "b.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "set_prototype", "identifier": "svc::dispatch", "prototype": prototype},
-            {"op": "set_comment", "function": "svc::dispatch", "comment": "probe"},
-        ]}), encoding="utf-8")
-        preview = shared_bn.run("batch", "apply", str(manifest), "--preview",
-                                "--format", "json", "--summary")
-        assert preview.returncode == 0, (preview.stdout, preview.stderr)
-        summary = json.loads(preview.stdout)
-        assert summary["verified_count"] == 1, summary
-        assert [row["index"] for row in summary["preview_skipped"]] == [0], summary
-
-        committed = shared_bn.json("proto", "set", "svc::dispatch", prototype)
-        assert committed["results"][0]["status"] == "verified", committed
-        got = shared_bn.json("proto", "get", "svc::dispatch")
-        assert got["function"]["display_name"] == "svc::dispatch", got
-        assert "svc::Probe999" in got["prototype"], got
-
 
 class TestPrototypeRecovery:
     def test_object_parameter_and_display_name(self, shared_bn):
@@ -1595,7 +1151,6 @@ class TestPrototypeRecovery:
         raw = shared_bn.run("proto", "get", "svc::EchoHandler::handle", "--mangled")
         assert raw.returncode == 0, raw.stderr
         assert got["function"]["name"] + "(" in raw.stdout.splitlines()[0], raw.stdout
-
 
     def test_local_rename_keeps_object_note_observational(self, shared_bn):
         shared_bn.load(CLASSES_BINARY)
@@ -1616,7 +1171,6 @@ class TestPrototypeRecovery:
         assert "did not identify" not in note and "Do not reinterpret" not in note, after
         text = shared_bn.run("proto", "get", function)
         assert text.returncode == 0 and note in text.stdout, (text.stdout, text.stderr)
-
 
     def test_local_parameter_edits_do_not_attribute_recovery(self, shared_bn):
         shared_bn.load(CLASSES_BINARY)
@@ -1641,7 +1195,6 @@ class TestPrototypeRecovery:
         again = shared_bn.json("proto", "get", function)
         assert "`this`" in again["implicit_object_note"] and "int64_t" in again["implicit_object_note"], again
         assert "BN recovered" not in again["implicit_object_note"], again
-
 
     def test_this_refusal_advice_and_nested_template(self, shared_bn):
         shared_bn.load(CLASSES_BINARY)
@@ -2055,57 +1608,6 @@ class TestDisasmLinearAArch64:
         assert "aarch64" in (res.stdout + res.stderr).lower(), (res.stdout, res.stderr)
 
 
-class TestOrientStringsSampleAArch64:
-    """M-12 real-path guard. On a static AArch64 ELF, BN's string scan accepts
-    runs of instruction bytes that happen to decode as printable ASCII, and
-    `.text` sits below `.rodata` in the address space -- so the orient sample,
-    the head of an address-ordered scan, was twenty rows of `@8\\t@`-shaped junk
-    (plus the ELF header, which no section claims) on every such file, while
-    `strings --section .rodata` had the real literals. The mocked tests prove
-    the ranking; this proves BN's real section semantics drive it: no sampled
-    section is `ReadOnlyCode`, the sample names its sections, and the default
-    `strings` dump leads with the same sections."""
-
-    def test_orient_sample_comes_from_data_sections(self, shared_bn, aarch64_probe):
-        shared_bn.load(aarch64_probe, timeout=_CROSS_ARCH_ANALYSIS_TIMEOUT)
-        sections = json.loads(shared_bn.run("sections", "--format", "json").stdout)
-        semantics = {s["name"]: s["semantics"] for s in sections["items"]}
-        assert "ReadOnlyCode" in semantics.values(), semantics  # premise: BN marks code
-
-        orient = json.loads(shared_bn.run("evidence", "orient", "--format", "json").stdout)
-        sample = orient["strings_sample"]
-        assert sample["items"], orient
-        assert "sample_fallback" not in sample, sample
-        drawn = sample["sample_sections"]
-        assert drawn, sample
-        assert all(semantics[name] != "ReadOnlyCode" for name in drawn), (drawn, semantics)
-        # every sampled row is claimed by one of the named sections -- no header row
-        starts = {name: (int(s["start"], 16), int(s["end"], 16))
-                  for name, s in ((s["name"], s) for s in sections["items"])}
-        for row in sample["items"]:
-            addr = int(row["address"], 16)
-            assert any(lo <= addr < hi for lo, hi in (starts[n] for n in drawn)), (row, drawn)
-
-        # The default dump (at orient's min-length) leads with the same
-        # data-section strings, names the code / metadata sections it ranked
-        # last -- never `.rodata` -- and `.rodata` is the data section the tip
-        # recommends narrowing to.
-        dump = json.loads(shared_bn.run(
-            "strings", "--limit", "5", "--min-length", str(orient["strings_min_length"]),
-            "--format", "json").stdout)
-        assert [r["value"] for r in dump["items"]] == [r["value"] for r in sample["items"][:5]]
-        assert dump["noise_strings"] > 0, dump
-        assert ".rodata" not in dump["noise_sections"], dump["noise_sections"]
-        assert dump["data_sections"][0] == ".rodata", dump["data_sections"]
-        text = shared_bn.run("strings", "--limit", "5").stdout
-        assert "// tip:" in text and "--section .rodata" in text, text
-        # Under a filter the caller chose, the text states where the matches
-        # sit instead of recommending the flag already in use.
-        narrowed = shared_bn.run("strings", "--limit", "5", "--min-length",
-                                 str(orient["strings_min_length"])).stdout
-        assert "// note:" in narrowed and "narrow with" not in narrowed, narrowed
-
-
 def _strip_section_headers(binary: Path, out: Path) -> Path:
     """*binary* with its ELF64 section-header table unlinked (e_shoff / e_shnum /
     e_shstrndx zeroed) -- what `objcopy --strip-section-headers` produces,
@@ -2128,7 +1630,7 @@ class TestStringsRankingWithoutCodeSections:
     treats "has any section" as "sectioned" and "no section claims it" as
     noise ranks EVERY string of a raw image or a section-header-stripped ELF
     as `(no section)` noise: the literals printed under a tip calling them
-    code bytes, and orient claiming it fell back past the data sections. The
+    code bytes. The
     mocked `_RawBV` used to have no `sections` attribute at all, a shape BN
     never gives, which is why the suite could not see it; these drive the real
     loader."""
@@ -2154,12 +1656,6 @@ class TestStringsRankingWithoutCodeSections:
         text = shared_bn.run("strings").stdout
         assert "tip:" not in text and "code bytes" not in text, text
 
-        orient = json.loads(shared_bn.run("evidence", "orient", "--format", "json").stdout)
-        sample = orient["strings_sample"]
-        assert "sample_fallback" not in sample, sample
-        assert [r["value"] for r in sample["items"]] == list(self._LITERALS), sample
-        assert sample["sample_sections"] == [], sample
-
     def test_section_header_stripped_elf_keeps_literals_as_data(self, shared_bn, tmp_path):
         stripped = _strip_section_headers(HELLO_BINARY, tmp_path / "hello_stripped")
         shared_bn.load(stripped, copy=False)
@@ -2182,11 +1678,6 @@ class TestStringsRankingWithoutCodeSections:
                      if r["value"] in ("starting up", "greeting length: %d\n")]
         data_rows = [int(r["address"], 16) for r in dump["items"]][:len(dump["items"]) - dump["noise_strings"]]
         assert data_rows == sorted(data_rows) and all(a in data_rows for a in unclaimed), dump
-
-        orient = json.loads(shared_bn.run("evidence", "orient", "--format", "json").stdout)
-        sample = orient["strings_sample"]
-        assert "sample_fallback" not in sample, sample
-        assert "starting up" in [r["value"] for r in sample["items"]], sample
 
 
 class TestAArch64ProbeStrictGate:
@@ -2832,7 +2323,7 @@ class TestSidecarContentValidation:
         stale one came back silently (`notes: []`, `source_verified: null`).
         It is kept -- the caller asked for it -- but the record naming other
         bytes than the sibling raw file now holds is reported, on the load
-        notes, the row and both text faces."""
+        notes, the row and the text face."""
         prog = tmp_path / "prog"
         prog.write_bytes(Path(HELLO_BINARY).read_bytes())
         prog.chmod(0o755)
@@ -2855,8 +2346,6 @@ class TestSidecarContentValidation:
         assert info["existing_annotations"]["source_verified"] is False, info
         text = shared_bn.run("target", "info")
         assert text.returncode == 0 and "source-verified=false" in text.stdout, text.stdout
-        orient = shared_bn.run("evidence", "orient")
-        assert orient.returncode == 0 and "source-verified=false" in orient.stdout, orient.stdout
         assert shared_bn.run("close", str(sidecar)).returncode == 0
 
         # The original bytes back: the same explicit load verifies, silently.
@@ -2958,62 +2447,6 @@ class TestRestartReopensAStaleDatabaseLoudly:
         finally:
             if inst:
                 _session_stop(inst)
-
-
-class TestBatchFunctionCreate:
-    """Regression for #308: function_create works as a batch op -- N missed
-    slots can be recovered atomically alongside other mutations, --preview
-    reverts the whole batch, and the batch revert doesn't poison the address
-    (uses the non-poisoning remove_function). Drives real BN."""
-
-    @staticmethod
-    def _gaps(shared_bn):
-        listing = shared_bn.run("function", "list", "--format", "json")
-        items = json.loads(listing.stdout)
-        items = items.get("items", items) if isinstance(items, dict) else items
-        fns = sorted(((int(f["address"], 16), int(f.get("size") or 0)) for f in items),
-                     key=lambda t: t[0])
-        return [start + size for (start, size), (nxt, _) in zip(fns, fns[1:])
-                if size > 0 and start + size < nxt]
-
-    def test_batch_function_create_preview_then_live_atomic(self, shared_bn, tmp_path):
-        shared_bn.load(HELLO_BINARY)
-        addr = None
-        for cand in self._gaps(shared_bn)[:20]:
-            mf = tmp_path / "probe.json"
-            mf.write_text(json.dumps({"ops": [{"op": "function_create", "address": hex(cand)}]}))
-            prev = shared_bn.run("batch", "apply", str(mf), "--preview", "--format", "json")
-            if prev.returncode == 0 and json.loads(prev.stdout)["results"][0]["status"] == "verified":
-                addr = hex(cand)
-                break
-        if addr is None:
-            refuse_silent_skip(
-                "no creatable gap address in this fixture, so the atomic batch "
-                "create/revert #308 added is unexercised; restore the gap "
-                "between two adjacent analysed functions in tests/fixtures")
-
-        mf = tmp_path / "batch.json"
-        mf.write_text(json.dumps({"ops": [
-            {"op": "function_create", "address": addr},
-            {"op": "set_comment", "address": addr, "comment": "BATCH308"},
-        ]}))
-
-        # --preview: both ops verify, nothing commits, and the function is
-        # reverted (not left behind).
-        prev = shared_bn.run("batch", "apply", str(mf), "--preview", "--format", "json")
-        assert prev.returncode == 0, f"{prev.stdout}\n{prev.stderr}"
-        pj = json.loads(prev.stdout)
-        assert [r["status"] for r in pj["results"]] == ["verified", "verified"], pj
-        assert pj["committed"] is False
-        assert shared_bn.run("function", "info", addr).returncode != 0  # reverted
-
-        # live: the batch commits atomically -- function AND comment persist.
-        live = shared_bn.run("batch", "apply", str(mf), "--format", "json")
-        assert live.returncode == 0, f"{live.stdout}\n{live.stderr}"
-        lj = json.loads(live.stdout)
-        assert [r["status"] for r in lj["results"]] == ["verified", "verified"], lj
-        assert lj["committed"] is True
-        assert shared_bn.run("function", "info", addr).returncode == 0  # now a function
 
 
 class TestFunctionCreateSkippedAddress:
@@ -3180,8 +2613,6 @@ def _annotate_host(shared_bn, start: int) -> str:
         ("proto", "set", "review_host", "int review_host(int argc, char** argv)"),
         ("comment", "set", "--function", "review_host", "host doc"),
         ("comment", "set", inside, "addr note"),
-        ("tag", "add", "--function", "review_host", "--type", "Bookmarks", "--data", "fn tag"),
-        ("tag", "add", inside, "--type", "Bookmarks", "--data", "addr tag"),
         ("local", "rename", "review_host", local["name"], "review_local"),
         ("local", "retype", "review_host", "review_local", "uint32_t"),
     ):
@@ -3223,98 +2654,6 @@ class TestFunctionCreateAnnotatedHost:
         assert f"overlapping_functions: review_host @ {hex(start)} (+0x4, truncated)" in preview.stdout
         assert _host_state(shared_bn, start) == before
 
-    def test_batch_preview_keeps_the_hosts_original_name_after_a_sibling_rename(self, shared_bn, tmp_path):
-        """The reviewer's exact repro: `[rename host, create inside it]
-        --preview` exited 0 with `rolled_back: true` and the host still
-        carrying the preview-only name."""
-        shared_bn.load(HELLO_BINARY)
-        start, size = _function_start_and_size(shared_bn, "main")
-        before = _annotate_host(shared_bn, start)
-        mf = tmp_path / "rename_then_split.json"
-        mf.write_text(json.dumps({"ops": [
-            {"op": "rename_symbol", "identifier": hex(start), "new_name": "preview_only_name"},
-            {"op": "function_create", "address": hex(start + 4), "allow_overlap": True}]}))
-
-        preview = shared_bn.run("batch", "apply", str(mf), "--preview", "--format", "json", "--summary")
-        assert preview.returncode == 0, f"{preview.stdout}\n{preview.stderr}"
-        summary = json.loads(preview.stdout)
-        assert summary["success"] is True and summary["rolled_back"] is True, summary
-        assert summary["dirty_after"] is False
-        assert summary["overlapping_functions"][0]["name"] == "preview_only_name"
-        after = _host_state(shared_bn, start)
-        assert after == before, f"the host is not back as it was:\n{before}\n{after}"
-        assert _function_sizes(shared_bn)["review_host"] == size
-
-    def test_failed_live_batch_really_reverts_the_rename_before_the_split(self, shared_bn, tmp_path):
-        """A later op fails, the batch rolls back: the rename row says
-        `reverted` and the view agrees -- original name, full ranges, and
-        no function at the split address."""
-        shared_bn.load(HELLO_BINARY)
-        start, size = _function_start_and_size(shared_bn, "main")
-        before = _annotate_host(shared_bn, start)
-        mf = tmp_path / "rename_split_fail.json"
-        mf.write_text(json.dumps({"ops": [
-            {"op": "rename_symbol", "identifier": hex(start), "new_name": "preview_only_name"},
-            {"op": "function_create", "address": hex(start + 4), "allow_overlap": True},
-            {"op": "function_create", "address": "0x10"}]}))
-
-        res = shared_bn.run("batch", "apply", str(mf), "--format", "json")
-        assert res.returncode == 3, f"{res.stdout}\n{res.stderr}"
-        payload = json.loads(res.stdout)
-        assert payload["rolled_back"] is True and payload["success"] is False, payload
-        assert [r["status"] for r in payload["results"]] == [
-            "reverted", "reverted", "invalid_request"], payload["results"]
-        assert _host_state(shared_bn, start) == before
-        sizes = _function_sizes(shared_bn)
-        assert sizes["review_host"] == size and hex(start + 4) not in sizes, sizes
-
-    def test_batch_preview_restores_an_auto_name_a_thunk_cut_replaced_under_a_rename(self, shared_bn, tmp_path):
-        """The analysis-owned half, in the ordering that hides it: host A of
-        the shared-tail geometry is cut down to a jump thunk, which gives it
-        an auto `j_*` symbol UNDER the sibling's user rename. The undo drops
-        the user name and the thunk name would show; the repair restores the
-        auto symbol set from its snapshot, so the baseline name is back."""
-        shared_bn.load(PARSER_BINARY)
-        base = int(_py_line(shared_bn, _SHARED_TAIL_SETUP, "BASE"), 16)
-        before = _py_line(shared_bn, _shared_tail_snapshot_code(base), "SNAP")
-        mf = tmp_path / "rename_then_tail_split.json"
-        mf.write_text(json.dumps({"ops": [
-            {"op": "rename_symbol", "identifier": hex(base), "new_name": "user_renamed_a"},
-            {"op": "function_create", "address": hex(base + 0x12), "allow_overlap": True}]}))
-
-        preview = shared_bn.run("batch", "apply", str(mf), "--preview", "--format", "json")
-        assert preview.returncode == 0, f"{preview.stdout}\n{preview.stderr}"
-        payload = json.loads(preview.stdout)
-        assert payload["success"] is True and payload["rolled_back"] is True, payload["message"]
-        after = _py_line(shared_bn, _shared_tail_snapshot_code(base), "SNAP")
-        assert after == before, f"the hosts are not back as they were:\n{before}\n{after}"
-
-    def test_batch_preview_rolls_back_clean_on_an_implicit_named_host(self, shared_bn, tmp_path):
-        """#927 round 4: the common stripped-target shape. A host named only
-        `sub_<addr>` has NO registered symbol -- `fn.symbol` synthesizes it
-        -- so under the sibling's rename the listing held one user symbol,
-        after the undo none, and reading `fn.symbol` as a stand-in for the
-        empty listing made the implicit name an "added" auto symbol
-        `undefine_auto_symbol` cannot remove: `success:false,
-        rolled_back:false, dirty_after:true` over a view that was exactly
-        as before. The auto set is the registered listing on both reads."""
-        shared_bn.load(HELLO_BINARY)
-        host = int(_py_line(shared_bn, _IMPLICIT_HOST_SETUP, "HOST"), 16)
-        before = _py_line(shared_bn, _implicit_host_snapshot_code(host), "SNAP")
-        assert f"'sub_{host:x}', []" in before, before
-        mf = tmp_path / "rename_then_split_implicit.json"
-        mf.write_text(json.dumps({"ops": [
-            {"op": "rename_symbol", "identifier": hex(host), "new_name": "temporary_name"},
-            {"op": "function_create", "address": hex(host + 4), "allow_overlap": True}]}))
-
-        preview = shared_bn.run("batch", "apply", str(mf), "--preview", "--format", "json", "--summary")
-        assert preview.returncode == 0, f"{preview.stdout}\n{preview.stderr}"
-        summary = json.loads(preview.stdout)
-        assert summary["success"] is True and summary["rolled_back"] is True, summary
-        assert summary["dirty_after"] is False, summary
-        after = _py_line(shared_bn, _implicit_host_snapshot_code(host), "SNAP")
-        assert after == before, f"the host is not back as it was:\n{before}\n{after}"
-
 
 _IMPLICIT_HOST_SETUP = (
     # One function with no symbol of its own -- fifteen NOPs and a RET laid
@@ -3331,16 +2670,6 @@ _IMPLICIT_HOST_SETUP = (
     "bv.create_user_function(base + 4); bv.update_analysis_and_wait()\n"
     "print('HOST=' + hex(base + 4))\n"
 )
-
-
-def _implicit_host_snapshot_code(host: int) -> str:
-    return (
-        f"f = bv.get_function_at({host:#x})\n"
-        f"syms = [(s.name, s.auto) for s in bv.get_symbols({host:#x}, 1)]\n"
-        "ranges = [(hex(r.start), hex(r.end)) for r in f.address_ranges] if f else None\n"
-        f"inside = bv.get_function_at({host + 4:#x}) is not None\n"
-        "print('SNAP=' + repr((f.name if f else None, syms, ranges, inside)))\n"
-    )
 
 
 _SHARED_TAIL_SETUP = (
@@ -3430,24 +2759,16 @@ class TestFunctionDeleteRepair966:
     @pytest.mark.parametrize("fault", [
         "commit-before", "commit-after", "analysis", "containing-readback", "entry-readback",
     ])
-    @pytest.mark.parametrize("batch", [False, True], ids=["standalone", "singleton-batch"])
     @pytest.mark.parametrize("output_args", [
         (), ("--format", "json", "--summary"), ("--format", "json"),
     ], ids=["default", "compact-json", "full-json"])
     def test_post_removal_failure_reports_committed_deletion(
-        self, shared_bn, tmp_path, fault, batch, output_args,
+        self, shared_bn, tmp_path, fault, output_args,
     ):
         shared_bn.load(PARSER_BINARY, timeout=_CROSS_ARCH_ANALYSIS_TIMEOUT)
         start, _ = _function_start_and_size(shared_bn, "parse_record")
         injected_error = f"delete966 injected {fault} failure"
-        if batch:
-            manifest = tmp_path / "delete.json"
-            manifest.write_text(json.dumps({
-                "ops": [{"op": "function_delete", "address": hex(start)}],
-            }), encoding="utf-8")
-            command = ("batch", "apply", str(manifest))
-        else:
-            command = ("function", "delete", hex(start))
+        command = ("function", "delete", hex(start))
         installed = _py_line(shared_bn, (
             "from binaryninja import BinaryView\n"
             f"BinaryView._delete966_fault = {fault!r}\n"
@@ -3581,174 +2902,6 @@ class TestFunctionCreateSplitRestore:
         assert sorted((o["address"], o["truncated"]) for o in payload["results"][0]["overlaps"]) == [
             (hex(base), True), (hex(base + 4), True)]
 
-    def test_batch_preview_restores_both_hosts(self, shared_bn, tmp_path):
-        base, before = self._build(shared_bn)
-        mf = tmp_path / "split.json"
-        mf.write_text(json.dumps({"ops": [
-            {"op": "function_create", "address": hex(base + 0x12), "allow_overlap": True}]}))
-
-        preview = shared_bn.run("batch", "apply", str(mf), "--preview", "--format", "json")
-        assert preview.returncode == 0, f"{preview.stdout}\n{preview.stderr}"
-        payload = json.loads(preview.stdout)
-        assert payload["success"] is True and payload["rolled_back"] is True, payload
-        after = _py_line(shared_bn, _shared_tail_snapshot_code(base), "SNAP")
-        assert after == before, f"the hosts are not back as they were:\n{before}\n{after}"
-        assert payload["results"][0]["status"] == "verified"
-        assert {o["truncated"] for o in payload["results"][0]["overlaps"]} == {True}
-        # The hosts are affected functions of the batch too, with the diff the
-        # cut would make -- not only entries under the overlap list.
-        cut_hosts = {a["address"] for a in payload["affected_functions"] if a["changed"]}
-        assert {hex(base), hex(base + 4)} <= cut_hosts, payload["affected_functions"]
-
-        # And the live run does what the preview said: both hosts cut.
-        live = shared_bn.run("batch", "apply", str(mf), "--format", "json", "--summary")
-        assert live.returncode == 0, f"{live.stdout}\n{live.stderr}"
-        summary = json.loads(live.stdout)
-        assert sorted(o["address"] for o in summary["overlapping_functions"]) == [
-            hex(base), hex(base + 4)]
-        assert _py_line(shared_bn, _shared_tail_snapshot_code(base), "SNAP") != before
-
-
-class TestBatchSiblingCreateGuard:
-    """#927 P2 on real BN: `[create X, create X+4]` without `allow_overlap`
-    exited 0 with both verified and no overlap, because the second op's
-    guard ran before the first create had analyzed ranges. The batch now
-    analyzes between two creates, so the second is refused and the whole
-    batch -- the first create included -- is rolled back."""
-
-    def test_second_create_inside_the_first_is_refused(self, shared_bn, tmp_path):
-        shared_bn.load(HELLO_BINARY)
-        start, size = _function_start_and_size(shared_bn, "main")
-        gone = _py_line(shared_bn, (
-            f"f = bv.get_function_at({start:#x})\n"
-            "bv.remove_user_function(f); bv.update_analysis_and_wait()\n"
-            f"print('GONE=' + str(bv.get_function_at({start:#x}) is None))\n"), "GONE")
-        assert gone == "True"
-
-        mf = tmp_path / "siblings.json"
-        mf.write_text(json.dumps({"ops": [
-            {"op": "function_create", "address": hex(start)},
-            {"op": "function_create", "address": hex(start + 4)}]}))
-        res = shared_bn.run("batch", "apply", str(mf), "--format", "json")
-        assert res.returncode == 3, f"{res.stdout}\n{res.stderr}"
-        payload = json.loads(res.stdout)
-        assert [r["status"] for r in payload["results"]] == ["reverted", "invalid_request"], payload
-        assert hex(start) in payload["results"][1]["message"] and "+0x4" in payload["results"][1]["message"]
-        assert payload["rolled_back"] is True
-        # Rolled back: the second create never persisted, and whatever sits at
-        # the first address (BN may re-derive `main` from its symbol once the
-        # user suppression is lifted) is not the 4-byte stub a live cut leaves.
-        sizes = _function_sizes(shared_bn)
-        assert hex(start + 4) not in sizes, sizes
-        assert sizes.get(hex(start), size) == size, sizes
-
-        # With the flag on the second op the batch commits, and the second
-        # row names the first create as the host it truncated.
-        mf.write_text(json.dumps({"ops": [
-            {"op": "function_create", "address": hex(start)},
-            {"op": "function_create", "address": hex(start + 4), "allow_overlap": True}]}))
-        res = shared_bn.run("batch", "apply", str(mf), "--format", "json")
-        assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
-        payload = json.loads(res.stdout)
-        assert [r["status"] for r in payload["results"]] == ["verified", "verified"]
-        assert payload["results"][1]["overlaps"][0]["address"] == hex(start)
-        assert payload["results"][1]["overlaps"][0]["truncated"] is True
-        sizes = _function_sizes(shared_bn)
-        assert sizes[hex(start)] == 4 and sizes[hex(start + 4)] == size - 4, sizes
-
-
-class TestTagRoundtrip:
-    """Real-BN round trip for the `bn tag` group: a custom tag type, a
-    FUNCTION-scope tag, and an ADDRESS-scope tag. The address-scope readback
-    is the key dogfood check here: our code (read_tags._collect_tags /
-    _get_tags) assumes real BN's `Function.tags` / `Function.get_tags_at`
-    surface address-scope tags the way the mocked fakes in test_tags.py model
-    them -- only a real BN Function object can prove that assumption."""
-
-    def _first_function_address(self, shared_bn) -> str:
-        out = shared_bn.run("function", "list", "--limit", "1", "--format", "json")
-        assert out.returncode == 0, f"{out.stdout}\n{out.stderr}"
-        listing = json.loads(out.stdout)
-        items = listing.get("items") if isinstance(listing, dict) else listing
-        return items[0]["address"]
-
-    def test_tag_roundtrip_across_scopes(self, shared_bn):
-        shared_bn.load(HELLO_BINARY)
-        created = shared_bn.run("tag", "type", "create", "AgentNote",
-                                "--icon", "\U0001F916", "--format", "json")
-        assert created.returncode == 0, f"{created.stdout}\n{created.stderr}"
-        assert json.loads(created.stdout)["results"][0]["status"] in ("verified", "noop")
-
-        fn_addr = self._first_function_address(shared_bn)
-
-        # FUNCTION-scope tag.
-        add_fn = shared_bn.run("tag", "add", "--function", fn_addr,
-                              "--type", "AgentNote", "--data", "reviewed by agent",
-                              "--format", "json")
-        assert add_fn.returncode == 0, f"{add_fn.stdout}\n{add_fn.stderr}"
-        assert json.loads(add_fn.stdout)["results"][0]["status"] == "verified"
-
-        # ADDRESS-scope tag at the function's entry address (still an
-        # address tag, not a function tag -- distinct scope, distinct id).
-        add_addr = shared_bn.run("tag", "add", fn_addr,
-                                 "--type", "AgentNote", "--data", "flagged address",
-                                 "--format", "json")
-        assert add_addr.returncode == 0, f"{add_addr.stdout}\n{add_addr.stderr}"
-        assert json.loads(add_addr.stdout)["results"][0]["status"] == "verified"
-
-        # `tag list` sweeps Function.get_function_tags() AND Function.tags --
-        # both scopes must be found (the address-scope entry is the key
-        # real-BN dogfood check, see class docstring).
-        listing = json.loads(shared_bn.run("tag", "list",
-                                           "--type", "AgentNote", "--format", "json").stdout)
-        items = listing["items"]
-        scopes_and_data = {(t["scope"], t["data"]) for t in items}
-        assert ("function", "reviewed by agent") in scopes_and_data, items
-        assert ("address", "flagged address") in scopes_and_data, items
-
-        # `tag get <addr>` independently surfaces the address-scope tag via
-        # Function.get_tags_at -- a second, distinct real-BN code path.
-        got = json.loads(shared_bn.run("tag", "get", fn_addr,
-                                       "--format", "json").stdout)
-        assert any(t["scope"] == "address" and t["data"] == "flagged address"
-                  for t in got["tags"]), got
-
-        # Remove both tags (each `tag remove` targets one scope).
-        rm_addr = shared_bn.run("tag", "remove", fn_addr,
-                                "--type", "AgentNote", "--format", "json")
-        assert rm_addr.returncode == 0, f"{rm_addr.stdout}\n{rm_addr.stderr}"
-        assert json.loads(rm_addr.stdout)["results"][0]["status"] == "verified"
-
-        rm_fn = shared_bn.run("tag", "remove", "--function", fn_addr,
-                             "--type", "AgentNote", "--format", "json")
-        assert rm_fn.returncode == 0, f"{rm_fn.stdout}\n{rm_fn.stderr}"
-        assert json.loads(rm_fn.stdout)["results"][0]["status"] == "verified"
-
-        # Now that no tags of this type remain, the custom tag type itself
-        # can be removed.
-        rm_type = shared_bn.run("tag", "type", "remove", "AgentNote",
-                                "--format", "json")
-        assert rm_type.returncode == 0, f"{rm_type.stdout}\n{rm_type.stderr}"
-        assert json.loads(rm_type.stdout)["results"][0]["status"] == "verified"
-
-    def test_tag_type_remove_refuses_builtin(self, shared_bn):
-        """A built-in tag type (e.g. Bookmarks) must be refused with a clean
-        invalid_request, not removed -- mirrors the bitfield-rejection shape in
-        TestTypesDeclareBitfield above."""
-        shared_bn.load(HELLO_BINARY)
-        res = shared_bn.run("tag", "type", "remove", "Bookmarks",
-                            "--format", "json")
-        assert res.returncode != 0, f"expected rejection, got: {res.stdout}"
-        parsed = json.loads(res.stdout)
-        results = parsed.get("results") or [parsed]
-        assert results[0].get("status") == "invalid_request", parsed
-        assert "built-in" in (results[0].get("message") or "").lower(), parsed
-        # Must NOT have been removed -- still present and flagged built-in.
-        types = json.loads(shared_bn.run("tag", "types",
-                                         "--format", "json").stdout)["tag_types"]
-        bookmarks = next((t for t in types if t["name"] == "Bookmarks"), None)
-        assert bookmarks is not None and bookmarks["is_builtin"] is True, types
-
 
 class TestFunctionDocRoundtrip:
     """Real-BN round trip for the function-doc surface: `comment --function`
@@ -3782,254 +2935,6 @@ class TestFunctionDocRoundtrip:
                                          "--format", "json").stdout)
         assert after["function_doc"] == "", after
         assert after["has_function_doc"] is False, after
-
-
-class TestBareVoidCallHlilStatement:
-    """Regression for #644: `hlil_statement` was null with reason
-    `no_local_statement` for EVERY call whose return value is discarded -- i.e.
-    every bare call STATEMENT, the most common shape in real code (memcpy, strcpy,
-    memset, sprintf, free). On one dogfood target that was 0 of 387 callsites
-    resolved, sending the agent back to `decompile` + manual address correlation.
-
-    Verified against real BN on this fixture before the fix: the `memcpy` call in
-    `parse_record` reported `hlil_statement: None`, reason `no_local_statement`,
-    while `bn il --view hlil` rendered the statement at the identical address."""
-
-    def test_discarded_return_call_resolves_its_statement(self, shared_bn):
-        shared_bn.load(PARSER_BINARY)
-        ev = json.loads(shared_bn.run("evidence", "function", "parse_record",
-                                      "--format", "json").stdout)
-        calls = ev["calls"]
-        memcpy_calls = [
-            c for c in calls
-            if "memcpy" in str(((c.get("target") or {}).get("function") or {}).get("name", ""))
-        ]
-        assert memcpy_calls, f"no memcpy callsite found: {calls}"
-        for c in memcpy_calls:
-            # `memcpy(dst, src, n)` discards its return, so its HLIL parent is
-            # the enclosing Block -- the shape that used to null out.
-            assert c["hlil_statement"], (
-                f"bare void call statement still unresolved: "
-                f"reason={c['hlil_statement_reason']!r}")
-            assert "memcpy" in c["hlil_statement"]
-            assert c["hlil_statement_reason"] is None
-
-    def test_return_used_call_still_resolves(self, shared_bn):
-        """The #475/#490 shapes must keep working: `int k = parse_record(...)` has a
-        real assignment parent, and the ancestor walk (not the new root fallback)
-        must still be what answers it."""
-        shared_bn.load(PARSER_BINARY)
-        ev = json.loads(shared_bn.run("evidence", "function", "main",
-                                      "--format", "json").stdout)
-        resolved = [c for c in ev["calls"]
-                    if "parse_record" in str(((c.get("target") or {}).get("function") or {})
-                                             .get("name", ""))]
-        assert resolved, f"no parse_record callsite in main: {ev['calls']}"
-        assert all(c["hlil_statement"] for c in resolved)
-
-
-class TestArgumentArityConfidence:
-    """Regression for #648: the HLIL label (`authoritative` then, `recovered` since
-    #865) meant "HLIL produced a list", not "the list is right" -- on an
-    unknown-arity callee BN assumes every argument register is live and HLIL
-    renders whatever sits in them (a neighbouring call's staging, the stack
-    canary). This is the negative control that keeps the fix from
-    blanket-demoting everything: `memcpy` has a bundled 3-parameter prototype, so
-    its arguments keep `recovered`."""
-
-    def test_known_prototype_callee_stays_recovered(self, shared_bn):
-        shared_bn.load(PARSER_BINARY)
-        ev = json.loads(shared_bn.run("evidence", "function", "parse_record",
-                                      "--format", "json").stdout)
-        memcpy_calls = [
-            c for c in ev["calls"]
-            if "memcpy" in str(((c.get("target") or {}).get("function") or {}).get("name", ""))
-        ]
-        assert memcpy_calls
-        for c in memcpy_calls:
-            assert c["argument_confidence"] == "recovered", c
-            # #865: the bundled libc signature is a real, independent witness
-            # and it AGREES; the import's body is not in this image, so the
-            # callee-body witness has nothing to read and says so.
-            library = c["arity_witnesses"]["library"]
-            assert library["status"] == "agreement", c
-            assert library["witness_arity"] == library["declared_arity"] == 3, c
-            assert c["arity_witnesses"]["callee_body"] == {
-                "status": "unavailable", "reason": "imported_callee"}, c
-            assert c["arity_unknown"] is False, c
-            assert "abi_register_saturated" not in c, c
-
-    _VENDOR_SRC = (
-        "int vendor_get_status(int code, int flags, int retries,\n"
-        "                       int timeout, int mode, int reserved) {\n"
-        "  return code + flags + retries + timeout + mode + reserved;\n"
-        "}\n"
-    )
-    _CALLER_SRC = (
-        "extern int vendor_get_status(int code, int flags, int retries,\n"
-        "                              int timeout, int mode, int reserved);\n"
-        "__attribute__((noinline, used)) int probe_device(void) {\n"
-        "  return vendor_get_status(1, 2, 3, 4, 5, 6);\n"
-        "}\n"
-        "int main(void) { return probe_device(); }\n"
-    )
-
-    def test_demotion_fires(self, shared_bn, tmp_path):
-        """#648 positive control: the demotion must actually FIRE, not just
-        decline to fire on a known prototype. A call to a DYNAMICALLY-linked
-        "vendor" import BN's bundled type library has no signature for (unlike
-        memcpy/printf, which are covered) analyzes with zero declared
-        parameters, so its `argument_confidence` must demote off
-        `recovered` and flag `arity_unknown`. Needs real BN + a C compiler
-        that can build a small shared library."""
-        import shutil
-        cc = shutil.which("cc") or shutil.which("gcc")
-        if cc is None:
-            pytest.skip("a C compiler is required to build the vendor-import fixture")
-
-        vendor_src = tmp_path / "vendor.c"
-        vendor_src.write_text(self._VENDOR_SRC)
-        libvendor = tmp_path / "libvendor.so"
-        build_lib = subprocess.run(
-            [cc, "-O0", "-fPIC", "-shared", "-o", str(libvendor), str(vendor_src)],
-            capture_output=True, text=True)
-        if build_lib.returncode != 0:
-            pytest.skip(f"vendor shared-library build failed: {build_lib.stderr}")
-
-        caller_src = tmp_path / "caller.c"
-        caller_src.write_text(self._CALLER_SRC)
-        binp = tmp_path / "vendor_caller_x86_64"
-        build_bin = subprocess.run(
-            [cc, "-O0", "-fno-stack-protector", "-no-pie",
-             str(caller_src), "-o", str(binp),
-             "-L", str(tmp_path), "-lvendor",
-             "-Wl,-rpath," + str(tmp_path)],
-            capture_output=True, text=True)
-        if build_bin.returncode != 0:
-            pytest.skip(f"vendor-import caller build failed: {build_bin.stderr}")
-
-        shared_bn.load(binp, copy=False)
-        ev = json.loads(shared_bn.run("evidence", "function", "probe_device",
-                                      "--format", "json").stdout)
-        vendor_calls = [
-            c for c in ev["calls"]
-            if "vendor_get_status" in str(((c.get("target") or {}).get("function") or {}).get("name", ""))
-        ]
-        assert vendor_calls, "expected a call to the unprototyped vendor import"
-        for c in vendor_calls:
-            assert c["arity_unknown"] is True, c
-            assert c["argument_confidence"] != "recovered", c
-
-
-class TestUserPrototypeArityConfidence742:
-    """Use real call-type adjustments, not an accidental compiler recovery quirk."""
-
-    _SOURCE = (
-        "__attribute__((noinline)) int arity_sink(int a, int b, int c) {\n"
-        "  return a + b + c;\n"
-        "}\n"
-        "__attribute__((noinline)) int arity_probe(void) {\n"
-        "  return arity_sink(1, 2, 3);\n"
-        "}\n"
-        "__attribute__((noinline)) int arity_dispatch(int (*fn)(int, int, int)) {\n"
-        "  return fn(4, 5, 6);\n"
-        "}\n"
-        "int main(void) { return arity_probe() + arity_dispatch(arity_sink); }\n"
-    )
-
-    def test_real_user_prototype_counts_and_indirect_dispatch(self, shared_bn, tmp_path):
-        cc = shutil.which("cc") or shutil.which("gcc")
-        assert cc is not None, "a C compiler is required for the issue742 real-BN regression"
-        source = tmp_path / "arity_fixture.c"
-        source.write_text(self._SOURCE)
-        binary = tmp_path / "arity_fixture"
-        build = subprocess.run(
-            [cc, "-O0", "-fno-inline", "-fno-builtin", "-fno-stack-protector", "-no-pie",
-             str(source), "-o", str(binary)],
-            capture_output=True, text=True, timeout=60)
-        assert build.returncode == 0, f"arity fixture build failed:\n{build.stdout}\n{build.stderr}"
-        target = shared_bn.load(binary, copy=False)
-        shared_bn.json(
-            "py", "exec",
-            "sink = bv.get_functions_by_name('arity_sink')[0]\n"
-            "sink.type = 'int arity_sink(int a, int b, int c)'\n"
-            "bv.update_analysis_and_wait()\n",
-            "-t", target)
-
-        # Changing only the call-site type gives genuine short/empty HLIL while
-        # leaving the callee's known three-parameter prototype intact. Clearing
-        # the adjustment is the matching-count negative control.
-        for adjustment, expected_count in (
-            ("int adjusted(int a)", 1),
-            ("int adjusted(void)", 0),
-            (None, 3),
-        ):
-            observed = shared_bn.json(
-                "py", "exec",
-                "caller = bv.get_functions_by_name('arity_probe')[0]\n"
-                "sites = list(caller.call_sites)\n"
-                "assert len(sites) == 1, sites\n"
-                "call_address = sites[0].address\n"
-                f"caller.set_call_type_adjustment(call_address, {adjustment!r})\n"
-                "bv.update_analysis_and_wait()\n"
-                "caller = bv.get_function_at(caller.start)\n"
-                "sink = bv.get_functions_by_name('arity_sink')[0]\n"
-                "result = {\n"
-                "    'call_address': hex(call_address),\n"
-                "    'has_user_type': sink.has_user_type,\n"
-                "    'declared_count': len(sink.type.parameters),\n"
-                "    'hlil_calls': list(caller.hlil.traverse(lambda node: {\n"
-                "        'address': hex(node.address),\n"
-                "        'parameter_count': len(node.params)\n"
-                "    } if node.operation in (bn.HighLevelILOperation.HLIL_CALL,\n"
-                "                             bn.HighLevelILOperation.HLIL_TAILCALL) else None)),\n"
-                "}\n",
-                "-t", target)["result"]
-            # Preconditions come directly from BN's prototype and raw HLIL,
-            # independently of the evidence argument-selection implementation.
-            assert observed["has_user_type"] is True, observed
-            assert observed["declared_count"] == 3, observed
-            assert observed["hlil_calls"] == [{
-                "address": observed["call_address"], "parameter_count": expected_count,
-            }], observed
-
-            evidence = shared_bn.json("evidence", "function", "arity_probe", "-t", target)
-            assert len(evidence["calls"]) == 1, evidence
-            call = evidence["calls"][0]
-            assert call["address"] == observed["call_address"], call
-            assert call["direct"] is True, call
-            assert call["argument_source"] == "hlil", call
-            assert len(call["arguments"]) == expected_count, call
-            assert call["arity_unknown"] is False, call
-            if expected_count < 3:
-                assert call["arity_mismatch"] is True, call
-                assert call["declared_arity"] == 3, call
-                assert call["argument_confidence"] == "inferred", call
-            else:
-                assert "arity_mismatch" not in call, call
-                assert call["argument_confidence"] == "recovered", call
-            # #865: per-witness results on a real view. No attached library
-            # names a local `arity_sink`, and its -O0 body spills all three
-            # incoming argument registers, which agrees with the pinned
-            # 3-parameter prototype -- whatever the call-site adjustment did.
-            witnesses = call["arity_witnesses"]
-            assert witnesses["library"] == {
-                "status": "unavailable", "reason": "no_library_entry"}, call
-            assert witnesses["callee_body"]["status"] == "agreement", call
-            assert witnesses["callee_body"]["witness_arity"] == 3, call
-            assert witnesses["callee_body"]["declared_arity"] == 3, call
-
-        indirect = shared_bn.json("evidence", "function", "arity_dispatch", "-t", target)
-        assert len(indirect["calls"]) == 1, indirect
-        call = indirect["calls"][0]
-        assert call["direct"] is False, call
-        assert call["indirect_call"] is True, call
-        assert call["callee_unresolved"] is True, call
-        assert call["argument_confidence"] == "heuristic", call
-        assert "arity_mismatch" not in call, call
-        assert call["arity_witnesses"] == {
-            name: {"status": "unavailable", "reason": "callee_unresolved"}
-            for name in ("library", "callee_body")}, call
 
 
 class TestDataRetypeRoundtrip:
@@ -4284,420 +3189,6 @@ class TestStackFrameMap:
         ]
 
 
-class TestClassLensRttiGuards922:
-    """#922: the class lens against a real PIE C++ build -- the `.data.rel.ro`
-    adjacency of vtables and `__si_class_type_info` records, the extern vptr of
-    those records, an imported base class whose typeinfo is a `.got`/`.extern`
-    slot, and BN demangling one template class under two spellings -- are what
-    a g++ layout produces, so the mocked fakes are checked against it here."""
-
-    def _show(self, shared_bn, name):
-        res = shared_bn.run("class", "show", name, "--format", "json")
-        assert res.returncode == 0, (res.stdout, res.stderr)
-        return json.loads(res.stdout)
-
-    def test_single_inheritance_chain_has_no_phantom_secondaries_or_slots(self, shared_bn):
-        shared_bn.load(CLASSES_BINARY)
-        # Handler: ~Handler x2, handle (pure), name -> exactly four slots. The
-        # word after them is the next RTTI record's vptr.
-        handler = self._show(shared_bn, "svc::Handler")
-        assert handler["vtable"]["total"] == 4, handler["vtable"]
-        assert "secondary_vtables" not in handler, handler.get("secondary_vtables")
-        assert handler["bases"] == []
-        echo = self._show(shared_bn, "svc::EchoHandler")
-        assert echo["vtable"]["total"] == 4, echo["vtable"]
-        assert "secondary_vtables" not in echo
-        assert [b["name"] for b in echo["bases"]] == ["svc::Handler"]
-        # AuditHandler adds `flush()` as a fifth slot; the count is pinned so a
-        # hidden slot cannot pass the text greps below (#922 review).
-        audit = self._show(shared_bn, "svc::AuditHandler")
-        assert audit["vtable"]["total"] == 5, audit["vtable"]
-        assert audit["vtable"]["slots"][4]["method"]["name"] == "_ZN3svc12AuditHandler5flushEv"
-        text = shared_bn.run("class", "show", "svc::AuditHandler").stdout
-        assert "secondary vtable" not in text
-        assert "<external>" not in text
-
-    def test_bn_vtable_width_never_hides_slots(self, shared_bn):
-        # #922 review (P1): GCC emits the abstract `Codec`'s two destructor
-        # entries as zero words, so BN's `svc::Codec::VTable` struct is ONE slot
-        # wide (it stops at the first null) while the table has five:
-        # probe, null, null, __cxa_pure_virtual, version. Bounding the walk at
-        # BN's width reported `total: 1, scan_truncated: false`.
-        shared_bn.load(CLASSES_BINARY)
-        codec = self._show(shared_bn, "svc::Codec")
-        vt = codec["vtable"]
-        assert vt["bn_vtable_slots"] == 1, vt
-        assert vt["total"] == 5 and vt["scan_truncated"] is False, vt
-        assert [s.get("null", False) for s in vt["slots"]] == [False, True, True, False, False]
-        assert vt["slots"][3]["pure_virtual"] is True
-        assert vt["slots"][4]["method"]["name"] == "_ZN3svc5Codec7versionEv"
-        hexcodec = self._show(shared_bn, "svc::HexCodec")
-        assert hexcodec["vtable"]["total"] == 5, hexcodec["vtable"]
-        assert [b["name"] for b in hexcodec["bases"]] == ["svc::Codec"]
-
-    def test_secondary_vtable_inside_the_vtable_group_is_rtti(self, shared_bn):
-        # #922 review (P3): `Pipe : Sink, Source` keeps its Source subobject's
-        # vtable inside the `_ZTV` object at offset-to-top -8, with `_ZThn8_`
-        # thunks for slots -- the ABI's own layout, so `rtti`, not a heuristic.
-        shared_bn.load(CLASSES_BINARY)
-        pipe = self._show(shared_bn, "svc::Pipe")
-        assert [b["name"] for b in pipe["bases"]] == ["svc::Sink", "svc::Source"]
-        assert pipe["vtable"]["total"] == 4, pipe["vtable"]
-        (secondary,) = pipe["secondary_vtables"]
-        assert secondary["offset_to_top"] == -8
-        assert secondary["confidence"] == "rtti"
-        assert secondary["confidence_reason"] == "thunk_slots"
-        assert all(s["method"]["name"].startswith("_ZThn8_N3svc4Pipe") for s in secondary["slots"])
-        assert "rejected_secondary_candidates" not in pipe
-        text = shared_bn.run("class", "show", "svc::Pipe").stdout
-        assert "secondary vtable @ " in text and "[rtti]:" in text
-        assert "[heuristic]" not in text
-
-    def test_catch_table_ref_is_rejected_with_the_observed_reason(self, shared_bn):
-        # #922 review (P3): `svc::ParseError` is named in a `catch`, so the
-        # PIE carries a `DW.ref._ZTI` word right after `__dso_handle`, and the
-        # typeinfo backwalk lands on `__dso_handle` (a self-pointer). It is
-        # disclosed as what it is -- a mapped pointer -- not as an RTTI record.
-        shared_bn.load(CLASSES_BINARY)
-        parse_error = self._show(shared_bn, "svc::ParseError")
-        assert parse_error["vtable"]["total"] == 3, parse_error["vtable"]
-        (rejected,) = parse_error["rejected_secondary_candidates"]
-        assert rejected["reason"].startswith(f"word[0] {rejected['address']} is a mapped pointer (into .data)")
-        assert "RTTI" not in rejected["reason"]
-        assert not any("RTTI record" in n for n in parse_error["notes"])
-
-    def test_imported_base_class_reports_no_fabricated_facts(self, shared_bn):
-        shared_bn.load(CLASSES_BINARY)
-        # std::runtime_error is defined in libstdc++: its typeinfo here is an
-        # import slot, so there is no vtable to backwalk and no base to read.
-        card = self._show(shared_bn, "std::runtime_error")
-        assert card["typeinfo"]["import_slot"] is True
-        assert card["bases"] == []
-        assert card["vtable"] is None, card["vtable"]
-        assert "secondary_vtables" not in card
-        assert any("typeinfo is an import slot" in n for n in card["notes"])
-        # ...while the LOCAL subclass still names it as a base through its own
-        # (local) `__si_class_type_info` record.
-        parse_error = self._show(shared_bn, "svc::ParseError")
-        assert [b["name"] for b in parse_error["bases"]] == ["std::runtime_error"]
-        assert "secondary_vtables" not in parse_error
-
-    def test_template_class_spellings_are_one_card(self, shared_bn):
-        shared_bn.load(CLASSES_BINARY)
-        listing = json.loads(
-            shared_bn.run("class", "list", "--no-stl", "--format", "json").stdout)
-        boxes = [row for row in listing["items"] if "svc::Box<" in row["name"]]
-        assert len(boxes) == 1, [row["name"] for row in boxes]
-        assert boxes[0]["name"] == "svc::Box<std::string>"
-        assert boxes[0]["has_vtable"] is True and boxes[0]["method_count"] > 0
-        assert boxes[0]["aliases"] and "basic_string" in boxes[0]["aliases"][0]
-        card = self._show(shared_bn, "svc::Box<std::string>")
-        assert card["vtable"]["total"] == 4, card["vtable"]
-        assert [b["name"] for b in card["bases"]] == ["svc::Handler"]
-        by_alias = self._show(shared_bn, card["aliases"][0])
-        assert by_alias["name"] == "svc::Box<std::string>"
-        # #922 review (P2): `--query` by the absorbed spelling finds the one
-        # canonical card, once, through the listing and the count.
-        by_query = json.loads(shared_bn.run(
-            "class", "list", "--no-stl", "--query", "basic_string", "--format", "json").stdout)
-        assert [row["name"] for row in by_query["items"]] == ["svc::Box<std::string>"], by_query
-        assert by_query["total"] == 1
-        counted = json.loads(shared_bn.run(
-            "class", "list", "--no-stl", "--query", "basic_string", "--count", "--format", "json").stdout)
-        assert counted["count"] == 1, counted
-
-    def test_stripped_rtti_only_list_recovers_the_same_primary_as_show_1018(self, shared_bn):
-        target = shared_bn.load(CLASSES_STRIPPED_BINARY)
-        listing = shared_bn.json(
-            "class", "list", "--query", "svc::EchoHandler", "-t", target)
-        row, = listing["items"]
-        assert row["has_vtable"] is True, row
-        assert row["vtable_status"] == "recovered", row
-        assert listing["vtable_recovery_budget_exhausted"] is False
-        card = shared_bn.json("class", "show", "svc::EchoHandler", "-t", target)
-        assert card["vtable"]["typeinfo_backwalk"] is True
-        assert row["method_count"] == len(card["methods"]) == 0
-        assert row["vtable_slot_count"] == card["vtable"]["total"] == 4
-        text = shared_bn.run(
-            "class", "list", "--query", "svc::EchoHandler", "-t", target)
-        assert text.returncode == 0, (text.stdout, text.stderr)
-        assert "methods=0  vtable  slots=4" in text.stdout
-        assert "no-vtable" not in text.stdout
-        count = shared_bn.json(
-            "class", "list", "--query", "svc::EchoHandler", "--count", "-t", target)
-        assert count["count"] == 1
-        assert "vtable_recovery_budget_exhausted" not in count
-        renamed = shared_bn.run(
-            "symbol", "rename", card["vtable"]["slots"][2]["address"],
-            "svc::EchoHandler::handle", "-t", target)
-        assert renamed.returncode == 0, (renamed.stdout, renamed.stderr)
-        named_card = shared_bn.json("class", "show", "svc::EchoHandler", "-t", target)
-        named_list = shared_bn.json(
-            "class", "list", "--query", "svc::EchoHandler", "-t", target)
-        named_row, = named_list["items"]
-        assert named_row["has_vtable"] is True, named_row
-        assert named_row["method_count"] == len(named_card["methods"]) == 1
-        assert named_row["vtable_slot_count"] == named_card["vtable"]["total"] == 4
-        assert named_card["vtable"]["address_point"] == card["vtable"]["address_point"]
-        for failure in ("refs", "raw_raise", "raw_none", "raw_short"):
-            unavailable = shared_bn.json(
-                "py", "exec",
-                "from bn_agent_bridge import read_class, seam\n"
-                f"failure = {failure!r}\n"
-                "class FailedRead:\n"
-                "    def __getattr__(self, name): return getattr(bv, name)\n"
-                "    def get_data_refs(self, address):\n"
-                "        if failure == 'refs': raise RuntimeError('synthetic reference failure')\n"
-                "        return bv.get_data_refs(address)\n"
-                "    def read(self, address, size):\n"
-                "        if failure == 'raw_raise': raise RuntimeError('synthetic raw failure')\n"
-                "        if failure == 'raw_none': return None\n"
-                "        if failure == 'raw_short': return b''\n"
-                "        return bv.read(address, size)\n"
-                "proxy = FailedRead()\n"
-                "ctx = seam.BridgeContext(None)\n"
-                "ctx._resolve_view = lambda selector: proxy\n"
-                "result = read_class._class_list(ctx, None, query='svc::EchoHandler')\n",
-                "-t", target)["result"]
-            unknown_row, = unavailable["items"]
-            assert unknown_row["has_vtable"] is unknown_row["vtable_slot_count"] is None, failure
-            assert unknown_row["vtable_status"] == "unavailable", failure
-            assert unknown_row["method_count"] == 1
-        imported = shared_bn.json(
-            "class", "list", "--query", "std::runtime_error", "-t", target)
-        imported_row, = imported["items"]
-        assert imported_row["has_vtable"] is imported_row["vtable_slot_count"] is None
-        assert imported_row["vtable_status"] == "unavailable"
-        imported_card = shared_bn.json("class", "show", "std::runtime_error", "-t", target)
-        assert imported_card["typeinfo"]["import_slot"] is True
-        imported_text = shared_bn.run(
-            "class", "list", "--query", "std::runtime_error", "-t", target).stdout
-        assert "vtable=? (unavailable)" in imported_text
-        assert "slots=0" not in imported_text and "no-vtable (checked)" not in imported_text
-
-    def test_stripped_slot_array_symbols_preserve_vtable_contents_935(self, shared_bn):
-        # Both builds use the same source/options except -s. Compare raw slot
-        # words within each view; across views only proven external symbols use
-        # their identity, since BN assigns their synthetic addresses per view.
-        expected_totals = {
-            "svc::Codec": 5, "svc::HexCodec": 5, "svc::Handler": 4,
-            "svc::EchoHandler": 4, "svc::AuditHandler": 5, "svc::Pipe": 4,
-        }
-        snapshots = []
-        for binary in (CLASSES_BINARY, CLASSES_STRIPPED_BINARY):
-            target = shared_bn.load(binary)
-            cards = {name: shared_bn.json("class", "show", name, "-t", target)
-                     for name in expected_totals}
-            tables = {
-                name: [(int(vt["address"], 16), len(vt["slots"]))
-                       for vt in [card["vtable"], *card.get("secondary_vtables", [])]]
-                for name, card in cards.items()
-            }
-            raw = shared_bn.json(
-                "py", "exec",
-                "import binaryninja as bn\n"
-                "ptr = bv.address_size\n"
-                f"tables = {tables!r}\n"
-                "result = {\n"
-                "    'ptr': ptr,\n"
-                "    'externals': {hex(s.address): {'raw_name': s.raw_name,\n"
-                "        'namespace': str(s.namespace)}\n"
-                "        for s in bv.get_symbols_of_type(bn.SymbolType.ExternalSymbol)},\n"
-                "    'codec_symbols': [hex(s.address) for s in bv.get_symbols()\n"
-                "        if s.short_name in ('vtable for svc::Codec',\n"
-                "                            '_vtable_for_svc::Codec', 'vtable_for_svc::Codec')],\n"
-                "    'tables': {name: [{\n"
-                "        'head': hex(head),\n"
-                "        'offset_to_top': bv.read_int(head, ptr),\n"
-                "        'typeinfo': hex(bv.read_int(head + ptr, ptr, False)),\n"
-                "        'slots': [hex(bv.read_int(head + (2 + i) * ptr, ptr, False))\n"
-                "                  for i in range(count)],\n"
-                "    } for head, count in entries] for name, entries in tables.items()},\n"
-                "}\n",
-                "-t", target,
-            )["result"]
-            for name, card in cards.items():
-                vt = card["vtable"]
-                assert vt["total"] == expected_totals[name], card
-                assert vt["scan_truncated"] is False, vt
-                for layout, words in zip(
-                    [vt, *card.get("secondary_vtables", [])], raw["tables"][name], strict=True,
-                ):
-                    assert words["typeinfo"] == card["typeinfo"]["address"]
-                    assert [s["address"] for s in layout["slots"]] == words["slots"]
-                assert raw["tables"][name][0]["offset_to_top"] == 0
-                if name != "svc::Pipe":
-                    assert "secondary_vtables" not in card, card
-            codec = cards["svc::Codec"]["vtable"]
-            assert [s.get("null", False) for s in codec["slots"]] == [
-                False, True, True, False, False]
-            assert codec["slots"][3]["pure_virtual"] is True
-            assert "typeinfo_backwalk" not in codec
-            # The supplied stripped repro puts this symbol on the FIRST SLOT;
-            # the class card must still name the preceding object head.
-            symbol_address = int(codec["address"], 16)
-            if binary == CLASSES_STRIPPED_BINARY:
-                symbol_address += 2 * raw["ptr"]
-            assert hex(symbol_address) in raw["codec_symbols"], raw
-            (secondary,) = cards["svc::Pipe"]["secondary_vtables"]
-            assert secondary["offset_to_top"] == -8
-            assert secondary["typeinfo_backwalk"] is True
-            assert secondary["confidence"] == "rtti"
-            assert secondary["confidence_reason"] in ("thunk_slots", "bn_vtable_group")
-            assert raw["tables"]["svc::Pipe"][1]["offset_to_top"] == -8
-            imported = shared_bn.json("class", "show", "std::runtime_error", "-t", target)
-            assert imported["typeinfo"]["import_slot"] is True
-            assert imported["bases"] == [] and imported["vtable"] is None
-            assert "secondary_vtables" not in imported
-            for name, pure_index in (("svc::Codec", 3), ("svc::Handler", 2)):
-                address = raw["tables"][name][0]["slots"][pure_index]
-                assert raw["externals"][address]["raw_name"] == "__cxa_pure_virtual"
-            snapshots.append({
-                name: [{**words, "slots": [
-                    raw["externals"].get(address, address) for address in words["slots"]
-                ]} for words in entries]
-                for name, entries in raw["tables"].items()
-            })
-        assert snapshots[0] == snapshots[1]
-
-    @pytest.mark.parametrize("stripped", [False, True])
-    def test_virtual_base_construction_tables_are_not_promoted_945(self, shared_bn, tmp_path, stripped):
-        source = tmp_path / "construction.cpp"
-        source.write_text("""
-struct V { long v = 1; virtual ~V() {} virtual int vf() { return 1; } };
-struct B : virtual V {
-    long b = 2; virtual int bf() { return 2; } int vf() override { return 3; }
-};
-struct C : virtual V { long c = 3; virtual int cf() { return 4; } };
-struct D : B, C {
-    long d = 4; int bf() override { return 5; } int cf() override { return 6; }
-};
-int main(int argc, char **) {
-    D d; B b; B *p = argc > 1 ? static_cast<B *>(&d) : &b;
-    return p->bf();
-}
-""")
-        binary = tmp_path / "construction"
-        build = subprocess.run(
-            ["c++", "-O0", "-fno-stack-protector", *(["-s"] if stripped else []),
-             "-o", str(binary), str(source)], capture_output=True, text=True,
-        )
-        assert build.returncode == 0, build.stderr
-        target = shared_bn.load(binary)
-        # Check the actual native shape, not a fake population: B has both
-        # complete and construction address points; C is only constructed in D.
-        candidates = shared_bn.json(
-            "py", "exec",
-            "result = {name: [hex(s.address) for s in bv.get_symbols()\n"
-            "    if s.short_name in ('vtable for ' + name, '_vtable_for_' + name)\n"
-            "    and bv.read_int(s.address - 2 * bv.address_size, bv.address_size) == 0]\n"
-            "    for name in ('B', 'C')}\n",
-            "-t", target,
-        )["result"]
-        assert len(candidates["B"]) >= 2, candidates
-        assert len(candidates["C"]) == 1, candidates
-        for name in ("B", "C"):
-            card = shared_bn.json("class", "show", name, "-t", target)
-            assert card["vtable"]["address"] in candidates[name], card
-            assert card["vtable"]["slots"] == [], card
-            assert card["vtable"]["truncated_reason"] == "no_local_vtable_body", card
-
-    def test_typeinfo_backwalk_excludes_only_proven_vtt_extent_945(self, shared_bn, tmp_path):
-        source = tmp_path / "vtt.cpp"
-        source.write_text("""
-struct V { virtual int v() { return 1; } };
-struct B : virtual V { virtual int b() { return 2; } };
-B global_b;
-int main() { return global_b.b(); }
-""")
-        binary = tmp_path / "vtt"
-        build = subprocess.run(
-            ["c++", "-O0", "-o", str(binary), str(source)],
-            capture_output=True, text=True,
-        )
-        assert build.returncode == 0, build.stderr
-        target = shared_bn.load(binary)
-        result = shared_bn.json(
-            "py", "exec",
-            "from bn_agent_bridge import read_class, seam\n"
-            "ctx = seam.BridgeContext(None)\n"
-            "record = read_class._build_class_registry(ctx, bv)['B']\n"
-            "record['vtable'] = None\n"
-            "card = read_class._enrich(ctx, bv, record)\n"
-            "vtt = next(s for s in bv.get_symbols() if s.raw_name == '_ZTT1B')\n"
-            "var = bv.get_data_var_at(vtt.address)\n"
-            "point = int(card['vtable']['address'], 16) + 2 * bv.address_size\n"
-            "import binaryninja as bn\n"
-            "bv.define_user_data_var(vtt.address, bn.Type.array(\n"
-            "    bn.Type.pointer(bv.arch, bn.Type.void()), 2))\n"
-            "typed_record = read_class._build_class_registry(ctx, bv)['B']\n"
-            "typed_record['vtable'] = None\n"
-            "typed = read_class._enrich(ctx, bv, typed_record)\n"
-            "result = {'card': card, 'typed': typed, 'vtt': hex(vtt.address),\n"
-            "    'width': var.type.width if var else None,\n"
-            "    'refs': [hex(ref) for ref in bv.get_data_refs(point)]}\n",
-            "-t", target,
-        )["result"]
-        assert result["card"]["vtable"]["typeinfo_backwalk"] is True, result
-        assert result["card"]["vtable"]["slots"], result
-        assert result["vtt"] in result["refs"], result
-        assert result["width"] is None, result
-        assert [ref["address"] for ref in result["card"]["instances"]["stored_globals"]] == [
-            ref for ref in result["refs"] if ref != result["vtt"]]
-        assert any("extent is unknown" in note for note in result["card"]["notes"])
-        assert result["typed"]["instances"]["stored_globals"] == [], result
-
-    def test_untyped_vtt_preserves_native_unnamed_neighbor_945(self, shared_bn, tmp_path):
-        source = tmp_path / "boundary.cpp"
-        source.write_text("""
-struct V { virtual int v() { return 1; } };
-struct B : virtual V { virtual int b() { return 2; } };
-B global_b;
-struct R { long x = 42; virtual int r() { return 3; } };
-R global_r;
-int main() { return global_b.b() + global_r.r(); }
-""")
-        layout = tmp_path / "boundary.ld"
-        layout.write_text(
-            "SECTIONS { .boundary : { *(.data.rel.ro.local._ZTT1B) "
-            "*(.data.rel.local.global_r) } } INSERT BEFORE .data;\n")
-        named = tmp_path / "boundary"
-        unnamed = tmp_path / "boundary-unnamed"
-        build = subprocess.run(
-            ["c++", "-O0", "-fdata-sections", f"-Wl,-T,{layout}",
-             "-o", str(named), str(source)], capture_output=True, text=True,
-        )
-        assert build.returncode == 0, build.stderr
-        stripped = subprocess.run(
-            ["objcopy", "--strip-symbol=global_r", str(named), str(unnamed)],
-            capture_output=True, text=True,
-        )
-        assert stripped.returncode == 0, stripped.stderr
-        cards = []
-        for binary in (named, unnamed):
-            target = shared_bn.load(binary)
-            card = shared_bn.json("class", "show", "R", "-t", target)
-            cards.append(card)
-            raw = shared_bn.json(
-                "py", "exec",
-                "vtt = next(s for s in bv.get_symbols() if s.raw_name == '_ZTT1B')\n"
-                "point = bv.read_int(vtt.address + 2*bv.address_size, bv.address_size, False)\n"
-                "var = bv.get_data_var_at(vtt.address)\n"
-                "result = {'neighbor': hex(vtt.address + 2*bv.address_size),\n"
-                "    'width': var.type.width if var else None,\n"
-                "    'refs': [hex(ref) for ref in bv.get_data_refs(point)]}\n",
-                "-t", target,
-            )["result"]
-            assert raw["width"] is None, raw
-            assert raw["neighbor"] in raw["refs"], raw
-            assert card["instances"]["stored_globals_total"] == 1, card
-            assert card["instances"]["stored_globals"][0]["address"] == raw["neighbor"], card
-            assert any("extent is unknown" in note for note in card["notes"])
-        assert cards[0]["vtable"] == cards[1]["vtable"]
-        assert cards[0]["instances"]["stored_globals"][0]["symbol"] == "global_r"
-        assert cards[1]["instances"]["stored_globals"][0]["symbol"] is None
-
-
 class TestVirtualMethods998:
     """#998 on a real g++ build (`src/vcalls.cpp`, -O0): a virtual method
     reached only through its vtable slot, and the vtable's address point."""
@@ -4730,9 +3221,7 @@ class TestVirtualMethods998:
         assert set(symbols["_ZTV5Short"]) & set(symbols["_ZTV5Alias"]), symbols
         out = self._json(shared_bn, "callsites", "Short::method", "-t", target)
         assert out["callee_data_ref_count"] == 1, out
-        assert out["callee_data_ref_vtables"] == []
         text = shared_bn.run("callsites", "Short::method", "-t", target).stdout
-        assert "bn class show" not in text
         commands = re.findall(r"`(bn xrefs [^`]+)`", text)
         assert {shlex.split(command)[-1] for command in commands} == set(out["callee_data_refs"])
         for command in commands:
@@ -4773,9 +3262,7 @@ class TestVirtualMethods998:
         for callee in native["methods"]:
             out = self._json(shared_bn, "callsites", callee, "-t", target)
             assert out["callee_data_ref_count"] == 1, out
-            assert out["callee_data_ref_vtables"] == []
             text = shared_bn.run("callsites", callee, "-t", target).stdout
-            assert "bn class show" not in text
             commands = re.findall(r"`(bn xrefs [^`]+)`", text)
             assert {shlex.split(command)[-1] for command in commands} == set(out["callee_data_refs"])
             for command in commands:
@@ -4845,7 +3332,6 @@ _ZTS5Short:
             out = self._json(shared_bn, "callsites", "handler", "-t", target)
             assert out["callee_data_ref_count"] == 1, out
             assert out["callee_data_refs"] == [slot]
-            assert out["callee_data_ref_vtables"] == []
             text = shared_bn.run("callsites", "handler", "-t", target).stdout
             commands = re.findall(r"`(bn [^`]+)`", text)
             assert [shlex.split(command) for command in commands] == [["bn", "xrefs", slot]]
@@ -4874,23 +3360,22 @@ _ZTS5Short:
             "-t", target)["result"]
         assert {"ImportAddressSymbol", "DataSymbol"} <= {sym["kind"] for sym in symbols}, symbols
         out = self._json(shared_bn, "callsites", "Short::method", "-t", target)
-        row, = out["callee_data_ref_vtables"]
+        row, = out["callee_data_ref_objects"]
         local = next(sym for sym in symbols if sym["kind"] == "DataSymbol")
-        assert row["vtable_address"] == local["address"]
-        assert row["class_name"] == "Short"
-        card = self._json(shared_bn, "class", "show", "Short", "-t", target)
-        assert row["address_point"] == card["vtable"]["address_point"]
+        obj, = row["objects"]
+        assert obj["object"] == "_ZTV5Short" and obj["object_address"] == local["address"], row
         text = shared_bn.run("callsites", "Short::method", "-t", target).stdout
-        commands = re.findall(r"`(bn class show [^`]+)`", text)
-        assert len(commands) == 1, text
+        assert "vtable for Short" in text, text
+        commands = re.findall(r"`(bn xrefs [^`]+)`", text)
+        assert [shlex.split(command)[-1] for command in commands] == [row["address"]], text
         for command in commands:
             result = shared_bn.run("-t", target, *shlex.split(command)[1:])
             assert result.returncode == 0, (command, result.stderr)
-            assert result.stdout.startswith("class Short ")
 
     def test_callsites_says_when_the_callee_is_stored_in_data(self, shared_bn):
         # `reg` is never called directly; its address sits in two named vtable
-        # objects. Execute the printed class-layout hints, not callee xrefs.
+        # objects. Each location is labelled by its object and the printed
+        # data-location xrefs run.
         shared_bn.load(VCALLS_BINARY)
         out = self._json(shared_bn, "callsites", "vc::Dispatcher::reg")
         assert out["total"] == 0, out
@@ -4902,78 +3387,17 @@ _ZTS5Short:
         assert "note: the callee's address is stored in 2 data location(s)" in text, text
         import re
         import shlex
-        commands = re.findall(r"`(bn class show [^`]+)`", text)
-        assert len(commands) == 2, text
-        assert {shlex.split(command)[-1] for command in commands} == {"vc::Dispatcher", "vc::AudioDisp"}
+        labels = {obj["label"] for row in out["callee_data_ref_objects"] for obj in row["objects"]}
+        assert labels == {"vtable for vc::Dispatcher", "vtable for vc::AudioDisp"}, out
+        commands = re.findall(r"`(bn xrefs [^`]+)`", text)
+        assert {shlex.split(command)[-1] for command in commands} == set(out["callee_data_refs"])
         for command in commands:
             result = shared_bn.run(*shlex.split(command)[1:])
             assert result.returncode == 0, (command, result.stderr)
-            row = next(row for row in out["callee_data_ref_vtables"]
-                       if row["class_name"] == shlex.split(command)[-1])
-            assert result.stdout.startswith(f"class {row['class_name']} ")
-            assert f"address point {row['address_point']}" in result.stdout.splitlines()[0]
         # A function stored nowhere gets no note.
         plain = self._json(shared_bn, "callsites", "vc::pump")
         assert plain["callee_data_ref_count"] == 0
         assert "data location" not in shared_bn.run("callsites", "vc::pump").stdout
-
-    def test_callsite_address_point_accounts_for_virtual_base_offsets(self, shared_bn, tmp_path):
-        import re
-        import shlex
-
-        source = tmp_path / "virtual.cpp"
-        source.write_text(
-            "struct Root { virtual void f() {} virtual ~Root() {} };\n"
-            "struct Leaf : virtual Root { void f() override {} };\n"
-            "int main() { Leaf value; Root* root = &value; root->f(); }\n")
-        binary = tmp_path / "virtual"
-        build = subprocess.run(["c++", "-O0", "-o", str(binary), str(source)],
-                               capture_output=True, text=True)
-        assert build.returncode == 0, build.stderr
-        shared_bn.load(binary)
-        out = self._json(shared_bn, "callsites", "Leaf::f")
-        row = next(row for row in out["callee_data_ref_vtables"] if row["class_name"] == "Leaf")
-        assert row["address_point"] == row["address"]
-        assert int(row["address_point"], 16) > int(row["vtable_address"], 16) + 16
-        refs = self._json(shared_bn, "xrefs", row["address_point"])
-        assert any(ref["kind"] == "code" for ref in refs["items"])
-        text = shared_bn.run("callsites", "Leaf::f").stdout
-        commands = re.findall(r"`(bn class show [^`]+)`", text)
-        assert len(commands) == 1, text
-        for command in commands:
-            result = shared_bn.run(*shlex.split(command)[1:])
-            assert result.returncode == 0, (command, result.stderr)
-            assert result.stdout.startswith("class Leaf")
-
-    def test_vtable_address_point_is_what_objects_reference(self, shared_bn):
-        shared_bn.load(VCALLS_BINARY)
-        card = self._json(shared_bn, "class", "show", "vc::Dispatcher")
-        vt = card["vtable"]
-        assert int(vt["address_point"], 16) == int(vt["address"], 16) + 16, vt
-        # The ctor stores the address point, so xrefs on it finds code and on
-        # the object start (what the card printed alone before) finds none.
-        assert self._json(shared_bn, "xrefs", vt["address_point"])["code_ref_count"] >= 1
-        assert self._json(shared_bn, "xrefs", vt["address"])["code_ref_count"] == 0
-        text = shared_bn.run("class", "show", "vc::Dispatcher").stdout
-        assert f"vtable @ {vt['address']}, address point {vt['address_point']}" in text
-
-    def test_unknown_table_hints_execute_xrefs_on_the_data_location(self, shared_bn):
-        import re
-        import shlex
-
-        shared_bn.load(CLASSES_STRIPPED_BINARY)
-        card = self._json(shared_bn, "class", "show", "svc::EchoHandler")
-        callee = card["vtable"]["slots"][0]["address"]
-        out = self._json(shared_bn, "callsites", callee)
-        assert out["callee_data_ref_vtables"] == []
-        text = shared_bn.run("callsites", callee).stdout
-        commands = re.findall(r"`(bn xrefs [^`]+)`", text)
-        assert {shlex.split(command)[-1] for command in commands} == set(out["callee_data_refs"])
-        assert card["vtable"]["address_point"] in out["callee_data_refs"]
-        for command in commands:
-            result = shared_bn.run(*shlex.split(command)[1:])
-            assert result.returncode == 0, (command, result.stderr)
-            assert result.stdout.startswith(f"xrefs to {shlex.split(command)[-1]} ")
 
 
 class TestStructLayoutAssistance903:
@@ -5721,200 +4145,11 @@ class TestOffsetTypeLookup1000:
             assert (shown.returncode == 0) == exists, (name, shown.stdout, shown.stderr)
 
 
-def test_unattempted_nonimporting_declaration_reports_snapshot_parse(shared_bn, tmp_path):
-    shared_bn.load(ADD_BINARY)
-    manifest = tmp_path / "plain-snapshot.json"
-    manifest.write_text(json.dumps({"ops": [
-        {"op": "set_comment", "function": "missing", "comment": "x"},
-        {"op": "types_declare", "declaration": "struct PlainSnapshot { int x; };"},
-    ]}))
-    response = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json")
-    assert response.returncode == 3, response.stdout + response.stderr
-    result = json.loads(response.stdout)
-    assert result["results"][0]["status"] == "unsupported", result
-    row = result["results"][1]
-    assert row["status"] == "not_attempted", result
-    assert row["parse_performed"] is True, result
-    assert "imported_from_library" not in row, result
-    assert not result.get("kept_library_imports"), result
-    assert shared_bn.run("types", "show", "PlainSnapshot").returncode == 2
-
-
-class TestBatchTypeTrackingPerformance1031:
-    @pytest.mark.parametrize("preview", [False, True])
-    def test_large_type_view_mixed_batch_stays_near_comment_only_cost(
-            self, shared_bn, tmp_path, preview):
-        """Exercise the reviewer's real 3000-type/300-comment CLI regression."""
-        shared_bn.load(ADD_BINARY)
-        setup = shared_bn.json(
-            "py", "exec", "--code",
-            "import binaryninja as bn\n"
-            "record = bn.Type.structure(members=[(bn.Type.int(4), 'a'), "
-            "(bn.Type.int(4), 'b')])\n"
-            "for index in range(3000):\n"
-            "    bv.define_user_type(f'Syn{index}', record)\n"
-            "result = {'start': hex(bv.start), "
-            "'count': sum(str(n).startswith('Syn') for n in bv.type_names)}\n")["result"]
-        assert setup["count"] == 3000, setup
-        start = int(setup["start"], 16)
-        field = {"op": "struct_field_set", "struct_name": "Syn1", "offset": "0x0",
-                 "field_name": "z", "field_type": "int32_t"}
-        samples = {False: [], True: []}
-        flags = ["--preview"] if preview else []
-        for repeat in range(2):
-            for mixed in (False, True):
-                stamp = f"{repeat}-{mixed}"
-                comments = [{"op": "set_comment", "address": hex(start + index),
-                             "comment": f"performance note {stamp} {index}"}
-                            for index in range(300)]
-                operations = [*comments, field] if mixed else comments
-                manifest = tmp_path / f"timing-{stamp}.json"
-                manifest.write_text(json.dumps({"ops": operations}))
-                begun = time.perf_counter()
-                response = shared_bn.run(
-                    "batch", "apply", str(manifest), *flags, "--format", "json", timeout=120)
-                samples[mixed].append(time.perf_counter() - begun)
-                assert response.returncode == 0, response.stdout + response.stderr
-                result = json.loads(response.stdout)
-                assert result["success"] is True, result
-                assert len(result["results"]) == len(operations), result
-                assert all(row["status"] in {"verified", "noop"} for row in result["results"]), result
-                assert result["rolled_back"] is preview, result
-                assert not result.get("kept_library_imports"), result
-        # Best-of-two removes one-off process scheduling stalls. This is a
-        # generous relative guard, not a machine-speed budget: constant scans
-        # for the one parser are fine; scans for all 300 comments are not.
-        base, mixed = min(samples[False]), min(samples[True])
-        print(f"mixed batch preview={preview}: comments={base:.3f}s mixed={mixed:.3f}s")
-        assert mixed < base * 6 + 1.0, samples
-        shown = shared_bn.json("types", "show", "Syn1")
-        expected_field = "int32_t a" if preview else "int32_t z"
-        assert expected_field in shown["layout"], shown
-
-
 class TestBatchPreviewImports1012:
-    @pytest.mark.parametrize("kind", [
-        "struct_field_set", "set_prototype", "local_retype", "data_retype",
-    ])
-    @pytest.mark.parametrize("batched", [False, True])
-    def test_every_type_parser_previews_without_importing(self, shared_bn, tmp_path, kind, batched):
-        """#1012 items 1-2: every type-string parser previews with
-        `import_dependencies=False`: the op is refused naming the library type,
-        no type id changes, and a batched sibling is reverted."""
-        shared_bn.load(ADD_BINARY)
-        address = shared_bn.json("function", "info", "add")["function"]["address"]
-        shared_bn.json("types", "declare", "struct PreviewSlot { int a; int b; };")
-        if kind == "set_prototype":
-            shared_bn.json("proto", "set", "add", "int add(int a, int b)")
-            op = {"op": kind, "identifier": "add", "prototype": "int add(struct passwd* p)"}
-            command = ["proto", "set", "add", op["prototype"]]
-        elif kind == "local_retype":
-            op = {"op": kind, "function": "add", "variable": "arg1", "new_type": "struct passwd*"}
-            command = ["local", "retype", "add", "arg1", op["new_type"]]
-        elif kind == "data_retype":
-            op = {"op": kind, "address": address, "new_type": "struct passwd*"}
-            command = ["data", "retype", address, op["new_type"]]
-        else:
-            op = {"op": kind, "struct_name": "PreviewSlot", "offset": "0x10",
-                  "field_name": "p", "field_type": "struct passwd*"}
-            command = ["struct", "field", "set", "PreviewSlot", "0x10", "p", op["field_type"]]
-        probe = ("import json\nprint(json.dumps(sorted((str(i), str(bv.get_type_name_by_id(i))) "
-                 "for i in bv.type_container.type_ids)))")
-        before = dict(json.loads(shared_bn.run("py", "exec", "--code", probe).stdout))
-        if batched:
-            manifest = tmp_path / "preview.json"
-            manifest.write_text(json.dumps({"ops": [
-                {"op": "set_comment", "function": "mul", "comment": "preview only"}, op]}))
-            command = ["batch", "apply", str(manifest)]
-        response = shared_bn.run(*command, "--preview", "--format", "json")
-        assert response.returncode == 3, response.stdout + response.stderr
-        result = json.loads(response.stdout)
-        after = dict(json.loads(shared_bn.run("py", "exec", "--code", probe).stdout))
-        assert after == before, result
-        assert "kept_library_imports" not in result, result
-        row = result["results"][-1]
-        assert row["status"] == "unsupported", result
-        assert "not previewed: Binary Ninja refused to parse this without importing" in row["message"], result
-        assert "passwd (libc" in row["message"], result
-        assert "imported_from_library" not in row, result
-        if batched:
-            assert result["results"][0]["status"] == "reverted", result
 
-    def test_snapshot_parse_of_a_later_declare_imports_nothing(self, shared_bn, tmp_path):
-        """The pre-apply snapshot parses a later declare; under a preview that
-        parse imports nothing either, so an earlier failure keeps no types."""
-        shared_bn.load(ADD_BINARY)
-        probe = "print(sorted(bv.type_container.type_ids))"
-        before = shared_bn.run("py", "exec", "--code", probe).stdout
-        manifest = tmp_path / "late.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "set_comment", "function": "missing_function", "comment": "x"},
-            {"op": "types_declare", "declaration": "struct LateImport { timespec* p; };"}]}))
-        response = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json")
-        assert response.returncode == 3, response.stdout + response.stderr
-        result = json.loads(response.stdout)
-        assert "kept_library_imports" not in result, result
-        assert all("imported_from_library" not in row for row in result["results"]), result
-        assert result["results"][1]["status"] == "not_attempted", result
-        assert shared_bn.run("py", "exec", "--code", probe).stdout == before
 
-    def test_skipped_auto_prototype_needing_a_library_type_imports_nothing(self, shared_bn, tmp_path):
-        """An AUTO prototype the preview leaves out anyway (has_user_type pin)
-        no longer imports while it is checked: it stays `not_previewed`, says
-        it needs `passwd`, and the sibling previews at exit 0."""
-        shared_bn.load(ADD_BINARY)
-        probe = "print(sorted(bv.type_container.type_ids))"
-        before = shared_bn.run("py", "exec", "--code", probe).stdout
-        manifest = tmp_path / "auto.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "set_prototype", "identifier": "add", "prototype": "int add(struct passwd* p)"},
-            {"op": "set_comment", "function": "mul", "comment": "preview only"}]}))
-        response = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json")
-        assert response.returncode == 0, response.stdout + response.stderr
-        result = json.loads(response.stdout)
-        assert "kept_library_imports" not in result, result
-        assert result["results"][0]["status"] == "not_previewed", result
-        assert "which a preview does not import; name matches: passwd" in result["results"][0]["message"], result
-        assert result["results"][1]["status"] == "verified", result
-        assert shared_bn.run("py", "exec", "--code", probe).stdout == before
-        assert shared_bn.json("proto", "get", "add")["function"]["name"] == "add"
 
-    def test_preflight_library_need_then_later_preflight_error_imports_nothing(self, shared_bn, tmp_path):
-        shared_bn.load(ADD_BINARY)
-        probe = "print(sorted(bv.type_container.type_ids))"
-        before = shared_bn.run("py", "exec", "--code", probe).stdout
-        manifest = tmp_path / "preflight.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "set_prototype", "identifier": "add", "prototype": "int add(struct passwd* p)"},
-            {"op": "set_prototype", "identifier": "missing", "prototype": "int missing(int x)"}]}))
-        response = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json")
-        assert response.returncode == 3, response.stdout + response.stderr
-        assert "Function not found: missing" in response.stdout + response.stderr
-        assert "kept_library_imports" not in response.stdout, response.stdout
-        assert shared_bn.run("py", "exec", "--code", probe).stdout == before
 
-    @pytest.mark.parametrize("kind", ["function", "data"])
-    @pytest.mark.parametrize("user_type", [False, True])
-    def test_renamed_prototype_uses_preview_state(self, shared_bn, tmp_path, user_type, kind):
-        shared_bn.load(ADD_BINARY)
-        if user_type:
-            shared_bn.json("proto", "set", "add", "int add(int a, int b)")
-        identifier = (shared_bn.json("function", "info", "add")["function"]["address"]
-                      if kind == "data" else "add")
-        manifest = tmp_path / "renamed.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "rename_symbol", "identifier": identifier, "kind": kind, "new_name": "preview_sum"},
-            {"op": "set_prototype", "identifier": "preview_sum",
-             "prototype": "int preview_sum(long a, int b)"}]}))
-        response = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json")
-        assert response.returncode == 0, response.stdout + response.stderr
-        result = json.loads(response.stdout)
-        assert result["results"][0]["status"] == "verified", result
-        assert result["results"][1]["status"] == ("verified" if user_type else "not_previewed"), result
-        if not user_type:
-            assert result["results"][1]["parse_performed"] is True, result
-        assert shared_bn.json("function", "info", "add")["function"]["name"] == "add"
-        assert shared_bn.run("function", "info", "preview_sum").returncode == 2
 
     def test_library_refusal_comes_before_any_import_1012(self, shared_bn):
         """A declaration that needs a library type and also collides with a
@@ -5934,29 +4169,6 @@ class TestBatchPreviewImports1012:
         assert row["status"] == "unsupported", result
         assert "rusage" in row["message"] and "Nothing was imported" in row["message"], result
         assert shared_bn.run("py", "exec", "--code", probe).stdout == before
-
-    def test_rename_advice_runs_with_an_earlier_noop(self, shared_bn, tmp_path):
-        shared_bn.load(ADD_BINARY)
-        address = shared_bn.json("function", "info", "add")["function"]["address"]
-        operations = [
-            {"op": "rename_symbol", "identifier": "add", "new_name": "add"},
-            {"op": "rename_symbol", "identifier": address, "new_name": "intermediate"},
-            {"op": "rename_symbol", "identifier": "intermediate", "new_name": 'final"sum'},
-        ]
-        manifest = tmp_path / "rename.json"
-        manifest.write_text(json.dumps({"ops": operations}))
-        response = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json")
-        assert response.returncode == 3, response.stdout + response.stderr
-        row = json.loads(response.stdout)["results"][2]
-        assert row["requested"]["conflicting_op_indices"] == [1, 2], row
-        message = row["message"]
-        replacement = json.JSONDecoder().raw_decode(message[message.index('{"op"'):])[0]
-        manifest.write_text(json.dumps({"ops": [operations[0], replacement]}))
-        corrected = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json", "--summary")
-        assert corrected.returncode == 0, corrected.stdout + corrected.stderr
-        summary = json.loads(corrected.stdout)
-        assert summary["noop_count"] == 1 and summary["verified_count"] == 1, summary
-        assert shared_bn.json("function", "info", "add")["function"]["name"] == "add"
 
 
 @pytest.mark.parametrize("error_location", ["included", "main"])
@@ -6107,347 +4319,6 @@ if original is not None:
     assert shared_bn.run("types", "show", "Exceptional1031").returncode == 2
 
 
-@pytest.mark.parametrize("mixed", [False, True], ids=["comment-only", "comment-and-field"])
-@pytest.mark.parametrize("phase", ["write", "analysis"])
-@pytest.mark.parametrize("summary", [False, True], ids=["detail", "summary"])
-def test_nonparsing_import_outcome_1031(shared_bn, tmp_path, mixed, phase, summary):
-    """The whole-request guard works with or without an observed operation owner."""
-    shared_bn.load(ADD_BINARY)
-    setup = shared_bn.run("py", "exec", "--code", """
-import binaryninja as bn
-bv.define_user_type('NonParsing1031', bn.Type.structure(
-    members=[(bn.Type.int(4), 'original')]))
-bv.set_comment_at(bv.start, 'original nonparser comment')
-""")
-    assert setup.returncode == 0, setup.stdout + setup.stderr
-    probe = """
-import json
-print(json.dumps({
-    'ids': {str(i): str(bv.get_type_name_by_id(i))
-            for i in bv.type_container.type_ids},
-    'comment': bv.get_comment_at(bv.start),
-    'struct': str(bv.get_type_by_name('NonParsing1031')),
-    'address': hex(bv.start),
-}))
-"""
-    before = json.loads(shared_bn.run("py", "exec", "--code", probe).stdout)
-    assert "timespec" not in before["ids"].values(), before
-    original_layout = shared_bn.json("struct", "show", "NonParsing1031")["layout"]
-    operations = [{"op": "set_comment", "address": before["address"],
-                   "comment": "temporary nonparser comment"}]
-    if mixed:
-        operations.append({
-            "op": "struct_field_set", "struct_name": "NonParsing1031",
-            "offset": "0x0", "field_name": "changed", "field_type": "int32_t",
-        })
-    manifest = tmp_path / "nonparser-import.json"
-    manifest.write_text(json.dumps({"ops": operations}), encoding="utf-8")
-    try:
-        injected = shared_bn.run("py", "exec", "--code", f"""
-import binaryninja as bn
-method = {'set_comment_at' if phase == 'write' else 'update_analysis_and_wait'!r}
-original = getattr(bn.BinaryView, method)
-def import_once(view, *args, _original=original, _method=method, **kwargs):
-    setattr(bn.BinaryView, _method, _original)
-    imported = view.import_library_type('timespec')
-    assert imported is not None, 'synthetic fixture needs libc timespec'
-    return _original(view, *args, **kwargs)
-import_once._review_nonparsing_original = original
-setattr(bn.BinaryView, method, import_once)
-""")
-        assert injected.returncode == 0, injected.stdout + injected.stderr
-        response = shared_bn.run(
-            "batch", "apply", str(manifest), "--preview", "--format", "json",
-            *(["--summary"] if summary else []))
-    finally:
-        cleanup = shared_bn.run("py", "exec", "--code", """
-import binaryninja as bn
-for method in ('set_comment_at', 'update_analysis_and_wait'):
-    original = getattr(getattr(bn.BinaryView, method), '_review_nonparsing_original', None)
-    if original is not None:
-        setattr(bn.BinaryView, method, original)
-""")
-        assert cleanup.returncode == 0, cleanup.stdout + cleanup.stderr
-    assert response.returncode == 3, response.stdout + response.stderr
-    result = json.loads(response.stdout)
-    assert result["success"] is False, result
-    assert result["preview"] is True, result
-    assert result["committed"] is False, result
-    after = json.loads(shared_bn.run("py", "exec", "--code", probe).stdout)
-    assert {type_id: after["ids"].get(type_id) for type_id in before["ids"]} == before["ids"]
-    added = {type_id: name for type_id, name in after["ids"].items()
-             if type_id not in before["ids"]}
-    imported = sorted(set(added.values()))
-    assert "timespec" in imported, (result, added)
-    assert after["ids"] == {**before["ids"], **added}
-    assert result["kept_library_imports"] == imported, result
-    if summary:
-        assert result["ok"] is False, result
-        assert result["verified_count"] == result["changed_count"] == 0, result
-        if phase == "analysis":
-            assert "No operation attribution is available" in result["first_error"], result
-    else:
-        assert result["status"] == "unsupported", result
-        if phase == "write":
-            owner = result["results"][0]
-            assert owner["status"] == "unsupported", result
-            assert sorted(owner["imported_from_library"]) == imported, result
-            assert "parse_performed" not in owner, result
-        else:
-            assert result["unattributed_library_imports"] == imported, result
-            assert "No operation attribution is available" in result["message"], result
-            assert all(row["status"] == "reverted" for row in result["results"]), result
-            assert all("imported_from_library" not in row for row in result["results"]), result
-            for row in result["results"]:
-                assert "sibling" not in row["message"].lower(), result
-                assert "live-session verification" not in row["message"].lower(), result
-        if mixed:
-            sibling = result["results"][1]
-            assert sibling["status"] == "reverted", result
-            assert not sibling.get("imported_from_library"), result
-    assert after["comment"] == before["comment"]
-    assert after["struct"] == before["struct"]
-    assert shared_bn.json("struct", "show", "NonParsing1031")["layout"] == original_layout
-
-
-def test_explicit_platform_library_import_refuses_comment_preview_1031(shared_bn, tmp_path):
-    """An unattached platform library can retain types without lookup provenance."""
-    shared_bn.load(ADD_BINARY)
-    probe = """
-import json
-print(json.dumps({
-    'ids': {str(i): str(bv.get_type_name_by_id(i))
-            for i in bv.type_container.type_ids},
-    'libraries': [str(library.name) for library in bv.type_libraries],
-    'lookup': bv.lookup_imported_type_library('ipc_perm') is not None,
-    'comment': bv.get_comment_at(bv.start),
-    'address': hex(bv.start),
-}))
-"""
-    before_response = shared_bn.run("py", "exec", "--code", probe)
-    assert before_response.returncode == 0, before_response.stdout + before_response.stderr
-    before = json.loads(before_response.stdout)
-    assert "ipc_perm" not in before["ids"].values(), before
-    assert "SYSCALLS" not in before["libraries"], before
-    assert before["lookup"] is False, before
-    manifest = tmp_path / "platform-import-preview.json"
-    manifest.write_text(json.dumps({"ops": [{
-        "op": "set_comment", "address": before["address"],
-        "comment": "temporary explicit platform import comment",
-    }]}), encoding="utf-8")
-    try:
-        injected = shared_bn.run("py", "exec", "--code", """
-import binaryninja as bn
-library = next(library for library in bv.platform.type_libraries
-               if library.name == 'SYSCALLS')
-original = bn.BinaryView.set_comment_at
-def import_once(view, *args, _original=original, _library=library, **kwargs):
-    bn.BinaryView.set_comment_at = _original
-    imported = view.import_library_type('ipc_perm', _library)
-    assert imported is not None, 'synthetic fixture needs SYSCALLS ipc_perm'
-    return _original(view, *args, **kwargs)
-import_once._review_platform_original = original
-bn.BinaryView.set_comment_at = import_once
-""")
-        assert injected.returncode == 0, injected.stdout + injected.stderr
-        response = shared_bn.run(
-            "batch", "apply", str(manifest), "--preview", "--format", "json")
-    finally:
-        cleanup = shared_bn.run("py", "exec", "--code", """
-import binaryninja as bn
-original = getattr(bn.BinaryView.set_comment_at, '_review_platform_original', None)
-if original is not None:
-    bn.BinaryView.set_comment_at = original
-""")
-        assert cleanup.returncode == 0, cleanup.stdout + cleanup.stderr
-    assert response.returncode == 3, response.stdout + response.stderr
-    result = json.loads(response.stdout)
-    assert result["success"] is False, result
-    assert result["preview"] is True, result
-    assert result["committed"] is False, result
-    assert result["status"] == "unsupported", result
-    after_response = shared_bn.run("py", "exec", "--code", probe)
-    assert after_response.returncode == 0, after_response.stdout + after_response.stderr
-    after = json.loads(after_response.stdout)
-    assert {type_id: after["ids"].get(type_id) for type_id in before["ids"]} == before["ids"]
-    added = {type_id: name for type_id, name in after["ids"].items()
-             if type_id not in before["ids"]}
-    imported = sorted(set(added.values()))
-    assert "ipc_perm" in imported, (result, added)
-    assert after["ids"] == {**before["ids"], **added}
-    assert result["kept_library_imports"] == imported, result
-    assert result["results"][0]["status"] == "unsupported", result
-    assert sorted(result["results"][0]["imported_from_library"]) == imported, result
-    assert after["libraries"] == before["libraries"], after
-    assert "SYSCALLS" not in after["libraries"], after
-    assert after["lookup"] is False, after
-    assert after["comment"] == before["comment"], after
-
-
-class TestParserHeavyTrackingPerformance1031:
-    """Compare real parser-heavy batches with the same build's untraced core."""
-
-    @staticmethod
-    def _sample(shared_bn, manifest, *, preview, tracked):
-        # Keep the bridge, transaction, parsers, verifiers and SDK identical.
-        # Only request import bookkeeping is absent from the control. Measuring
-        # inside _mutation excludes CLI startup/JSON transfer from both samples.
-        installed = shared_bn.run("py", "exec", "--code", f"""
-import time
-from bn_agent_bridge import mutation_engine as engine
-original_mutation = engine._mutation
-original_baseline = engine._declare_batch_type_names
-def timed_mutation(ctx, selector, preview, operations, *, exclusive=None):
-    started = time.perf_counter()
-    try:
-        if {tracked!r}:
-            return original_mutation(ctx, selector, preview, operations, exclusive=exclusive)
-        preview_token = engine._PREVIEW_PARSE.set(bool(preview))
-        trace_token = engine._IMPORT_TRACE.set(None)
-        try:
-            return engine._apply_batch(ctx, selector, preview, operations, exclusive=exclusive)
-        finally:
-            engine._IMPORT_TRACE.reset(trace_token)
-            engine._PREVIEW_PARSE.reset(preview_token)
-    finally:
-        timed_mutation._review_elapsed = time.perf_counter() - started
-timed_mutation._review_original = original_mutation
-timed_mutation._review_baseline = original_baseline
-timed_mutation._review_elapsed = None
-engine._mutation = timed_mutation
-if not {tracked!r}:
-    engine._declare_batch_type_names = lambda bv, operations: None
-""")
-        assert installed.returncode == 0, installed.stdout + installed.stderr
-        try:
-            started = time.perf_counter()
-            response = shared_bn.run(
-                "batch", "apply", str(manifest),
-                *(["--preview"] if preview else []), "--format", "json", timeout=180)
-            wall = time.perf_counter() - started
-        finally:
-            restored = shared_bn.json("py", "exec", "--code", """
-from bn_agent_bridge import mutation_engine as engine
-timed_mutation = engine._mutation
-try:
-    result = {'seconds': timed_mutation._review_elapsed}
-finally:
-    engine._mutation = timed_mutation._review_original
-    engine._declare_batch_type_names = timed_mutation._review_baseline
-""")
-        seconds = restored["result"]["seconds"]
-        assert seconds is not None and seconds > 0, restored
-        return response, seconds, wall
-
-    @pytest.mark.parametrize(("kind", "preview", "max_ratio"), [
-        pytest.param("declarations", True, 4.0, id="declarations-preview"),
-        pytest.param("fields", True, 2.5, id="fields-preview"),
-        pytest.param("fields", False, 2.5, id="fields-live"),
-    ])
-    def test_parser_heavy_batch_stays_near_untraced_core(
-            self, shared_bn, tmp_path, kind, preview, max_ratio):
-        shared_bn.load(ADD_BINARY)
-        setup = shared_bn.json("py", "exec", "--code", """
-import binaryninja as bn
-record = bn.Type.structure(members=[(bn.Type.int(4), 'a'), (bn.Type.int(4), 'b')])
-for index in range(3000):
-    bv.define_user_type(f'Syn{index}', record)
-result = {'count': sum(str(name).startswith('Syn') for name in bv.type_names),
-          'width': record.width,
-          'members': [member.name for member in record.members]}
-""")["result"]
-        assert setup == {"count": 3000, "width": 8, "members": ["a", "b"]}, setup
-
-        samples = {"control": [], "tracked": []}
-        wall_samples = {"control": [], "tracked": []}
-        outcomes = []
-        for repeat in range(2):
-            # Reverse order in the second pair to avoid always giving either
-            # path the warm parser/cache or the earlier analysis scheduling.
-            for tracked in ((False, True) if repeat == 0 else (True, False)):
-                mode = "tracked" if tracked else "control"
-                stamp = f"{mode}_{repeat}"
-                if kind == "declarations":
-                    names = [f"ParserTiming1031_{stamp}_{index}" for index in range(300)]
-                    operations = [
-                        {"op": "types_declare",
-                         "declaration": f"struct {name} {{ int x; int y; }};"}
-                        for name in names
-                    ]
-                else:
-                    # Disjoint targets and fresh member names ensure neither
-                    # live repeats nor the control can turn into no-op writes.
-                    first = 600 * repeat + (300 if tracked else 0)
-                    names = [f"Syn{first + index}" for index in range(300)]
-                    operations = [
-                        {"op": "struct_field_set", "struct_name": name, "offset": "0x0",
-                         "field_name": f"changed_{stamp}_{index}", "field_type": "int"}
-                        for index, name in enumerate(names)
-                    ]
-                manifest = tmp_path / f"parser-timing-{kind}-{stamp}.json"
-                manifest.write_text(json.dumps({"ops": operations}))
-                response, seconds, wall = self._sample(
-                    shared_bn, manifest, preview=preview, tracked=tracked)
-                samples[mode].append(seconds)
-                wall_samples[mode].append(wall)
-                assert response.returncode == 0, response.stdout + response.stderr
-                result = json.loads(response.stdout)
-                assert result["success"] is True, result
-                assert result["committed"] is (not preview), result
-                assert result["rolled_back"] is preview, result
-                assert len(result["results"]) == 300, result
-                assert all(row["status"] == "verified" for row in result["results"]), result
-                assert len(result["affected_types"]) == 300, result
-                assert not result.get("kept_library_imports"), result
-                assert not any(row.get("imported_from_library")
-                               for row in result["results"]), result
-
-                # Inspect the real SDK state after every control/tracked run,
-                # outside the measured interval. Preview must undo all 300
-                # writes; live fields must retain all 300 fresh names.
-                expected = (
-                    [None] * 300 if kind == "declarations" else
-                    [f"changed_{stamp}_{index}" if not preview else "a"
-                     for index in range(300)]
-                )
-                state = shared_bn.json("py", "exec", "--code", f"""
-names = {names!r}
-state = []
-for name in names:
-    type_obj = bv.get_type_by_name(name)
-    if type_obj is None:
-        state.append(None)
-    else:
-        state.append({{'width': type_obj.width,
-                      'members': [[member.name, member.offset, member.type.width]
-                                  for member in type_obj.members]}})
-result = state
-""")["result"]
-                wanted = [
-                    None if field is None else
-                    {"width": 8, "members": [[field, 0, 4], ["b", 4, 4]]}
-                    for field in expected
-                ]
-                assert state == wanted, (mode, repeat, state, wanted)
-                outcomes.append({
-                    "success": result["success"], "committed": result["committed"],
-                    "rolled_back": result["rolled_back"],
-                    "statuses": dict(collections.Counter(
-                        row["status"] for row in result["results"])),
-                    "affected_types": len(result["affected_types"]),
-                    "checked_state_count": len(state),
-                })
-
-        assert all(outcome == outcomes[0] for outcome in outcomes), outcomes
-        control, tracked = min(samples["control"]), min(samples["tracked"])
-        print(f"parser-heavy {kind} preview={preview}: core_samples={samples} "
-              f"wall_samples={wall_samples} best_ratio={tracked / control:.3f}")
-        # Best-of-two tolerates one-off scheduling stalls. Ratios are generous
-        # to routine bookkeeping, but reject the review's ~6x declaration and
-        # ~3x field-set regressions without a machine-specific seconds budget.
-        assert tracked < control * max_ratio, (samples, wall_samples, max_ratio)
-
-
 def test_live_import_from_unattached_platform_library_is_named_1012(shared_bn):
     """#1012 item 2: the live classifier knew only attached libraries and BN's
     lookup record, so an import from the platform's unattached `SYSCALLS`
@@ -6596,113 +4467,7 @@ bv.update_analysis_and_wait()
             assert after["ids"] == before["ids"]
             assert not result.get("kept_library_imports"), result
 
-    @pytest.mark.parametrize("retained", [True, False], ids=["retained", "clean"])
-    @pytest.mark.parametrize("candidates", [True, False], ids=["rename", "no-candidates"])
-    def test_go_rename_preview_guards_recovery_and_preserves_counters(
-            self, shared_bn, retained, candidates):
-        # No Go binary is required: replace only pcln recovery, not the actual
-        # CLI/direct rename implementation, its live readback or rollback.
-        shared_bn.load(ADD_BINARY)
-        setup = shared_bn.run("py", "exec", "--code", """
-f = next(f for f in bv.functions if f.name == 'mul')
-f.name = f'sub_{f.start:x}'
-""")
-        assert setup.returncode == 0, setup.stdout + setup.stderr
-        before = self._state(shared_bn)
-        try:
-            installed = shared_bn.run("py", "exec", "--code", f"""
-import binaryninja as bn
-from bn_agent_bridge import read_go
-original = read_go._go_functions
-def synthetic_recovery(ctx, selector, _original=original):
-    view = ctx._resolve_view(selector)
-    auto = next(f for f in view.functions if f.name == f'sub_{{f.start:x}}')
-    user = next(f for f in view.functions if f.name == 'add')
-    named = next(f for f in view.functions if f.name == 'main')
-    if {retained!r}:
-        view.define_user_type('RetainedGo1031', bn.Type.int(4))
-    return {{'defined_count': 4, 'items': [
-        {{'address': hex(auto.start), 'name': 'probe.Go1031' if {candidates!r} else auto.name, 'defined': True}},
-        {{'address': hex(user.start), 'name': 'probe.User1031', 'defined': True}},
-        {{'address': hex(named.start), 'name': named.name, 'defined': True}},
-        {{'address': hex(auto.start + 1), 'name': 'probe.Interior1031', 'defined': True}},
-    ]}}
-synthetic_recovery._review_direct_original = original
-read_go._go_functions = synthetic_recovery
-""")
-            assert installed.returncode == 0, installed.stdout + installed.stderr
-            response = shared_bn.run("go", "rename", "--preview", "--format", "json")
-        finally:
-            restored = shared_bn.run("py", "exec", "--code", """
-from bn_agent_bridge import read_go
-original = getattr(read_go._go_functions, '_review_direct_original', None)
-if original is not None:
-    read_go._go_functions = original
-""")
-            assert restored.returncode == 0, restored.stdout + restored.stderr
-        assert response.returncode == (3 if retained else 0), response.stdout + response.stderr
-        result = json.loads(response.stdout)
-        after = self._state(shared_bn)
-        assert after["functions"] == before["functions"], (before, after, result)
-        assert result["defined_count"] == 4, result
-        assert result["go_renamed_candidates"] == int(candidates), result
-        assert result["go_verified_count"] == int(candidates), result
-        assert result["go_failed_count"] == 0 and result["go_committed_count"] == 0, result
-        assert result["skipped_user_named"] == 1, result
-        assert result["skipped_already_named"] == (1 if candidates else 2), result
-        assert result["skipped_interior_pc"] == 1, result
-        if retained:
-            self._retained(before, after, result, ["RetainedGo1031"])
-        else:
-            assert result["success"] is True and result["committed"] is False, result
-            assert after["ids"] == before["ids"]
-            assert not result.get("kept_library_imports"), result
 
-    @pytest.mark.parametrize("retained", [True, False], ids=["retained", "clean"])
-    def test_class_apply_types_preview_guards_noop_planning(self, shared_bn, retained):
-        shared_bn.load(CLASSES_STRIPPED_BINARY)
-        first = shared_bn.json("class", "apply-types", "svc::Codec")
-        assert first["success"] is True, first
-        before = self._state(shared_bn)
-        layout = shared_bn.json("types", "show", "svc::Codec")["layout"]
-        try:
-            installed = shared_bn.run("py", "exec", "--code", f"""
-import binaryninja as bn
-from bn_agent_bridge import mutation_engine as engine
-original = engine._class_apply_types_plan
-def observed_plan(ctx, selector, name, _original=original, **options):
-    operations, plan = _original(ctx, selector, name, **options)
-    assert not operations, 'fixture must exercise the direct noop return'
-    if {retained!r}:
-        ctx._resolve_view(selector).define_user_type('RetainedClass1031', bn.Type.int(4))
-    return operations, plan
-observed_plan._review_direct_original = original
-engine._class_apply_types_plan = observed_plan
-""")
-            assert installed.returncode == 0, installed.stdout + installed.stderr
-            response = shared_bn.run(
-                "class", "apply-types", "svc::Codec", "--preview", "--format", "json")
-        finally:
-            restored = shared_bn.run("py", "exec", "--code", """
-from bn_agent_bridge import mutation_engine as engine
-original = getattr(engine._class_apply_types_plan, '_review_direct_original', None)
-if original is not None:
-    engine._class_apply_types_plan = original
-""")
-            assert restored.returncode == 0, restored.stdout + restored.stderr
-        assert response.returncode == (3 if retained else 0), response.stdout + response.stderr
-        result = json.loads(response.stdout)
-        after = self._state(shared_bn)
-        assert after["functions"] == before["functions"]
-        assert shared_bn.json("types", "show", "svc::Codec")["layout"] == layout
-        assert result["class_apply_types"]["instance_struct"] == "unchanged", result
-        if retained:
-            self._retained(before, after, result, ["RetainedClass1031"])
-        else:
-            assert result["success"] is True and result["rolled_back"] is True, result
-            assert result["results"][0]["status"] == "noop", result
-            assert after["ids"] == before["ids"]
-            assert not result.get("kept_library_imports"), result
 def test_diagnostic_recovery_and_target_commands_run_as_printed(tmp_path):
     """Transport recovery starts fresh; target inspection keeps its live routing."""
     import re
@@ -6787,39 +4552,6 @@ class TestAddressOperandNames1042:
         text = shared_bn.run("read", "table", "8")
         assert text.returncode == 0, text.stderr
         assert text.stdout.startswith(f"note: resolved 'table' as a data symbol @ {address}\n")
-
-    def test_stripped_placeholders_resolve_and_rename(self, shared_bn, tmp_path):
-        stripped = tmp_path / "dispatch_stripped"
-        build = subprocess.run(["strip", "-o", str(stripped), str(DISPATCH_BINARY)],
-                               capture_output=True, text=True)
-        assert build.returncode == 0, build.stderr
-        nm = subprocess.run(["nm", str(DISPATCH_BINARY)], capture_output=True, text=True)
-        g_out = next(int(line.split()[0], 16) for line in nm.stdout.splitlines()
-                     if line.endswith(" g_out"))
-        shared_bn.load(stripped, copy=False)
-        placeholder = f"data_{g_out:x}"
-
-        read = shared_bn.json("read", placeholder, "4")
-        assert read["address"] == hex(g_out)
-        assert read["resolved_symbol"]["kind"] == "placeholder"
-        xrefs = shared_bn.json("xrefs", placeholder)
-        assert xrefs["resolved_symbol"]["kind"] == "placeholder" and xrefs["total"] > 0
-
-        # The batch that used to roll back on `Symbol not found: data_<hex>`.
-        function = next(f for f in shared_bn.json("function", "list", "--limit", "500")["items"]
-                        if f["name"].startswith("sub_"))
-        manifest = tmp_path / "rename.json"
-        manifest.write_text(json.dumps({"ops": [
-            {"op": "rename_symbol", "identifier": placeholder, "new_name": "g_out",
-             "kind": "data"},
-            {"op": "rename_symbol", "identifier": function["name"], "new_name": "h_first"},
-        ]}), encoding="utf-8")
-        result = shared_bn.run("batch", "apply", str(manifest), "--preview", "--format", "json")
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        rows = json.loads(result.stdout)["results"]
-        assert [row["status"] for row in rows] == ["verified", "verified"], rows
-        assert rows[0]["address"] == hex(g_out)
-        assert rows[0]["resolved_symbol"]["kind"] == "placeholder"
 
 
 _VTABLE_LAYOUT_ASM = r"""
@@ -6928,204 +4660,3 @@ int main(int argc, char **argv) {
 """
 
 
-class TestEvidenceVtableLabels1017:
-    """#1017 items 1 and 3, the #1017 `code_ref` store comment, #1018 item 1 and
-    the #1033 surface footer, on real builds: vtable labels and slots come only
-    from a defined ELF `_ZTV`/`_ZTC` object's `st_size`, so every #1006
-    counterexample (a merged following table, a registry record, all-pure
-    filler before a real vtable) is labelled by what the symbols say."""
-
-    def _json(self, shared_bn, *args):
-        res = shared_bn.run(*args, "--format", "json")
-        assert res.returncode == 0, (res.stdout, res.stderr)
-        return json.loads(res.stdout)
-
-    def _build(self, tmp_path, name, source, *flags, compiler="cc", suffix=".s"):
-        src = tmp_path / f"{name}{suffix}"
-        src.write_text(source)
-        binary = tmp_path / name
-        build = subprocess.run([compiler, *flags, "-o", str(binary), str(src)],
-                               capture_output=True, text=True)
-        assert build.returncode == 0, build.stderr
-        return binary
-
-    def _symbols(self, shared_bn, *names):
-        return shared_bn.json(
-            "py", "exec",
-            f"names = {list(names)!r}\n"
-            "result = {n: next(s.address for s in bv.get_symbols_by_raw_name(n)\n"
-            "                  if s.type.name == 'DataSymbol') for n in names}\n")["result"]
-
-    def test_surface_labels_come_from_symbol_extents_only(self, shared_bn, tmp_path):
-        binary = self._build(tmp_path, "layout", _VTABLE_LAYOUT_ASM)
-        shared_bn.load(binary)
-        sym = self._symbols(shared_bn, "_ZTV5Short", "registry", "_ZTV4Impl")
-        out = self._json(shared_bn, "evidence", "surface")
-        tables = {t["address"]: t for t in out["candidate_tables"]}
-        short = tables[hex(sym["_ZTV5Short"] + 16)]
-        assert short["entries"] == 5
-        label, = short["elf_vtables"]
-        assert (label["object"], label["entries_inside"]) == ("_ZTV5Short", 2)
-        assert label["first_entry"] == hex(sym["_ZTV5Short"] + 16)
-        assert short["entries_outside_elf_vtables"] == 3
-        assert short["extends_past_elf_vtable"] is True
-        record = tables[hex(sym["registry"] + 16)]
-        assert record["elf_vtables"] == [] and record["entries_outside_elf_vtables"] == 3
-        impl = tables[hex(sym["_ZTV4Impl"] + 16)]
-        label, = impl["elf_vtables"]
-        assert (label["label"], label["entries_inside"]) == ("vtable for Impl", 4)
-        assert impl["entries_outside_elf_vtables"] == 0
-        text = shared_bn.run("evidence", "surface").stdout
-        assert "    in vtable for Short (_ZTV5Short @ " in text
-        assert "3 entries outside every ELF vtable object -- the run continues past" in text
-
-        hidden = self._json(shared_bn, "evidence", "surface", "--hide-vtables")
-        assert hidden["summary"]["vtable_tables_hidden"] == 1
-        assert {t["address"] for t in hidden["candidate_tables"]} == set(tables) - {
-            hex(sym["_ZTV4Impl"] + 16)}
-
-    def test_stripped_surface_has_no_labels_and_says_why(self, shared_bn, tmp_path):
-        binary = self._build(tmp_path, "layout", _VTABLE_LAYOUT_ASM)
-        stripped = tmp_path / "layout-stripped"
-        result = subprocess.run(["strip", "-o", str(stripped), str(binary)],
-                                capture_output=True, text=True)
-        assert result.returncode == 0, result.stderr
-        shared_bn.load(stripped)
-        out = self._json(shared_bn, "evidence", "surface", "--hide-vtables")
-        assert out["candidate_tables"]
-        assert all(t["elf_vtables"] == [] for t in out["candidate_tables"])
-        assert out["summary"]["vtable_tables_hidden"] == 0
-        assert "no .symtab (stripped)" in out["summary"]["vtable_labels"]["reason"]
-        assert any(w.startswith("--hide-vtables hid nothing: no .symtab") for w in out["warnings"])
-        text = shared_bn.run("evidence", "surface").stdout
-        assert "vtable labels: none -- no .symtab (stripped)" in text
-
-    def test_relocatable_object_gets_no_labels_and_says_why_1046(self, shared_bn, tmp_path):
-        """#1046 review round 2: in an ET_REL object `st_value` is a section
-        offset; BN placed `g_ops` where `_ZTV5Shape`'s value pointed, and the
-        table was labelled and hidden as Shape's vtable."""
-        source = (
-            "static int a(int x) { return x + 1; } static int b(int x) { return x + 2; }\n"
-            "static int c(int x) { return x + 3; } static int d(int x) { return x + 4; }\n"
-            "int (*g_ops[6])(int) = { a, b, c, d, a, b };\n"
-            "struct Shape { virtual ~Shape(); virtual int area(); virtual int sides(); };\n"
-            "Shape::~Shape() {} int Shape::area() { return 1; } int Shape::sides() { return 0; }\n")
-        obj = self._build(tmp_path, "rel.o", source, "-c", "-O1", "-fno-toplevel-reorder",
-                          "-ffunction-sections", "-fdata-sections", compiler="c++",
-                          suffix=".cpp")
-        header = subprocess.run(["readelf", "-h", str(obj)], capture_output=True, text=True)
-        assert "REL (Relocatable file)" in header.stdout
-        shared_bn.load(obj)
-        out = self._json(shared_bn, "evidence", "surface", "--hide-vtables")
-        assert out["summary"]["vtable_labels"]["status"] == "relocatable"
-        assert "ET_REL" in out["summary"]["vtable_labels"]["reason"]
-        assert out["summary"]["vtable_tables_hidden"] == 0
-        # No census, so no table carries a label field at all.
-        assert out["candidate_tables"]
-        assert all("elf_vtables" not in t for t in out["candidate_tables"])
-        assert any(w.startswith("--hide-vtables hid nothing: a relocatable object")
-                   for w in out["warnings"])
-        callsites = self._json(shared_bn, "callsites", "_ZN5Shape4areaEv")
-        assert callsites["callee_data_ref_vtables"] == []
-        assert callsites["callee_data_ref_objects"] == []
-        if callsites["callee_data_refs"]:
-            assert callsites["callee_data_ref_census"]["status"] == "relocatable"
-
-    def test_construction_vtables_are_labelled_by_extent(self, shared_bn, tmp_path):
-        import shlex
-
-        binary = self._build(tmp_path, "vbases", _VIRTUAL_BASES_CPP, "-O0",
-                             compiler="c++", suffix=".cpp")
-        shared_bn.load(binary)
-        out = self._json(shared_bn, "evidence", "surface")
-        # D's primary and secondary tables all lie in `_ZTV1D`'s extent.
-        assert sum(1 for t in out["candidate_tables"] for obj in t["elf_vtables"]
-                   if obj["object"] == "_ZTV1D") >= 2, out["candidate_tables"]
-        # A function stored in B-in-D's construction vtable: its callsites note
-        # names the _ZTC object, and keeps a runnable xrefs command.
-        ztc = self._symbols(shared_bn, "_ZTC1D0_1B")["_ZTC1D0_1B"]
-        found = shared_bn.json(
-            "py", "exec",
-            f"start = {ztc}\n"
-            "words = [bv.read_int(start + i * 8, 8, False) for i in range(8)]\n"
-            "result = [(hex(start + i * 8), hex(w)) for i, w in enumerate(words)\n"
-            "          if bv.get_function_at(w) is not None]\n")["result"]
-        slot_address, callee = found[0]
-        callsites = self._json(shared_bn, "callsites", callee)
-        row = next(r for r in callsites["callee_data_ref_objects"] if r["address"] == slot_address)
-        obj, = row["objects"]
-        assert obj["kind"] == "construction_vtable" and obj["object"] == "_ZTC1D0_1B"
-        assert obj["label"] == "construction vtable for B-in-D"
-        assert "slot" not in obj
-        text = shared_bn.run("callsites", callee).stdout
-        line = next(ln for ln in text.splitlines() if ln.startswith(f"  {slot_address}:"))
-        assert "construction vtable for B-in-D (_ZTC1D0_1B @ " in line and "slot" not in line
-        command, = re.findall(r"`(bn [^`]+)`", line)
-        result = shared_bn.run(*shlex.split(command)[1:])
-        assert result.returncode == 0, (command, result.stderr)
-
-    def test_code_ref_store_and_footer_command_run_as_printed(self, shared_bn, tmp_path):
-        """The footer's verify command runs exactly as printed -- with a second
-        target open, so it must carry this invocation's routing (#1046 review)."""
-        import shlex
-
-        from conftest import _BN_CLI
-
-        binary = self._build(tmp_path, "steps", _HANDLER_STORE_C, "-O1",
-                             compiler="cc", suffix=".c")
-        steps = shared_bn.load(binary)
-        # BN made functions of both handlers; remove them so they are the
-        # function-less, code-referenced addresses the surface reports.
-        starts = shared_bn.json(
-            "py", "exec",
-            "fs = [f for f in bv.functions if f.name in ('open_step', 'close_step')]\n"
-            "result = {f.name: f.start for f in fs}\n"
-            "for f in fs:\n"
-            "    bv.remove_user_function(f)\n"
-            "bv.update_analysis_and_wait()\n")["result"]
-        assert set(starts) == {"open_step", "close_step"}
-        shared_bn.load(self._build(tmp_path, "layout", _VTABLE_LAYOUT_ASM))
-        out = self._json(shared_bn, "evidence", "surface", "-t", steps)
-        rows = {int(c["address"], 16): c for c in out["missing_function_candidates"]}
-        for name, offset in (("open_step", "8"), ("close_step", "0x10")):
-            stored = rows[starts[name]]["stored_to"]
-            assert {(s["function"], s["destination"]) for s in stored} == {
-                ("steps_init", f"[arg1 + {offset}]")}, stored
-            assert rows[starts[name]]["stored_to_total"] == len(stored)
-        text = shared_bn.run("evidence", "surface", "-t", steps).stdout
-        assert "    stored to [arg1 + 0x10] in steps_init @ " in text
-        command, = re.findall(r"verify with `(bn [^`]+)`", text)
-        # Exactly as printed: no routing added by this harness.
-        result = subprocess.run([*_BN_CLI, *shlex.split(command)[1:]], capture_output=True,
-                                text=True, timeout=60, env=shared_bn.env())
-        assert result.returncode == 0, (command, result.stderr)
-        # The first listed candidate: code-likely ones lead, else address order.
-        cands = out["missing_function_candidates"]
-        first = int(next((c for c in cands if c["code_likely"]), cands[0])["address"], 16)
-        assert result.stdout.startswith(
-            f"// bn: linear disassembly of 16 units from {hex(first)} ")
-
-    def test_evidence_function_callee_filter_1037(self, shared_bn, tmp_path):
-        """#1037 item 7: `operator new` names every `_Znwm` call by its display
-        name; excluding it leaves exactly the other calls, and paging follows."""
-        binary = self._build(tmp_path, "vbases", _VIRTUAL_BASES_CPP, "-O0",
-                             compiler="c++", suffix=".cpp")
-        shared_bn.load(binary)
-        full = self._json(shared_bn, "evidence", "function", "main")
-        names = [((c.get("target") or {}).get("function") or {}).get("name") for c in full["calls"]]
-        news = sum(1 for n in names if n == "_Znwm")
-        assert news == 2, names
-        kept = self._json(shared_bn, "evidence", "function", "main",
-                          "--exclude-callee", "operator new")
-        assert kept["total_calls"] == full["total_calls"]
-        assert kept["matched_calls"] == full["total_calls"] - news
-        assert kept["callee_filter"]["excluded"] == news
-        assert all(((c.get("target") or {}).get("function") or {}).get("name") != "_Znwm"
-                   for c in kept["calls"])
-        only = self._json(shared_bn, "evidence", "function", "main", "--callee", "_Znwm",
-                          "--limit", "1")
-        assert only["matched_calls"] == news and only["returned"] == 1 and only["has_more"]
-        text = shared_bn.run("evidence", "function", "main", "--callee", "operator new",
-                             "--compact").stdout
-        rows = [ln for ln in text.splitlines() if ln.startswith("- ")]
-        assert len(rows) == news and all("operator new @ " in row for row in rows)

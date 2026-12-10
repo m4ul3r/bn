@@ -100,7 +100,7 @@ def test_agent_docs_do_not_point_at_the_ghost_plugin_tree(doc: Path):
     assert "plugin/bn_agent_bridge" not in _doc_text(doc), doc
 
 
-@pytest.mark.parametrize("skill_name", ("bn", "bn-kernel"))
+@pytest.mark.parametrize("skill_name", ("bn",))
 def test_ordinary_skills_do_not_instruct_project_workflows(skill_name):
     """Project guidance must not arrive through the default skill installation."""
     root = REPO / "skills" / skill_name
@@ -117,8 +117,6 @@ def test_ordinary_skills_do_not_instruct_project_workflows(skill_name):
         assert "bn skill install projects" in text
 
 
-
-
 def test_project_skill_preserves_load_and_link_safety_guidance():
     text = _doc_text(REPO / "skills" / "bn-projects" / "SKILL.md")
     assert re.search(r"\A---\nname: bn-projects\n", text)
@@ -133,7 +131,6 @@ def test_project_skill_preserves_load_and_link_safety_guidance():
     assert "not full dynamic-loader emulation" in text
     assert "`RPATH`/`RUNPATH`" in text and "not inventoried" in text
     assert "`locations[]`" in text and "not persisted project-library links" in text
-    assert 'bn_kernel.session(instance="<owner-instance-id>", target="usr/bin/app")' in text
     assert "does not check or grant a license" in text
 
 
@@ -174,7 +171,6 @@ def _bullet(prefix: str) -> str:
     return " ".join(" ".join(bullet).split())
 
 
-# Shared with the kernel exit-error coverage in test_bn_kernel.py.
 _CLI_PACKAGE = REPO / "src" / "bn"
 # The two ways this package ends a process with a status of its own.
 _EXIT_CALLS = frozenset({"exit", "_exit", "SystemExit"})
@@ -195,61 +191,6 @@ def _result_positions(expr: ast.expr) -> list[ast.expr]:
     if isinstance(expr, ast.BoolOp):
         return [pos for value in expr.values for pos in _result_positions(value)]
     return [expr]
-
-
-def _int_literal(expr: ast.expr | None) -> int | None:
-    # `type(...) is int` and not isinstance: `True` is an int subclass, and
-    # `return True` is not a claim about an exit code.
-    if isinstance(expr, ast.Constant) and type(expr.value) is int:
-        return expr.value
-    return None
-
-
-def _codes_the_cli_can_return() -> dict[int, list[str]]:
-    """Every status this package can hand the shell as a LITERAL.
-
-    A total population -- every module under `src/bn`, no entry-point list and
-    no exemption -- because a sweep that reads only the functions someone
-    remembered is how a widened contract got past this file in the first place.
-
-    Two mechanisms, because the package uses both: a `return`, whose value
-    reaches the shell through `main()`; and a status handed to `sys.exit` /
-    `os._exit` / `SystemExit`, which is how argparse's refusal and
-    `__main__.py` deliver theirs. A return counts only when EVERY position it
-    can evaluate to is an int literal, so `return None if spilling else 100` --
-    a page limit, not a code -- is not one, and `return 7 if cond else 0` is.
-
-    What a literal sweep cannot see, stated rather than implied: a status
-    computed at run time (`sys.exit(main())`, `parser.exit(status)`) is not a
-    literal anywhere, and the code it carries is the one its callee returns,
-    which this population already holds. A code-less `exit()` is 0 by
-    definition, and 0 is documented.
-    """
-    codes: dict[int, list[str]] = {}
-
-    def record(code: int, path: Path, node: ast.AST) -> None:
-        codes.setdefault(code, []).append(f"{path.name}:{node.lineno}")
-
-    for path in sorted(_CLI_PACKAGE.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Return) and node.value is not None:
-                literals = [_int_literal(pos) for pos in _result_positions(node.value)]
-                if literals and all(code is not None for code in literals):
-                    for code in literals:
-                        record(code, path, node)
-                continue
-            call = node.exc if isinstance(node, ast.Raise) else node
-            if not isinstance(call, ast.Call):
-                continue
-            name = (call.func.attr if isinstance(call.func, ast.Attribute)
-                    else getattr(call.func, "id", None))
-            if name not in _EXIT_CALLS:
-                continue
-            for argument in call.args[:1]:
-                code = _int_literal(argument)
-                if code is not None:
-                    record(code, path, node)
-    return codes
 
 
 def test_mutation_exit_classifications():

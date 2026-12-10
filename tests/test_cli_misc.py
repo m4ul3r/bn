@@ -1,20 +1,17 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import shlex
-import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import bn.cli
 import pytest
 
-from bn_agent_bridge._shared import OperationFailure, _serialize_error, _write_json_artifact
-from bn.commands.misc import _resolved_out_format
-from bn.output import OutputWriteError, render_value, write_output_result
+from bn_agent_bridge._shared import OperationFailure, _serialize_error
+from bn.output import render_value
 from _cli_helpers import *  # noqa: F401,F403
 # The #864 FIFO readers are split across two test modules; the stall guard is
 # imported from the one holding the larger group rather than copied, because
@@ -25,55 +22,6 @@ from test_cli_types import _must_not_hang
 
 NOTE = ("no library attributed: bn names a library only from a symbol-version "
         "requirement it could match; the loader picks it at run time from DT_NEEDED")
-
-
-def test_evidence_init_routes_and_renders_sections(fake_transport, capsys):
-    calls = fake_transport({
-        "init_arrays": {
-            "ok": True,
-            "result": {
-                "kind": "init_arrays",
-                "pointer_size": 4,
-                "items": [
-                    {
-                        "name": ".init_array",
-                        "start": "0x5000",
-                        "end": "0x5008",
-                        "total_entries": 2,
-                        "shown_entries": 2,
-                        "truncated": False,
-                        "table": {
-                            "kind": "pointer_table",
-                            "items": [
-                                {
-                                    "index": 0,
-                                    "entry_address": "0x5000",
-                                    "value": "0x401001",
-                                    "readable": True,
-                                    "target": {
-                                        "raw": "0x401001",
-                                        "normalized": "0x401000",
-                                        "thumb_adjusted": True,
-                                        "function": {"name": "global_ctor", "address": "0x401000"},
-                                    },
-                                }
-                            ]
-                        },
-                    }
-                ],
-            },
-        },
-    })
-
-    rc = bn.cli.main(["evidence", "init", "--target", "active", "--limit", "4"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "init_arrays"
-    assert calls[-1]["params"] == {"limit": 4}
-    output = capsys.readouterr().out
-    assert "init arrays: 1 section(s), pointer-size=4" in output
-    assert ".init_array 0x5000-0x5008 entries=2" in output
-    assert "global_ctor @ 0x401000 (raw 0x401001) [thumb-adjusted]" in output
 
 
 def test_py_exec_accepts_inline_code(fake_transport):
@@ -196,434 +144,18 @@ def test_strings_hints_regex_on_zero_matches_with_metachars(fake_transport, caps
     assert "--regex" in err
 
 
-def test_bundle_function_out_path_is_bridge_owned(fake_transport, tmp_path, capsys):
-    out_path = tmp_path / "bundle.json"
-
-    calls = fake_transport({
-        "list_targets": {
-            "ok": True,
-            "result": [{"target_id": "123:1:7", "selector": "SnailMail_unwrapped.exe.bndb"}],
-        },
-        "bundle_function": {
-            "ok": True,
-            "result": {
-                "ok": True,
-                "artifact_path": str(out_path),
-                "format": "json",
-                "bytes": 123,
-                "sha256": "deadbeef",
-                "summary": {"kind": "object", "count": 3},
-            },
-        },
-    })
-
-    rc = bn.cli.main(["bundle", "function", "--out", str(out_path), "sub_401000"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "bundle_function"
-    assert calls[-1]["params"]["out_path"] == str(out_path)
-    assert not out_path.exists()
-    output = capsys.readouterr().out
-    # bundle function defaults to --format json; the bridge-owned --out envelope
-    # printed to stdout must itself be valid JSON, not a text key:value block
-    # (issue #10).
-    payload = json.loads(output)
-    assert payload["artifact_path"] == str(out_path)
-    assert payload["spilled"] is False
-
-
-def test_bundle_function_relative_out_resolves_to_cli_cwd(fake_transport, monkeypatch, tmp_path, capsys):
-    # #665: bundle is bridge-owned (the bridge process, not this CLI process,
-    # writes the file), so a relative --out must be resolved to an absolute
-    # path BEFORE it is threaded into the request params -- otherwise a
-    # long-lived bridge spawned from a different directory writes the
-    # artifact next to itself instead of next to the invoking shell.
-    work = tmp_path / "shell-cwd"
-    work.mkdir()
-    monkeypatch.chdir(work)
-    expected = (work / "bundle.json").resolve()
-
-    calls = fake_transport({
-        "list_targets": {
-            "ok": True,
-            "result": [{"target_id": "123:1:7", "selector": "alpha.bndb"}],
-        },
-        "bundle_function": {
-            "ok": True,
-            "result": {
-                "ok": True,
-                "artifact_path": str(expected),
-                "format": "json",
-                "bytes": 123,
-                "sha256": "deadbeef",
-                "summary": {"kind": "object", "count": 3},
-            },
-        },
-    })
-
-    rc = bn.cli.main(["bundle", "function", "--out", "bundle.json", "sub_401000"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "bundle_function"
-    # The bug: this used to be the literal relative string "bundle.json".
-    assert calls[-1]["params"]["out_path"] == str(expected)
-    assert Path(calls[-1]["params"]["out_path"]).is_absolute()
-
-
-def test_bundle_function_process_local_out_is_written_cli_side(fake_transport, capsys):
-    # #665/#708: `bundle function` normally lets the BRIDGE write --out. A
-    # process-local fd path must be the exception: `--out /proc/self/fd/<n>`
-    # (the bn-kernel CLI backend's artifact contract) and `--out /dev/stdout`
-    # resolve in whichever process opens them, so forwarding the literal path
-    # makes the bridge write into ITS OWN fd <n> -- the caller then reads zero
-    # bytes behind an ok/bytes/sha256 envelope. Keep the write in this process:
-    # out_path must be None on the wire and the bundle body must reach the fd.
-    bundle = {
-        "target": {"selector": "alpha.bndb"},
-        "function": {"name": "sub_401000", "address": "0x401000"},
-        "decompile": "int64_t sub_401000()\n{\n    return 0;\n}\n",
-        "warnings": [],
-    }
-    calls = fake_transport({
-        "list_targets": {
-            "ok": True,
-            "result": [{"target_id": "123:1:7", "selector": "alpha.bndb"}],
-        },
-        # out_path=None makes the bridge return the bundle itself, not an artifact.
-        "bundle_function": {"ok": True, "result": bundle},
-    })
-
-    read_fd, write_fd = os.pipe()
-    fd_path = f"/proc/self/fd/{write_fd}"
-    try:
-        rc = bn.cli.main(["bundle", "function", "--out", fd_path, "sub_401000"])
-        assert rc == 0
-        assert calls[-1]["op"] == "bundle_function"
-        # The bug: this used to be the literal "/proc/self/fd/<n>" string, which
-        # the BRIDGE would resolve against its own fd table.
-        assert calls[-1]["params"]["out_path"] is None
-        os.close(write_fd)
-        write_fd = -1
-        body = os.read(read_fd, 1 << 20)
-    finally:
-        if write_fd != -1:
-            os.close(write_fd)
-        os.close(read_fd)
-
-    # Full body recovered through the caller's own fd, not zero bytes.
-    assert json.loads(body.decode()) == bundle
-    envelope = json.loads(capsys.readouterr().out)
-    assert envelope["artifact_path"] == fd_path
-    assert envelope["ok"] is True
-    assert envelope["bytes"] == len(body)
-
-
-@pytest.mark.parametrize("suffix, explicit_format", [
-    pytest.param(".ndjson", "json", id="json-format-onto-ndjson-path"),
-    pytest.param(".json", "ndjson", id="ndjson-format-onto-json-path"),
-])
-def test_bundle_explicit_format_beats_the_out_suffix(
-        fake_transport, tmp_path, capsys, suffix, explicit_format):
-    # #670 (blocker): the bridge-side writer can only key off the --out suffix, so
-    # handing it a path whose suffix disagrees with the resolved --format makes it
-    # write the OTHER format while the CLI prints "writing <format>". Both
-    # directions must keep the note and the artifact in agreement: delegate only
-    # when the suffix-derived bridge format IS the resolved one, else write here.
-    bundle = {
-        "target": {"selector": "alpha.bndb"},
-        "function": {"name": "sub_401000", "address": "0x401000"},
-        "decompile": "int64_t sub_401000()\n{\n    return 0;\n}\n",
-        "warnings": [],
-    }
-    out_path = tmp_path / f"bundle{suffix}"
-    calls = fake_transport({
-        "list_targets": {
-            "ok": True,
-            "result": [{"target_id": "123:1:7", "selector": "alpha.bndb"}],
-        },
-        # out_path=None means the bridge returns the bundle itself: the CLI writes.
-        "bundle_function": {"ok": True, "result": bundle},
-    })
-
-    rc = bn.cli.main(["bundle", "function", "--format", explicit_format,
-                      "--out", str(out_path), "sub_401000"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "bundle_function"
-    # (a) The CLI must own the write: the bridge would have produced the other
-    # format for this suffix.
-    assert calls[-1]["params"]["out_path"] is None
-    # (b) The artifact is exactly what the CLI resolved the format to be.
-    assert out_path.read_text(encoding="utf-8") == render_value(bundle, explicit_format)
-    captured = capsys.readouterr()
-    # (c) The envelope's stated format matches the bytes on disk.
-    assert json.loads(captured.out)["format"] == explicit_format
-    # (d) ... and matches what the CLI told the user it was writing (#670).
-    assert f"writing {explicit_format}" in captured.err
-
-
-@pytest.mark.parametrize("suffix, inferred_note", [
-    pytest.param(".ndjson", True, id="ndjson-path-inferred"),
-    pytest.param(".json", False, id="json-path-is-default"),
-])
-def test_bundle_default_out_suffix_still_lets_the_bridge_write(
-        fake_transport, tmp_path, capsys, suffix, inferred_note):
-    # Regression guard for the #670 fix itself: with NO explicit --format the
-    # suffix IS the resolved format, so the bridge keeps owning the write (the
-    # original #670 path must survive end-to-end).
-    out_path = tmp_path / f"bundle{suffix}"
-    calls = fake_transport({
-        "list_targets": {
-            "ok": True,
-            "result": [{"target_id": "123:1:7", "selector": "alpha.bndb"}],
-        },
-        "bundle_function": {
-            "ok": True,
-            "result": {
-                "ok": True,
-                "artifact_path": str(out_path),
-                "format": suffix.lstrip("."),
-                "bytes": 123,
-                "sha256": "deadbeef",
-                "summary": {"kind": "object", "count": 3},
-            },
-        },
-    })
-
-    rc = bn.cli.main(["bundle", "function", "--out", str(out_path), "sub_401000"])
-
-    assert rc == 0
-    assert calls[-1]["params"]["out_path"] == str(out_path)
-    err = capsys.readouterr().err
-    assert ("inferring --format ndjson" in err) is inferred_note
-
-
-def test_write_json_artifact_ndjson_out_is_line_delimited(tmp_path):
-    # #670: `bundle function --out foo.ndjson` prints "note: inferring --format
-    # ndjson from the .ndjson --out path" while the bridge-owned writer hard-coded
-    # pretty single-document JSON behind an envelope claiming format json. The
-    # suffix is the only format signal the bridge side has, so the writer must
-    # honor it byte-for-byte as the CLI's own render_value("ndjson") does.
-    payload = {"alpha": 1, "nested": {"beta": [1, 2]}, "name": "sample"}
-    out_path = tmp_path / "bundle.ndjson"
-
-    envelope = _write_json_artifact(str(out_path), payload)
-
-    file_bytes = out_path.read_bytes()
-    text = file_bytes.decode("utf-8")
-    lines = [line for line in text.splitlines() if line]
-    assert len(lines) == 1
-    assert json.loads(lines[0]) == payload
-    assert text == render_value(payload, "ndjson")
-    assert envelope["format"] == "ndjson"
-    assert envelope["bytes"] == len(file_bytes)
-    assert envelope["sha256"] == hashlib.sha256(file_bytes).hexdigest()
-
-
-def test_write_json_artifact_json_out_stays_pretty_single_document(tmp_path):
-    # Regression guard for the unchanged .json path (this passes at base by
-    # design; it pins that the #670 fix did not churn it).
-    payload = {"alpha": 1, "nested": {"beta": [1, 2]}}
-    out_path = tmp_path / "bundle.json"
-
-    envelope = _write_json_artifact(str(out_path), payload)
-
-    text = out_path.read_text(encoding="utf-8")
-    assert json.loads(text) == payload
-    assert text == json.dumps(payload, indent=2, sort_keys=True)
-    assert envelope["format"] == "json"
-    assert envelope["bytes"] == len(text.encode("utf-8"))
-
-
-@pytest.mark.parametrize("payload", [
-    pytest.param({"alpha": 1, "nested": {"beta": [1, 2]}, "name": "sample"},
-                 id="plain-dict"),
-    pytest.param({"items": [{"name": "a", "address": "0x1"},
-                            {"name": "b", "address": "0x2"}],
-                  "total": 2, "offset": 0, "returned": 2, "has_more": False},
-                 id="paged-dict"),
-    pytest.param([{"name": "a"}, {"name": "b"}, {"name": "c"}],
-                 id="top-level-list"),
-])
-def test_write_json_artifact_ndjson_matches_render_value_for_paged_and_plain_payloads(
-        tmp_path, payload):
-    # #670 (major b): the bridge writer emitted exactly one line for ANY dict,
-    # while render_value fans a paged dict (a list under `items`/`functions`) into
-    # one record per item plus a trailing `_meta` record. Interchangeable writers
-    # mean byte-identity for both shapes, not only today's non-paged bundle.
-    out_path = tmp_path / "bundle.ndjson"
-
-    _write_json_artifact(str(out_path), payload)
-
-    text = out_path.read_text(encoding="utf-8")
-    assert text == render_value(payload, "ndjson")
-    lines = [line for line in text.splitlines() if line]
-    assert lines  # a non-empty payload is never an empty stream
-    for line in lines:
-        json.loads(line)  # every record stands alone as NDJSON
-    if isinstance(payload, list):
-        assert len(lines) == len(payload)      # one record per element, not one line
-    if isinstance(payload, dict) and "items" in payload:
-        assert len(lines) == len(payload["items"]) + 1
-        meta = json.loads(lines[-1])
-        assert meta["_meta"] is True
-        assert meta["total"] == payload["total"]
-
-
-def test_write_json_artifact_ndjson_writes_an_empty_payload_as_an_empty_stream(tmp_path):
-    # #670: every line of an NDJSON artifact must be a JSON document, so a
-    # payload with no records is ZERO bytes -- not a file holding a bare
-    # newline, which is a blank line no reader can parse. `render_value` answers
-    # "" for an empty list and the two --out writers must stay interchangeable
-    # at that boundary too, which is the one place the trailing-newline term can
-    # be observed at all.
-    out_path = tmp_path / "bundle.ndjson"
-
-    envelope = _write_json_artifact(str(out_path), [])
-
-    assert out_path.read_bytes() == b""
-    assert out_path.read_text(encoding="utf-8") == render_value([], "ndjson")
-    assert envelope["bytes"] == 0
-
-
-def test_bundle_out_error_matches_the_cli_side_writer(tmp_path):
-    # #719: the CLI-side and bridge-side --out writers must be indistinguishable
-    # to a caller. The bridge one used to leak the raw exception class name
-    # behind an `internal error:` prefix for the same user mistake.
-    payload = {"alpha": 1}
-    adir = tmp_path / "adir"
-    adir.mkdir()
-
-    with pytest.raises(OutputWriteError) as cli_exc:
-        write_output_result(payload, fmt="json", out_path=adir, stem="function-bundle")
-    with pytest.raises(OperationFailure) as bridge_exc:
-        _write_json_artifact(str(adir), payload)
-
-    assert str(bridge_exc.value) == str(cli_exc.value)
-    assert "internal error:" not in str(bridge_exc.value)
-    assert bridge_exc.value.status == "output_write_failed"
-
-
-def test_bundle_out_unwritable_path_uses_the_same_shape(tmp_path):
-    # The parent path is a regular FILE, so mkdir fails with an OSError on any
-    # uid (no chmod-based unwritability, which is a no-op when tests run as root).
-    afile = tmp_path / "afile"
-    afile.write_text("not a directory", encoding="utf-8")
-    out_path = afile / "x.json"
-
-    with pytest.raises(OperationFailure) as exc:
-        _write_json_artifact(str(out_path), {"alpha": 1})
-
-    message = str(exc.value)
-    assert message.startswith(f"Failed to write --out file {out_path}: ")
-    assert "internal error:" not in message
-    assert exc.value.status == "output_write_failed"
-
-
 def test_serialize_error_distinguishes_user_and_internal_failures(tmp_path):
     # Acceptance criterion 4 of #719: a genuine bridge-internal failure must keep
     # reporting as an internal error, not be laundered into a user-facing one.
     user = OperationFailure("output_write_failed", "Failed to write --out file /x: nope")
     assert _serialize_error(user) == "Failed to write --out file /x: nope"
     assert _serialize_error(TypeError("boom")) == "internal error: TypeError: boom"
-    # ...and that holds for a failure raised out of the CHANGED writer itself:
-    # the OSError guard must not swallow a genuinely unserializable payload into
-    # a user-facing OperationFailure. A non-str mapping KEY is the case no
+    # ...and the CLI-side writer must not swallow a genuinely unserializable
+    # payload into a user-facing failure. A non-str mapping KEY is the case no
     # `default=` hook can rescue -- json.dumps never consults it for keys -- so
-    # it stays internal on both writers.
-    with pytest.raises(TypeError) as exc:
-        _write_json_artifact(str(tmp_path / "bundle.json"), {(1, 2): "tuple key"})
-    assert not isinstance(exc.value, OperationFailure)
-    assert _serialize_error(exc.value).startswith("internal error: TypeError")
+    # it stays internal.
     with pytest.raises(TypeError):
         render_value({(1, 2): "tuple key"}, "json")
-
-
-@pytest.mark.parametrize("suffix", [".ndjson", ".json"])
-def test_write_json_artifact_renders_non_json_native_values_like_the_cli(
-        tmp_path, suffix):
-    # #670 (major): render_value passes default=_json_default, so the CLI-side
-    # --out writer renders a Path (or any exotic value) instead of dying. The
-    # bridge-side writer omitted the hook, so the SAME payload through the SAME
-    # flag came back as `internal error: TypeError` from one writer and an
-    # artifact from the other.
-    payload = {"path": Path("/x/y"), "items": [Path("/a"), 1], "total": 2}
-    out_path = tmp_path / f"bundle{suffix}"
-
-    envelope = _write_json_artifact(str(out_path), payload)
-
-    text = out_path.read_text(encoding="utf-8")
-    if suffix == ".ndjson":
-        assert text == render_value(payload, "ndjson")
-    else:
-        assert json.loads(text) == {"path": "/x/y", "items": ["/a", 1], "total": 2}
-    assert envelope["bytes"] == len(text.encode("utf-8"))
-
-
-def test_write_json_artifact_ndjson_keeps_a_payloads_own_meta_key(tmp_path):
-    # #670 (major): the trailing paging record is marked with a synthetic
-    # `_meta` key. Copying the payload's other keys into it silently DESTROYS a
-    # real `_meta` value. The bridge-owned artifact is the caller's data, so the
-    # fan-out is skipped for the one payload shape it cannot represent, rather
-    # than writing a stream that has quietly lost a field.
-    payload = {
-        "items": [{"name": "a"}, {"name": "b"}],
-        "total": 2,
-        "_meta": {"origin": "an upstream ndjson stream"},
-    }
-    out_path = tmp_path / "bundle.ndjson"
-
-    _write_json_artifact(str(out_path), payload)
-
-    lines = [line for line in out_path.read_text(encoding="utf-8").splitlines() if line]
-    assert len(lines) == 1
-    assert json.loads(lines[0]) == payload      # nothing dropped, nothing rewritten
-
-
-@pytest.mark.parametrize("explicit_format", [None, "json", "ndjson", "text"])
-@pytest.mark.parametrize("out", ["x.json", "x.ndjson", "x.txt", "x", None])
-def test_bundle_delegation_format_tracks_the_cli_resolver(
-        capsys, explicit_format, out):
-    # #670 (major): the delegation predicate re-derives cli._resolve_output_format's
-    # precedence because the real resolver PRINTS the note/warning and `_call`
-    # invokes it again. Two copies of one precedence rule drift silently, so the
-    # equivalence is pinned over every --format x --out-suffix combination.
-    args = types.SimpleNamespace(out=out, format=explicit_format or "text")
-    if explicit_format is not None:
-        args._format_explicit = True
-
-    quiet = _resolved_out_format(args)
-    loud = bn.cli._resolve_output_format(args)
-    capsys.readouterr()      # the real resolver's note/warning is a side effect
-
-    assert quiet == loud
-
-
-def test_bundle_does_not_delegate_a_suffix_the_bridge_writes_as_json(
-        fake_transport, tmp_path, capsys, monkeypatch):
-    # #670 (major): the bridge writer keys off the literal `.ndjson` suffix, the
-    # CLI off a suffix MAP. Deriving the bridge's format from the map reinstates
-    # the note/bytes contradiction the moment a second ndjson suffix is mapped:
-    # the CLI announces ndjson, delegates, and the bridge writes pretty JSON.
-    monkeypatch.setitem(bn.cli._OUT_FORMAT_BY_SUFFIX, ".jsonl", "ndjson")
-    bundle = {"function": {"name": "sub_401000"}, "warnings": []}
-    out_path = tmp_path / "bundle.jsonl"
-    calls = fake_transport({
-        "list_targets": {
-            "ok": True,
-            "result": [{"target_id": "123:1:7", "selector": "alpha.bndb"}],
-        },
-        "bundle_function": {"ok": True, "result": bundle},
-    })
-
-    rc = bn.cli.main(["bundle", "function", "--out", str(out_path), "sub_401000"])
-
-    assert rc == 0
-    assert calls[-1]["params"]["out_path"] is None     # the CLI keeps the write
-    captured = capsys.readouterr()
-    assert "inferring --format ndjson" in captured.err
-    assert json.loads(captured.out)["format"] == "ndjson"
-    assert out_path.read_text(encoding="utf-8") == render_value(bundle, "ndjson")
 
 
 def test_strings_json_carries_paging_envelope(fake_transport, capsys):
@@ -701,40 +233,16 @@ def test_exports_list_alias_routes_to_export_enumerator(fake_transport, capsys):
 
     assert rc == 0
     assert calls[-1]["op"] == "list_exports"
-@pytest.mark.parametrize("manifest, expected", [
-    pytest.param(None, "Manifest file not found", id="missing-file"),
-    pytest.param("{not valid json", "Invalid JSON in manifest", id="invalid-json"),
-    pytest.param('[{"op": "set_comment", "address": "0x1000", "comment": "x"}]', "must be a JSON object", id="bare-array"),
-])
-def test_batch_apply_file_clean_error(fake_transport, capsys, tmp_path, manifest, expected):
-    # Bad manifest files must surface a clean BridgeError (exit 2), never a
-    # client-side traceback (e.g. a bare array hitting _call's dict(params), #48).
-    calls = fake_transport()
-    if manifest is None:
-        path = tmp_path / "no" / "such" / "manifest.json"
-    else:
-        path = tmp_path / "manifest.json"
-        path.write_text(manifest, encoding="utf-8")
-
-    rc = bn.cli.main(["batch", "apply", str(path)])
-
-    assert rc == 2  # BridgeError exit code
-    err = capsys.readouterr().err
-    assert expected in err
-    assert "Traceback" not in err
-    assert calls == []
 
 
 @pytest.mark.parametrize("mode", ["directory", "undecodable"])
-@pytest.mark.parametrize("command", ["batch-apply", "py-exec"])
+@pytest.mark.parametrize("command", ["py-exec"])
 def test_file_argument_failures_never_traceback_754(
     fake_transport, capsys, tmp_path, command, mode
 ):
     """#754 consistency: `types declare --file` was not the only unguarded
     `exists()`-then-`read_text` in this family. `py exec --script` tracebacked at
-    exit 1 on BOTH a directory and a non-UTF-8 file; `batch apply`'s manifest read
-    caught OSError only, so a non-UTF-8 manifest tracebacked while its directory
-    case was already wrapped (that row is the negative control).
+    exit 1 on BOTH a directory and a non-UTF-8 file.
 
     The property the issue names is that every --file failure mode returns a JSON
     ENVELOPE, so that is what this asserts. Checking only rc/stderr does not
@@ -742,8 +250,7 @@ def test_file_argument_failures_never_traceback_754(
     satisfies rc == 2, leaves no traceback and names the path, while stdout is
     empty and a JSON consumer gets nothing (review of #855).
 
-    `batch apply` is `fmt="json"`, so its envelope is the default; `py exec`
-    renders text by default and is asked for JSON explicitly."""
+    `py exec` renders text by default and is asked for JSON explicitly."""
     if mode == "directory":
         path = tmp_path
     else:
@@ -751,11 +258,8 @@ def test_file_argument_failures_never_traceback_754(
         path.write_bytes(b"{}\xff\xfe")
     calls = fake_transport()
 
-    argv = (
-        ["batch", "apply", str(path)] if command == "batch-apply"
-        else ["py", "exec", "--target", "active", "--script", str(path),
-              "--format", "json"]
-    )
+    argv = ["py", "exec", "--target", "active", "--script", str(path),
+            "--format", "json"]
     rc = bn.cli.main(argv)
 
     assert rc == 2
@@ -767,397 +271,6 @@ def test_file_argument_failures_never_traceback_754(
     envelope = json.loads(captured.out)
     assert envelope["ok"] is False
     assert str(path) in envelope["error"]
-
-
-@pytest.mark.parametrize("stdin, expected", [
-    pytest.param("   \n", "No manifest on stdin", id="empty"),
-    pytest.param("{not valid json", "Invalid JSON in manifest (<stdin>)", id="invalid-json"),
-    pytest.param('[{"op": "set_comment", "address": "0x1000", "comment": "x"}]', "must be a JSON object", id="bare-array"),
-])
-def test_batch_apply_stdin_clean_error(monkeypatch, fake_transport, capsys, stdin, expected):
-    import io
-
-    monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
-    calls = fake_transport()
-
-    rc = bn.cli.main(["batch", "apply", "-"])
-
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert expected in err
-    assert "Traceback" not in err
-    assert calls == []
-
-
-@pytest.mark.parametrize("manifest", [{}, {"ops": None}, {"ops": {}}])
-@pytest.mark.parametrize("from_stdin", [False, True])
-def test_batch_operation_shape_refusal_is_presend_invalid_request(
-        monkeypatch, fake_transport, capsys, tmp_path, manifest, from_stdin):
-    import io
-
-    raw = json.dumps(manifest)
-    if from_stdin:
-        monkeypatch.setattr("sys.stdin", io.StringIO(raw))
-        source = "-"
-    else:
-        path = tmp_path / "manifest.json"
-        path.write_text(raw, encoding="utf-8")
-        source = str(path)
-    calls = fake_transport()
-    assert bn.cli.main(["batch", "apply", source, "--format", "json"]) == 3
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ok"] is False
-    assert payload["status"] == "invalid_request"
-    assert "ops" in payload["error"]
-    assert payload["observed"]["request_sent"] is False
-    assert calls == []
-
-
-
-
-def test_batch_apply_reads_manifest_from_stdin(monkeypatch, fake_transport, capsys):
-    # "-" reads the manifest from stdin, enabling the quoted-heredoc form. A
-    # comment containing ', ", $, and parens must survive verbatim with no
-    # escaping (that is the whole point of a quoted heredoc) (#104).
-    import io
-
-    comment = "len isn't checked; $sp + (a) \"bad\""
-    manifest = (
-        '{"target": "active", "ops": ['
-        '{"op": "set_comment", "address": "0x1000", "comment": "' + comment.replace('"', '\\"') + '"}'
-        "]}"
-    )
-    monkeypatch.setattr("sys.stdin", io.StringIO(manifest))
-
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {"preview": False, "success": True, "results": [{"status": "verified"}]}}})
-
-    rc = bn.cli.main(["batch", "apply", "-"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "batch_apply"
-    # The free-text comment reached the bridge byte-for-byte.
-    assert calls[-1]["params"]["ops"][0]["comment"] == comment
-
-
-def _op_manifest(count):
-    import json as _json
-    return _json.dumps({"target": "active", "ops": [
-        {"op": "set_comment", "address": "0x1000", "comment": "x"}] * count})
-
-
-def test_batch_apply_refuses_a_runaway_op_count_before_sending_769(
-        monkeypatch, fake_transport, capsys, tmp_path):
-    # #769: neither the op count nor the byte size was checked, so a runaway
-    # generator's manifest was read, serialized and sent -- to be met with a
-    # bare "request too large" that named neither the limit nor a remedy.
-    # Refuse client-side, and say what to do about it.
-    path = tmp_path / "big.json"
-    path.write_text(_op_manifest(6000))
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {}}})
-
-    rc = bn.cli.main(["batch", "apply", str(path), "--preview"])
-
-    assert rc == 3                       # invalid_request, like every preflight
-    assert calls == []                   # the whole point: nothing was sent
-    out = capsys.readouterr().out
-    assert "6000 operations" in out and "5000 limit" in out
-    assert "BN_BATCH_APPLY_MAX_OPS" in out
-
-
-def test_batch_apply_op_ceiling_is_raisable_and_disablable_769(
-        monkeypatch, fake_transport, capsys, tmp_path):
-    # A guard with no escape hatch is a wall. `0` disables the check outright
-    # and a number raises it -- both must let the same manifest through.
-    path = tmp_path / "big.json"
-    path.write_text(_op_manifest(6000))
-
-    for value in ("0", "9000"):
-        monkeypatch.setenv("BN_BATCH_APPLY_MAX_OPS", value)
-        calls = fake_transport({"batch_apply": {"ok": True, "result": {
-            "preview": True, "success": True, "results": [{"status": "verified"}]}}})
-        rc = bn.cli.main(["batch", "apply", str(path), "--preview"])
-        assert rc == 0, value
-        assert calls and calls[-1]["op"] == "batch_apply", value
-
-
-def test_batch_apply_ordinary_manifest_is_untouched_by_the_guard_769(
-        monkeypatch, fake_transport, capsys, tmp_path):
-    # Must-not-fire twin: the guard exists for a runaway, not for real work.
-    path = tmp_path / "small.json"
-    path.write_text(_op_manifest(50))
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {
-        "preview": True, "success": True, "results": [{"status": "verified"}]}}})
-
-    rc = bn.cli.main(["batch", "apply", str(path), "--preview"])
-
-    assert rc == 0
-    assert len(calls[-1]["params"]["ops"]) == 50
-
-
-def test_batch_apply_op_ceiling_is_strict_at_both_sides_of_the_boundary_769(
-        monkeypatch, fake_transport, capsys, tmp_path):
-    # #769 review finding 2: no test pinned the comparison, so turning
-    # `>` into `>=` left every new test green. The ceiling is a MAXIMUM --
-    # exactly max_ops is allowed and max_ops+1 is not -- and an off-by-one
-    # here silently rejects a batch the user was told was legal.
-    monkeypatch.setenv("BN_BATCH_APPLY_MAX_OPS", "50")
-    at = tmp_path / "at.json"
-    at.write_text(_op_manifest(50))
-    over = tmp_path / "over.json"
-    over.write_text(_op_manifest(51))
-
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {
-        "preview": True, "success": True, "results": [{"status": "verified"}]}}})
-    assert bn.cli.main(["batch", "apply", str(at), "--preview"]) == 0
-    assert len(calls[-1]["params"]["ops"]) == 50      # AT the cap: allowed
-
-    calls2 = fake_transport({"batch_apply": {"ok": True, "result": {}}})
-    assert bn.cli.main(["batch", "apply", str(over), "--preview"]) == 3
-    assert calls2 == []                                # one over: refused
-
-
-def test_batch_apply_byte_limit_override_only_tightens_769(monkeypatch):
-    from bn.wire_limits import MAX_REQUEST_BYTES, batch_apply_max_bytes
-
-    monkeypatch.delenv("BN_BATCH_APPLY_MAX_BYTES", raising=False)
-    assert batch_apply_max_bytes() == MAX_REQUEST_BYTES
-    monkeypatch.setenv("BN_BATCH_APPLY_MAX_BYTES", "2048")
-    assert batch_apply_max_bytes() == 2048
-    # The bridge's 32 MiB wire limit is hard. The override cannot make a
-    # request that the bridge refuses suddenly valid, even with 0.
-    monkeypatch.setenv("BN_BATCH_APPLY_MAX_BYTES", str(MAX_REQUEST_BYTES * 2))
-    assert batch_apply_max_bytes() == MAX_REQUEST_BYTES
-    monkeypatch.setenv("BN_BATCH_APPLY_MAX_BYTES", "0")
-    assert batch_apply_max_bytes() == MAX_REQUEST_BYTES
-    monkeypatch.setenv("BN_BATCH_APPLY_MAX_BYTES", "not-a-number")
-    assert batch_apply_max_bytes() == MAX_REQUEST_BYTES
-
-
-def test_batch_apply_byte_guard_ignores_manifest_whitespace_769(
-        monkeypatch, fake_transport, tmp_path):
-    # The transport measures the serialized request, not the source file.
-    # Both documents parse to the same params despite their different sizes.
-    import json as _json
-    monkeypatch.setenv("BN_BATCH_APPLY_MAX_OPS", "0")
-    ops = _json.loads(_op_manifest(40))
-    compact = tmp_path / "c.json"
-    compact.write_text(_json.dumps(ops))
-    pretty = tmp_path / "p.json"
-    pretty.write_text(_json.dumps(ops, indent=2))
-    assert len(pretty.read_bytes()) > len(compact.read_bytes()) + 500
-
-    sent = []
-    for path in (compact, pretty):
-        calls = fake_transport({"batch_apply": {"ok": True, "result": {
-            "preview": True, "success": True, "results": [{"status": "verified"}]}}})
-        assert bn.cli.main(["batch", "apply", str(path), "--preview"]) == 0
-        sent.append(calls[-1]["params"])
-    assert sent[0] == sent[1]
-
-
-def test_batch_apply_malformed_limit_env_falls_back_not_crashes_769(
-        monkeypatch, fake_transport, capsys, tmp_path):
-    # A typo'd env var must not turn a valid command into a hard failure --
-    # this is a guard, not a config parser. The default ceiling still applies.
-    monkeypatch.setenv("BN_BATCH_APPLY_MAX_OPS", "not-a-number")
-    path = tmp_path / "small.json"
-    path.write_text(_op_manifest(10))
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {
-        "preview": True, "success": True, "results": [{"status": "verified"}]}}})
-
-    rc = bn.cli.main(["batch", "apply", str(path), "--preview"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "batch_apply"
-
-
-def test_batch_apply_full_result_carries_top_level_ok(monkeypatch, fake_transport, capsys):
-    # #447: mutation/batch JSON used only success/committed, so `jq '.ok'` read
-    # null. Add a top-level `ok` mirroring the read-command envelope.
-    import io, json as _json
-    monkeypatch.setattr("sys.stdin", io.StringIO(
-        '{"target": "active", "ops": [{"op": "rename_function", "address": "0x1000", "name": "f"}]}'))
-    fake_transport({"batch_apply": {"ok": True, "result": {
-        "preview": False, "success": True, "committed": True,
-        "results": [{"status": "verified"}]}}})
-    rc = bn.cli.main(["batch", "apply", "-", "--format", "json"])
-    assert rc == 0
-    parsed = _json.loads(capsys.readouterr().out)
-    assert parsed["ok"] is True
-    assert parsed["success"] is True  # unchanged, additive
-
-
-def test_batch_apply_ok_false_on_failed_op(monkeypatch, fake_transport, capsys):
-    import io, json as _json
-    monkeypatch.setattr("sys.stdin", io.StringIO(
-        '{"target": "active", "ops": [{"op": "rename_function", "address": "0x1000", "name": "f"}]}'))
-    fake_transport({"batch_apply": {"ok": True, "result": {
-        "preview": False, "success": False, "committed": False,
-        "results": [{"status": "verification_failed"}]}}})
-    rc = bn.cli.main(["batch", "apply", "-", "--format", "json"])
-    parsed = _json.loads(capsys.readouterr().out)
-    assert parsed["ok"] is False
-
-
-def test_batch_apply_summary_carries_ok(monkeypatch, fake_transport, capsys):
-    import io, json as _json
-    monkeypatch.setattr("sys.stdin", io.StringIO(
-        '{"target": "active", "ops": [{"op": "rename_function", "address": "0x1000", "name": "f"}]}'))
-    fake_transport({"batch_apply": {"ok": True, "result": {
-        "preview": False, "success": True, "committed": True,
-        "results": [{"status": "verified"}]}}})
-    rc = bn.cli.main(["batch", "apply", "-", "--summary", "--format", "json"])
-    assert rc == 0
-    parsed = _json.loads(capsys.readouterr().out)
-    assert parsed["kind"] == "mutation_summary"
-    assert parsed["ok"] is True
-
-
-def test_batch_apply_accepts_target_flag(monkeypatch, fake_transport):
-    # #308: batch apply now accepts -t like every other mutate command; the flag
-    # supplies the manifest target when the manifest itself omits one.
-    import io
-    monkeypatch.setattr("sys.stdin", io.StringIO('{"ops": [{"op": "set_comment", "address": "0x1", "comment": "c"}]}'))
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {"success": True, "results": [{"status": "verified"}]}}})
-    rc = bn.cli.main(["batch", "apply", "-", "-t", "foo.bndb", "-i", "inst"])
-    assert rc == 0
-    assert calls[-1]["params"].get("target") == "foo.bndb"
-
-
-def test_batch_apply_cli_target_overrides_manifest(monkeypatch, fake_transport):
-    # CLI -t is the explicit per-invocation selector and WINS over a manifest
-    # "target" (#366): a fan-out agent that copies the documented {"target":"active"}
-    # example but passes a correct -t must not be sabotaged by the in-payload value.
-    import io
-    monkeypatch.setattr("sys.stdin", io.StringIO('{"target": "active", "ops": []}'))
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {"success": True, "results": [{"status": "verified"}]}}})
-    rc = bn.cli.main(["batch", "apply", "-", "-t", "fromflag", "-i", "inst"])
-    assert rc == 0
-    assert calls[-1]["params"].get("target") == "fromflag"
-
-
-def test_batch_apply_manifest_target_used_when_no_flag(monkeypatch, fake_transport):
-    # Without -t, the manifest "target" is still honored.
-    import io
-    monkeypatch.setattr("sys.stdin", io.StringIO('{"target": "explicit", "ops": []}'))
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {"success": True, "results": [{"status": "verified"}]}}})
-    rc = bn.cli.main(["batch", "apply", "-", "-i", "inst"])
-    assert rc == 0
-    assert calls[-1]["params"].get("target") == "explicit"
-
-
-def test_batch_apply_manifest_target_beats_an_ambient_selector(monkeypatch, fake_transport):
-    """#676 item 11, round 4: `batch apply` is a DESTRUCTIVE op, and the #366
-    override above is written for "the explicit per-invocation selector". An
-    exported `BN_TARGET` -- or a sticky pin -- is not one: both are AMBIENT,
-    the class of value a bare destructive `bn close` already refuses to be
-    steered by, and `_apply_sticky_defaults` marks them for exactly this
-    question.
-
-    Letting them through here dispatched the WHOLE manifest at the ambient
-    selector and silently discarded the target the manifest itself named: every
-    op ran against a binary the caller never named on this command line, and
-    the file's own statement of intent was thrown away without a word.
-
-    The two ambient sources are asserted as a PAIR because they must behave
-    alike -- the env half alone would stay green while the pin still won, and
-    the whole argument for the export is that it is the pin's equal minus the
-    cross-agent clobber.
-    """
-    import io
-
-    from bn import session_state
-
-    responses = {"batch_apply": {"ok": True, "result": {
-        "success": True, "results": [{"status": "verified"}]}}}
-
-    monkeypatch.setattr("sys.stdin", io.StringIO('{"target": "manifest.bin", "ops": []}'))
-    monkeypatch.setenv("BN_TARGET", "exported.bin")
-    env_calls = fake_transport(responses)
-    assert bn.cli.main(["batch", "apply", "-", "-i", "prfleet-nonexistent-889"]) == 0
-
-    monkeypatch.delenv("BN_TARGET")
-    monkeypatch.setattr(session_state, "read", lambda: {"target": "pinned.bin"})
-    monkeypatch.setattr("sys.stdin", io.StringIO('{"target": "manifest.bin", "ops": []}'))
-    pin_calls = fake_transport(responses)
-    assert bn.cli.main(["batch", "apply", "-", "-i", "prfleet-nonexistent-889"]) == 0
-
-    assert env_calls[-1]["params"].get("target") == "manifest.bin", (
-        "an exported BN_TARGET must not override the manifest's own target on "
-        f"a destructive batch apply; it sent {env_calls[-1]['params'].get('target')!r}")
-    assert pin_calls[-1]["params"].get("target") == "manifest.bin", (
-        "a sticky pin must not override the manifest's own target either; it "
-        f"sent {pin_calls[-1]['params'].get('target')!r}")
-    # ONE selector on the wire. `batch_apply` resolves the manifest's target
-    # (bridge `_batch_apply_selector`, read by the binder AND the destructive
-    # gate), so a demoted ambient value riding on the ENVELOPE beside it would
-    # be a second, contradictory claim -- and the byte guard counts one
-    # selector, not two different ones.
-    assert [c[-1]["target"] for c in (env_calls, pin_calls)] == [None, None], (
-        "the demoted ambient selector must not ride on the request envelope "
-        f"either: {env_calls[-1]['target']!r} / {pin_calls[-1]['target']!r}")
-
-
-def test_batch_apply_ambient_selector_still_fills_a_manifest_that_names_none(
-        monkeypatch, fake_transport):
-    """Must-not-fire twin: ambience demotes the CLI value, it does not delete it.
-
-    A manifest with no "target" of its own has named nothing to protect, so the
-    ambient selector is still the best answer available -- refusing it there
-    would break the single-agent convenience `BN_TARGET` exists for and push
-    the request onto the bridge's focused-tab fallback. Without this half, the
-    sibling above is satisfiable by ignoring an ambient target everywhere.
-    """
-    import io
-
-    monkeypatch.setattr("sys.stdin", io.StringIO('{"ops": []}'))
-    monkeypatch.setenv("BN_TARGET", "exported.bin")
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {
-        "success": True, "results": [{"status": "verified"}]}}})
-    assert bn.cli.main(["batch", "apply", "-", "-i", "prfleet-nonexistent-889"]) == 0
-    assert calls[-1]["params"].get("target") == "exported.bin"
-
-
-@pytest.mark.parametrize("instance_source", ["flag", "environment"])
-@pytest.mark.parametrize("ambient_source", ["export", "pin"])
-def test_batch_apply_instance_placeholder_does_not_adopt_ambient_target(
-        monkeypatch, fake_transport, instance_source, ambient_source):
-    """An instance-id placeholder names the bridge's single open target.
-
-    Removing the placeholder must not turn the manifest into one that never
-    named a target: an ambient selector would redirect every destructive op.
-    Check the payload and the request envelope, including when neither -i nor
-    -t appears on the command line.
-    """
-    import io
-
-    from bn import session_state
-
-    instance = "bridge_17"
-    monkeypatch.setattr("sys.stdin", io.StringIO(
-        '{"target": "bridge_17", "ops": [{"op": "set_comment", '
-        '"address": "0x1000", "comment": "reviewed"}]}'))
-    monkeypatch.delenv("BN_TARGET", raising=False)
-    monkeypatch.delenv("BN_INSTANCE", raising=False)
-    monkeypatch.setattr(session_state, "read", lambda: {})
-    if ambient_source == "export":
-        monkeypatch.setenv("BN_TARGET", "other.bin")
-    else:
-        monkeypatch.setattr(session_state, "read",
-                            lambda: {"target": "other.bin"})
-
-    argv = ["batch", "apply", "-"]
-    if instance_source == "flag":
-        argv = ["-i", instance, *argv]
-    else:
-        monkeypatch.setenv("BN_INSTANCE", instance)
-    calls = fake_transport({"batch_apply": {"ok": True, "result": {
-        "success": True, "results": [{"status": "verified"}]}}})
-
-    assert bn.cli.main(argv) == 0
-    assert calls[-1]["op"] == "batch_apply"
-    assert calls[-1]["target"] is None
-    assert "target" not in calls[-1]["params"]
 
 
 @pytest.mark.parametrize("argv, expected", [
@@ -1246,7 +359,6 @@ def test_strings_query_text_counts_dropped_metadata_noise_1037(fake_transport, c
     assert calls[-1]["params"]["include_noise"] is False
     bn.cli.main(["strings", "--target", "active", "--query", "sock", "--include-noise"])
     assert calls[-1]["params"]["include_noise"] is True
-
 
 
 def test_strings_query_value_can_look_like_flag(monkeypatch, capsys):
@@ -1904,26 +1016,6 @@ def test_py_exec_accepts_positional_code(monkeypatch):
     assert captured["params"]["script"] == "print('hi')"
 
 
-def test_batch_apply_drops_instance_id_target(monkeypatch):
-    """A fan-out agent putting the --instance id in the manifest target has it
-    dropped, so the instance's single open target resolves (#227)."""
-    captured = {}
-
-    def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None, spawn_missing_named=False):
-        captured["params"] = params
-        captured["instance_id"] = instance_id
-        return {"ok": True, "result": {"results": [{"status": "verified"}], "status": "verified"}}
-    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
-    import io
-    manifest = '{"target": "my_inst", "ops": []}'
-    monkeypatch.setattr("sys.stdin", io.StringIO(manifest))
-    rc = bn.cli.main(["--instance", "my_inst", "batch", "apply", "-"])
-    assert rc == 0
-    assert "target" not in captured["params"]      # instance-id target was dropped
-
-
-
-
 def test_bare_py_arg_hints_at_exec_subcommand(capsys):
     # `bn py '<code>'` is the natural (wrong) shape; argparse rejects the code as
     # an invalid subcommand choice. A single-subcommand group must point at the
@@ -2140,25 +1232,6 @@ def test_data_symbols_pages_and_prints_a_resume_footer(fake_transport, capsys):
     assert "--offset 2" in out
 
 
-def test_batch_rejects_explicit_empty_manifest_target(fake_transport, monkeypatch, capsys, tmp_path):
-    # #690 r4: a manifest {"target": ""} (an unset shell variable templated
-    # into the file) must error like `-t ""` does -- not ride the focused-tab
-    # convenience, and not be silently overwritten by a sticky pin.
-    import json as _json
-    manifest = tmp_path / "batch.json"
-    manifest.write_text(_json.dumps({"target": "", "ops": [{"op": "rename_symbol"}]}))
-    for sticky in ({}, {"target": "beta.so"}):
-        calls = fake_transport({})
-        monkeypatch.setattr(bn.cli.session_state, "read", lambda s=sticky: s)
-
-        rc = bn.cli.main(["batch", "apply", str(manifest)])
-
-        assert rc == 2, sticky
-        assert calls == [], sticky
-        err = capsys.readouterr().err
-        assert "Manifest" in err and "target is empty" in err, sticky
-
-
 def test_fanout_all_instances_rejects_explicit_empty_target(fake_transport, monkeypatch, capsys):
     # #690 r4: the --all-instances fan-out branch returns before
     # _resolve_target, so it needs the same explicit-empty rejection -- the
@@ -2208,10 +1281,7 @@ _COUNT_SIBLINGS = [
     (["sections", "--count"], "sections --count", "sections"),
     (["strings", "--count"], "strings --count", "strings"),
     (["types", "--count"], "types --count", "types"),
-    (["class", "list", "--count"], "class list --count", "class_list"),
-    (["go", "functions", "--count"], "go functions --count", "go_functions"),
     (["imports", "--summary"], "imports --summary", "imports"),
-    (["go", "functions", "--summary"], "go functions --summary", "go_functions"),
 ]
 
 
@@ -2287,7 +1357,7 @@ def test_the_refusal_names_the_mode_the_caller_actually_used_899():
         ns = argparse.Namespace(limit=5, offset=0, sort="address",
                                 reverse=False, summary=False)
         try:
-            _refuse_count_only_slices(ns, command="go functions", mode=mode)
+            _refuse_count_only_slices(ns, command="imports", mode=mode)
         except BridgeError as exc:
             seen[mode] = str(exc)
 
@@ -2321,7 +1391,6 @@ def test_imports_count_alone_still_counts(fake_transport):
 
 
 @pytest.mark.parametrize("argv_tail", [
-    ["batch", "apply", "{fifo}"],
     ["py", "exec", "--target", "active", "--script", "{fifo}"],
 ])
 def test_fifo_file_input_is_refused_not_hung(fake_transport, capsys, tmp_path, argv_tail):
@@ -2380,7 +1449,6 @@ def test_read_bytes_encoding_discloses_a_capped_read_827(fake_transport, capsys,
     payload = json.loads(capsys.readouterr().out)
     assert payload["summary"]["capped"] is True
     assert payload["summary"]["requested_length"] == 200000
-
 
 
 _READING_REFERENCE = (
@@ -2724,15 +1792,11 @@ _COVERED_IN_FORMATTERS = "covered by tests/test_cli_formatters.py"
 
 _MISC_TEXT_RENDERERS: dict[str, tuple[tuple[str, ...], ...] | str] = {
     "_exports_count_text": (("count",),),
-    "_go_functions_count_text": (("count",),),
     "_imports_count_text": (("count",), ("self_defined_excluded",)),
     "_sections_count_text": (("count",),),
     "_strings_count_text": (("count",), ("filtered",)),
     "_render_data_symbols_text": _COVERED_IN_FORMATTERS,
     "_render_data_vars_text": _COVERED_IN_FORMATTERS,
-    "_render_function_bundle_text": _COVERED_IN_FORMATTERS,
-    "_render_go_functions_summary_text": _COVERED_IN_FORMATTERS,
-    "_render_go_functions_text": _COVERED_IN_FORMATTERS,
     "_render_imports_summary_text": _COVERED_IN_FORMATTERS,
     "_render_mangled_name_address_list_text": _COVERED_IN_FORMATTERS,
     "_render_name_address_list_text": _COVERED_IN_FORMATTERS,
@@ -3291,8 +2355,6 @@ def _is_estimate_envelope(out: str) -> bool:
 # and `exports`) deliberately do not advertise the flag; use their leaf reads.
 _ESTIMATE_SUPPORTED_READ_PATHS = {
     ("target", "info"),
-    ("class", "list"),
-    ("class", "show"),
     ("dataflow", "defuse"),
     ("dataflow", "callgraph"),
     ("dataflow", "values"),
@@ -3306,31 +2368,17 @@ _ESTIMATE_SUPPORTED_READ_PATHS = {
     ("function", "cfg"),
     ("xrefs",),
     ("callsites",),
-    ("evidence", "function"),
-    ("evidence", "xrefs"),
-    ("evidence", "table"),
-    ("evidence", "calls"),
-    ("evidence", "virtual-call"),
-    ("evidence", "surface"),
-    ("evidence", "message"),
-    ("evidence", "orient"),
-    ("evidence", "init"),
     ("strings",),
     ("imports",),
     ("exports", "list"),
     ("sections",),
     ("data", "vars"),
     ("data", "symbols"),
-    ("go", "functions"),
-    ("bundle", "function"),
     ("read",),
     ("comment", "list"),
     ("comment", "get"),
     ("proto", "get"),
     ("local", "list"),
-    ("tag", "types"),
-    ("tag", "get"),
-    ("tag", "list"),
     ("types", "show"),
     ("struct", "show"),
 }
@@ -3564,7 +2612,7 @@ def test_estimate_output_is_not_advertised_on_mutations_or_side_effecting_comman
         assert not calls, argv                 # and NO side effect
 
     for path in (["save"], ["close"], ["target", "close"], ["load"], ["refresh"],
-                 ["py", "exec"], ["go", "rename"], ["batch", "apply"]):
+                 ["py", "exec"]):
         current = parser
         for name in path:
             action = next(a for a in current._actions

@@ -5,7 +5,7 @@ description: "Opt-in Binary Ninja native project workflows: share one owner brid
 
 # bn-projects
 
-Project workflows require a **Binary Ninja build/license with native project API support**. This guidance is **opt-in regardless of license**: `bn skill install` excludes `bn-projects`; `bn skill install projects` installs only `bn-projects`. Installing the skill does not check or grant a license, change Binary Ninja capabilities, or start a project. Use `bn` for ordinary reads, mutations, and lifecycle, and `bn-kernel` for retained-Python reads.
+Project workflows require a **Binary Ninja build/license with native project API support**. This guidance is **opt-in regardless of license**: `bn skill install` excludes `bn-projects`; `bn skill install projects` installs only `bn-projects`. Installing the skill does not check or grant a license, change Binary Ninja capabilities, or start a project. Use `bn` for ordinary reads, mutations, and lifecycle.
 
 With this workflow opted in, when entering a supported extracted Linux or Android firmware root, automatically create or open its project with `bn project init`, then import the program explicitly before loading it. Do not substitute raw-path `bn load` for project loading.
 

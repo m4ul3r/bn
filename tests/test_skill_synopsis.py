@@ -28,15 +28,13 @@ SKILL_DIR = Path(__file__).resolve().parents[1] / "skills" / "bn"
 # checked the other way round: `tests/skill_evals/bn` asks an agent for verdicts
 # the references must supply, so run it before and after a compression.
 SIZE_BUDGETS = {
-    "SKILL.md": 6_000,
-    "reference/reading.md": 27_000,
+    "SKILL.md": 5_500,
+    "reference/reading.md": 24_500,
     "reference/dataflow.md": 2_500,
-    "reference/evidence.md": 12_500,
-    "reference/classes.md": 13_500,
     "reference/decompile_warnings.md": 14_000,
     "reference/install.md": 7_000,
-    "reference/mutating.md": 26_000,
-    "reference/runtime.md": 21_000,
+    "reference/mutating.md": 16_500,
+    "reference/runtime.md": 20_000,
 }
 
 

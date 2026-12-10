@@ -60,7 +60,7 @@ def test_registry_publishes_the_bridge_bn_environment_1076(monkeypatch, tmp_path
     monkeypatch.setenv("HOME_SECRET", "not-bn")
     for cli_only in ("BN_INSTANCE", "BN_TARGET", "BN_REQUEST_TIMEOUT", "BN_NO_WAIT",
                      "BN_SPAWN_TIMEOUT", "BN_SPILL_TOKENS", "BN_SPILL_RETENTION_DAYS",
-                     "BN_BATCH_APPLY_MAX_OPS", "BN_BATCH_APPLY_MAX_BYTES", "BN_PLUGIN_DIR"):
+                     "BN_PLUGIN_DIR"):
         monkeypatch.setenv(cli_only, "cli-side")
     module = _load_bridge(monkeypatch)
     inst = module.BinaryNinjaBridge(instance_id="env1")
@@ -1550,7 +1550,6 @@ def test_start_refuses_a_reachable_socket_the_listing_does_not_name(
         server.close()
 
 
-
 def test_start_falls_back_to_the_connect_probe_where_no_listing_exists(
         monkeypatch, tmp_path):
     """The one documented exception to "an unprovable answer keeps the file".
@@ -1591,7 +1590,6 @@ def test_start_without_a_listing_still_refuses_a_socket_that_answers(
         inst.start()
 
     assert inst.socket_path.exists()
-
 
 
 def test_start_bridge_clears_global_when_start_raises(monkeypatch):

@@ -786,7 +786,6 @@ def test_parse_elf_file_is_none_for_non_elf_missing_or_directory(tmp_path):
     assert parse_elf_file(str(tmp_path / "empty.so")) is None
 
 
-
 def _parse_fifo_in_worker(path, connection):
     try:
         connection.send("ready")

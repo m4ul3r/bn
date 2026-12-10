@@ -1594,7 +1594,8 @@ def _unresolved_jump_warning(func, row: dict[str, Any], inline: bool) -> dict[st
     steps.append(
         "stores in this decompile that write code or table addresses into what the jump "
         "reads may name the targets or their table; "
-        "a table a store names is read with `bn read <address> <length>`. "
+        "a table a store names is read with `bn read <address> 64` (raise the length "
+        "to cover its entries). "
         "For a `data_<hex>` placeholder, use its hexadecimal address; "
         "resolve a symbol with `bn xrefs <symbol>` (its header gives `<address>`)")
     detail = (

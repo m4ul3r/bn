@@ -453,7 +453,7 @@ def test_target_info_text_renders_existing_annotations():
 
     # An unreadable count keeps the line and says so, rather than rendering a
     # confident "0 comments" for a view whose annotations nobody could read
-    # (#619/#733 F2) -- the shape the orient card is pinned on too.
+    # (#619/#733 F2).
     unreadable = _render_target_info_text_with_annotations({
         "selector": "shared.bndb", "existing_annotations": {
             "comments": "many", "function_comments": 3, "user_symbols": 12,
@@ -478,12 +478,11 @@ def test_target_info_text_renders_existing_annotations():
 
 def test_text_faces_print_the_source_verified_verdict():
     """Review round 3 P3: the JSON `source_verified` verdict was absent from
-    both text faces (only the hint sentence carried it). The existing-
-    annotations line of `target info` and `evidence orient` prints
+    the text face (only the hint sentence carried it). The existing-
+    annotations line of `target info` prints
     `source-verified=true|false|unknown` (unknown = the bridge's explicit null);
     an older bridge that never sent the key prints the line unchanged."""
     from bn.commands.binary import _render_target_info_text_with_annotations
-    from bn.formatters import _render_orient_text
 
     def block(**extra):
         return {"comments": 1, "function_comments": 0, "user_symbols": 2,
@@ -494,17 +493,10 @@ def test_text_faces_print_the_source_verified_verdict():
             "selector": "shared.bndb", "existing_annotations": block(source_verified=verdict)})
         assert ("opened-from-database=True, restored-from-cache=False, "
                 f"source-verified={printed}") in info, info
-        orient = _render_orient_text({
-            "target": {"selector": "shared.bndb"},
-            "existing_annotations": block(source_verified=verdict)})
-        assert ("opened-from-database=True, restored-from-cache=False, "
-                f"source-verified={printed}") in orient, orient
 
     legacy = _render_target_info_text_with_annotations({
         "selector": "shared.bndb", "existing_annotations": block()})
     assert "source-verified" not in legacy, legacy
-    assert "source-verified" not in _render_orient_text({
-        "target": {"selector": "shared.bndb"}, "existing_annotations": block()})
 
 
 def test_target_info_verbose_renders_segments():

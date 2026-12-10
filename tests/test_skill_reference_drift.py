@@ -50,15 +50,14 @@ COMMAND_INDEX_HEADING = "## Command index"
 # allow-list cannot outlive a command rename (#627).
 #
 # The placement is the point: asking only whether a group appears SOMEWHERE in
-# the index let the whole read-side entry for `tag` and `go` be deleted while
-# their mutate-side entries kept the guard green -- and an agent that cannot
-# find `tag list` on the Read line does not run it.
+# the index lets a read-side entry be deleted while a mutate-side entry keeps the
+# guard green -- and an agent that cannot find a read on the Read line does not
+# run it.
 REQUIRED_INDEX_GROUPS = {
     "capabilities": ("Discover",),
     "dataflow": ("Dataflow",),
     "exports": ("Read",),
-    "tag": ("Read", "Mutate"),
-    "go": ("Read", "Mutate"),
+    "function": ("Read", "Mutate"),
 }
 
 # Commands deliberately NOT advertised in the Command index. This is the
@@ -1073,7 +1072,7 @@ def test_the_command_index_is_readable(skill):
 # no test noticing. A rename must update this pin AND every skill sentence that
 # names the category, in the same commit.
 EXPECTED_INDEX_CATEGORIES = {
-    SKILL: frozenset({"Read", "Evidence", "Dataflow", "Classes", "Mutate", "Discover",
+    SKILL: frozenset({"Read", "Dataflow", "Mutate", "Discover",
                       "Session", "Tooling", "Escape hatch"}),
     PROJECT_SKILL: frozenset({"Projects", "Findings"}),
 }
@@ -1147,29 +1146,6 @@ def test_project_reference_documents_every_project_command_including_pin_writers
     assert not project_commands - documented, (
         f"project commands missing from bn-projects: {sorted(project_commands - documented)}"
     )
-
-
-def test_mutating_reference_documents_every_batch_op(mutation_engine):
-    """#650: `mutation_engine.REQUIRED_FIELDS` defines 16 batch ops; `mutating.md`
-    used to name TWO. Every op AND every required field name must be documented --
-    a guessed field name fails at apply time and, the batch being atomic, takes
-    every good op with it (one agent lost 12 that way)."""
-    text = MUTATING.read_text(encoding="utf-8")
-    missing_ops = [op for op in mutation_engine.REQUIRED_FIELDS if f"`{op}`" not in text]
-    assert not missing_ops, f"batch ops undocumented in mutating.md: {missing_ops}"
-
-    missing_fields = []
-    for op, fields in mutation_engine.REQUIRED_FIELDS.items():
-        for field in fields:
-            if f"`{field}`" not in text:
-                missing_fields.append(f"{op}.{field}")
-    assert not missing_fields, (
-        f"required batch fields undocumented in mutating.md: {missing_fields}")
-
-    for op, groups in mutation_engine.REQUIRED_ONE_OF.items():
-        for group in groups:
-            for field in group:
-                assert f"`{field}`" in text, f"{op} one-of field {field!r} undocumented"
 
 
 def test_mutating_reference_documents_the_output_flags(mutation_engine):
@@ -1430,122 +1406,3 @@ def test_an_absence_claim_binds_to_the_name_it_denies():
     assert bound_absence_claims("`--alpha` was retired years ago.",
                                 _DOC_FLAG, _ABSENCE_CLAIM) == set()
 
-
-def test_go_rename_reference_states_the_scope_the_bridge_enforces(monkeypatch):
-    """`go rename` is the one bulk mutation, and its safety claim is its SCOPE:
-    auto-named functions only, so a manual name is never overwritten and the op
-    is idempotent. A round-21 lens inverted that sentence -- "renames every
-    function ... NOT idempotent" -- with every guard green, which is a doc an
-    agent could act on to destroy its own naming work.
-
-    Executed against the bridge predicate the claim is about, not quoted.
-    """
-    # Through the `_bridge_fakes` seam, not a bare import: `bn_agent_bridge.
-    # bridge` imports `binaryninja.plugin`, so a bare import only worked when
-    # some earlier module in the same process had already cached the bridge --
-    # which made this test pass serially and fail under `-n` on whichever
-    # worker drew it first.
-    from _bridge_fakes import _load_bridge
-
-    _is_go_rename_auto_name = _load_bridge(monkeypatch)._is_go_rename_auto_name
-
-    text = MUTATING.read_text(encoding="utf-8")
-    prose = " ".join(text.split())
-    assert "renames **auto-named `sub_*`/`nullsub_*` functions only**" in prose, (
-        "the reference no longer states `go rename`'s scope, which is its only "
-        "safety property"
-    )
-    assert "idempotent and safe to re-run" in prose, (
-        "the reference no longer states that `go rename` is idempotent"
-    )
-    # The predicate really is auto-names-only, in both directions.
-    assert _is_go_rename_auto_name("sub_401000", 0x401000)
-    assert _is_go_rename_auto_name("nullsub_12", 0x401000)
-    assert not _is_go_rename_auto_name("player_update", 0x401000), (
-        "a manual name must never be replaceable, which is what the reference "
-        "promises and what makes a re-run safe"
-    )
-    # ...and "auto" is judged against THIS address, not any sub_ name.
-    assert not _is_go_rename_auto_name("sub_401000", 0x402000)
-
-
-def test_go_rename_reference_lists_exactly_the_flags_it_takes():
-    """The reference says `go rename` takes the standard mutation flags "and
-    nothing else", which is an EXHAUSTIVE claim -- so it is compared against the
-    parser as a set. Presence-only checking let a lens append a nonexistent
-    `--dry-run` to that very list."""
-    import argparse
-
-    import bn.cli
-
-    parser = bn.cli.build_parser()
-    args = parser.parse_args(["go", "rename"])
-    del args
-    prose = " ".join(MUTATING.read_text(encoding="utf-8").split())
-    listed = re.search(
-        r"It takes the standard mutation flags \(([^)]*)\) and nothing else\.", prose)
-    assert listed, (
-        "the reference no longer states `go rename`'s flag list, so it can grow "
-        "a flag the CLI does not have"
-    )
-    # The same token the doc-wide sweep uses, so a `--Force` invented inside
-    # this EXHAUSTIVE list is not invisible to the cell that owns the list.
-    claimed = {match[0] for match in _DOC_FLAG.finditer(listed.group(1))}
-
-    def subparser(path: list[str]) -> argparse.ArgumentParser:
-        current = parser
-        for name in path:
-            action = next(a for a in current._actions
-                          if isinstance(a, argparse._SubParsersAction))
-            current = action.choices[name]
-        return current
-
-    real = {opt for action in subparser(["go", "rename"])._actions
-            for opt in action.option_strings if opt.startswith("--")}
-    # The flags every command carries are not this command's own surface.
-    shared = {opt for action in parser._actions
-              for opt in action.option_strings if opt.startswith("--")}
-    # ...nor is an ALIAS of a flag already listed. The same document declares
-    # them (`--verbose` (alias `--diffs`)), so the mapping is read off the doc
-    # rather than hardcoded here: dropping an alias declaration makes this claim
-    # stop adding up, which is the right direction to fail in.
-    # The declaration reads `<flags>` (alias `--x`), and <flags> is sometimes a
-    # PHRASE (`--format json --summary` (alias `--quiet`)), so the alias is tied
-    # to every flag in the run just before it.
-    aliases: dict[str, set[str]] = {}
-    for match in re.finditer(r"(?P<canonical>(?:`[^`]+`[ ]?)+)"
-                             r"\(alias `(?P<alias>--[\w-]+)`\)", prose):
-        aliases.setdefault(match["alias"], set()).update(
-            re.findall(r"--[\w-]+", match["canonical"]))
-    # An alias declaration is itself a claim about the parser, and until round 22
-    # it was taken on the document's word: declaring a FALSE alias dropped a real
-    # flag out of an EXHAUSTIVE list with the suite green. So each declared pair
-    # is checked to be a real alias -- both spellings known, and both carried by
-    # the SAME argparse action, which is what "alias" means.
-    by_option = {opt: action
-                 for action in subparser(["go", "rename"])._actions
-                 for opt in action.option_strings}
-    # The canonical side may be a PHRASE naming several flags
-    # (`--format json --summary` (alias `--quiet`)), so the alias must share its
-    # action with at LEAST one of them -- that is what makes it an alias -- and
-    # only those genuine partners may excuse it from the exhaustive list.
-    real_aliases: dict[str, set[str]] = {}
-    for alias, canonicals in aliases.items():
-        if alias not in by_option:
-            continue                  # not one of this command's options
-        partners = {canonical for canonical in canonicals
-                    if by_option.get(canonical) is by_option[alias]}
-        assert partners, (
-            f"the reference declares `{alias}` an alias of "
-            f"{sorted(canonicals)}, but the parser carries it on none of their "
-            "options, so the exhaustive flag list below is excusing a flag it "
-            "should name"
-        )
-        real_aliases[alias] = partners
-    own = {opt for opt in real - shared
-           if not (real_aliases.get(opt, set()) & claimed)}
-    assert claimed == own, (
-        f"the reference lists {sorted(claimed)} for `go rename` and says that is "
-        f"all of them; the parser defines {sorted(own)} beyond the shared flags "
-        f"and the aliases the document declares ({aliases})"
-    )

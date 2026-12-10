@@ -426,36 +426,14 @@ def test_go_rename_is_not_write_locked(monkeypatch):
     assert "go_rename" not in bridge.REGISTRY.write_locked_ops()
 
 
-def test_go_rename_summary_transform_removal_is_caught_by_the_sweep(monkeypatch):
-    """Major-2 fix verification: prove the NEW sweep actually covers
-    `go_rename`, by running the SAME sweep code
-    (`test_every_mutating_op_has_safe_summary_wiring` calls `_sweep`) with
-    `go_rename`'s `summary_transform` wiring simulated as dropped -- the
-    actual #683 regression -- and showing it fails. Not a bespoke re-check:
-    `_sweep` is the identical function the production guard runs.
-
-    `go_rename`'s bridge binder is bespoke (does not delegate to
-    `bridge._mutation()`) and `go_rename` is not in `AUDITED_BESPOKE_SAFE_OPS`,
-    so it depends entirely on the CLI-side `summary_transform` this test
-    strips."""
-    bridge = _load_bridge(monkeypatch)
-    commands = _real_commands()
-    cli_wiring = dict(_cli_summary_wiring(commands))
-    assert "go_rename" in cli_wiring          # now inside the swept population at all
-    assert cli_wiring["go_rename"] is True    # currently wired safely
-    cli_wiring["go_rename"] = False           # simulate the #683 regression
-    with pytest.raises(AssertionError, match="go_rename"):
-        _sweep(cli_wiring, bridge.REGISTRY.spec, commands)
-
-
 def test_helper_mediated_mutate_call_site_is_flagged(tmp_path, monkeypatch):
     """#720: the #684 population is DERIVED from each registered handler's OWN
     source, so a handler that delegates to a module-level helper which calls
     `_mutate()` drops its op out of the sweep entirely -- and invisibly, because
     `assert cli_wiring` only notices TOTAL extractor breakage.
 
-    Proven on a scratch MIRROR of a real commands module (`commands/tags.py`):
-    byte-identical first as a control, then with its `_tag_add` `_mutate()` call
+    Proven on a scratch MIRROR of a real commands module (`commands/mutation.py`):
+    byte-identical first as a control, then with its `_comment_set` `_mutate()` call
     MOVED into an appended module-level helper and the vacated lines padded so
     every other line number is unchanged. Both are compared through
     `_assert_scan_accounted_for`, the same comparison the sweep runs. The
@@ -473,9 +451,9 @@ def test_helper_mediated_mutate_call_site_is_flagged(tmp_path, monkeypatch):
     """
     bridge = _load_bridge(monkeypatch)
     package_root = Path(cli.__file__).resolve().parent
-    scratch_module = tmp_path / "commands" / "tags.py"
+    scratch_module = tmp_path / "commands" / "mutation.py"
     scratch_module.parent.mkdir(parents=True)
-    scratch_module.write_text((package_root / "commands" / "tags.py").read_text())
+    scratch_module.write_text((package_root / "commands" / "mutation.py").read_text())
 
     def _is_command_handler(node: ast.AST) -> bool:
         if not isinstance(node, ast.FunctionDef):
@@ -511,24 +489,24 @@ def test_helper_mediated_mutate_call_site_is_flagged(tmp_path, monkeypatch):
     control_module_sites = _module_mutate_sites(tmp_path)
     _assert_scan_accounted_for(control_handler_sites, control_module_sites)
 
-    # The #720 shape: move `_tag_add`'s `_mutate()` call out of the handler into
+    # The #720 shape: move `_comment_set`'s `_mutate()` call out of the handler into
     # an appended module-level helper, padding the vacated lines so every other
     # line number in the module is unchanged.
     source = scratch_module.read_text()
     lines = source.splitlines(keepends=True)
-    tag_add_line = next(
-        lineno for lineno, op in _mutate_sites_in_source(source) if op == "tag_add"
+    set_comment_line = next(
+        lineno for lineno, op in _mutate_sites_in_source(source) if op == "set_comment"
     )
     call = next(node for node in ast.walk(ast.parse(source))
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "_mutate" and node.lineno == tag_add_line)
+                and node.func.id == "_mutate" and node.lineno == set_comment_line)
     moved = "".join(lines[call.lineno - 1:call.end_lineno])
     vacated = call.end_lineno - call.lineno + 1
     scratch_module.write_text(
         "".join(lines[:call.lineno - 1])
-        + "    return _tag_add_via_helper(args)\n" + "\n" * (vacated - 1)
+        + "    return _comment_set_via_helper(args)\n" + "\n" * (vacated - 1)
         + "".join(lines[call.end_lineno:])
-        + "\n\ndef _tag_add_via_helper(args):\n" + moved
+        + "\n\ndef _comment_set_via_helper(args):\n" + moved
     )
 
     handler_sites = _scratch_handler_sites()
@@ -539,16 +517,16 @@ def test_helper_mediated_mutate_call_site_is_flagged(tmp_path, monkeypatch):
             == sorted(op for _, _, op in control_module_sites))
     # ...and, because the vacated lines are padded, the ONLY handler site that
     # went away is the moved one: every other line number is unchanged.
-    assert handler_sites == control_handler_sites - {("commands/tags.py", tag_add_line,
-                                                      "tag_add")}
+    assert handler_sites == control_handler_sites - {("commands/mutation.py", set_comment_line,
+                                                      "set_comment")}
     module_only = module_sites - handler_sites
     assert len(module_only) == 1, module_only
     relpath, lineno, op = next(iter(module_only))
-    assert (relpath, op) == ("commands/tags.py", "tag_add")
+    assert (relpath, op) == ("commands/mutation.py", "set_comment")
     with pytest.raises(AssertionError) as excinfo:
         _assert_scan_accounted_for(handler_sites, module_sites)
     assert f"{relpath}:{lineno}" in str(excinfo.value)
-    assert "tag_add" in str(excinfo.value)
+    assert "set_comment" in str(excinfo.value)
 
     # Same transformation, helper OUTSIDE `commands/`: rewrite the mirror
     # WITHOUT the helper the move above appended (same delegated body, same
@@ -561,36 +539,36 @@ def test_helper_mediated_mutate_call_site_is_flagged(tmp_path, monkeypatch):
     sibling_module = tmp_path / "mutation_helpers.py"
     scratch_module.write_text(
         "".join(lines[:call.lineno - 1])
-        + "    return _tag_add_via_helper(args)\n" + "\n" * (vacated - 1)
+        + "    return _comment_set_via_helper(args)\n" + "\n" * (vacated - 1)
         + "".join(lines[call.end_lineno:])
     )
     sibling_module.write_text(
-        "\n\ndef _tag_add_via_helper(args):\n" + moved
+        "\n\ndef _comment_set_via_helper(args):\n" + moved
     )
 
     handler_sites = _scratch_handler_sites()
     module_sites = _module_mutate_sites(tmp_path)
     assert (sorted(op for _, _, op in module_sites)
             == sorted(op for _, _, op in control_module_sites))
-    assert handler_sites == control_handler_sites - {("commands/tags.py", tag_add_line,
-                                                      "tag_add")}
+    assert handler_sites == control_handler_sites - {("commands/mutation.py", set_comment_line,
+                                                      "set_comment")}
     module_only = module_sites - handler_sites
     assert len(module_only) == 1, module_only
     relpath, lineno, op = next(iter(module_only))
-    assert (relpath, op) == ("mutation_helpers.py", "tag_add")
+    assert (relpath, op) == ("mutation_helpers.py", "set_comment")
     with pytest.raises(AssertionError) as excinfo:
         _assert_scan_accounted_for(handler_sites, module_sites)
     assert f"{relpath}:{lineno}" in str(excinfo.value)
-    assert "tag_add" in str(excinfo.value)
+    assert "set_comment" in str(excinfo.value)
 
     # The sweep must actually RUN that comparison: hand `_sweep` the live
-    # registry minus the `tag add` registration -- the in-package call site then
+    # registry minus the `comment set` registration -- the in-package call site then
     # has no registered handler whose own source contains it -- and it has to
     # fail naming the orphaned site.
     commands = _real_commands()
-    unaccounted = [spec for spec in commands if spec["path"] != ("tag", "add")]
+    unaccounted = [spec for spec in commands if spec["path"] != ("comment", "set")]
     assert len(unaccounted) == len(commands) - 1
-    orphan = next(site for site in _module_mutate_sites(package_root) if site[2] == "tag_add")
+    orphan = next(site for site in _module_mutate_sites(package_root) if site[2] == "set_comment")
     with pytest.raises(AssertionError) as excinfo:
         _sweep(_cli_summary_wiring(unaccounted), bridge.REGISTRY.spec, unaccounted)
     assert f"{orphan[0]}:{orphan[1]}" in str(excinfo.value)

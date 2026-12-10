@@ -789,7 +789,6 @@ def test_project_load_requires_an_open_project(world):
         world.instance._project_load("loader")
 
 
-
 @pytest.mark.parametrize("reopen", [False, True])
 def test_project_load_rejects_project_close_or_swap_during_analysis(world, monkeypatch, reopen):
     entered = threading.Event()

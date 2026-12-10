@@ -1205,8 +1205,6 @@ def test_diff_type_snapshots_populates_name(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-
-
 def test_render_type_layout_expands_anonymous_aggregate(monkeypatch):
     """An anonymous nested union/struct member rendered a bare `0x0004: union `
     line, hiding the inner members from the CLI (#370.2). They must be expanded

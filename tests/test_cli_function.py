@@ -339,9 +339,9 @@ def test_disasm_count_exact_start_no_linear_steer(fake_transport, capsys):
     assert "--linear" not in out
 
 
-# #626 review (Finding 2): the five function-scoped reads that gained
-# mid-function-address tolerance (structured-il, dataflow defuse/callgraph/values,
-# evidence function) must surface `resolved_from` in TEXT mode exactly like the
+# #626 review (Finding 2): the function-scoped reads that gained
+# mid-function-address tolerance (structured-il, dataflow defuse/callgraph/values)
+# must surface `resolved_from` in TEXT mode exactly like the
 # original six reads (decompile/il/...). Otherwise an agent that named a sink
 # address mid-callee silently gets a listing for a function whose start differs
 # from what it asked, which reads like the wrong answer.
@@ -381,13 +381,6 @@ _MIDFN_TEXT_OPS = [
             "function": {"name": "parse_packet", "address": "0x401000"},
             "at": "0x401010", "expression": "x",
             "possible_values": {"type": "ConstantValue", "value": 1, "raw": "<const 0x1>"},
-        },
-    ),
-    (
-        "function_evidence",
-        ["evidence", "function", "0x401010", "--target", "active"],
-        {
-            "function": {"name": "parse_packet", "address": "0x401000"},
         },
     ),
 ]
@@ -742,48 +735,6 @@ def test_xrefs_text_format_renders_summary(fake_transport, capsys):
     assert "0x402f00  sub_403000  (1 site: 0x403000)" in output
 
 
-def test_evidence_xrefs_routes_and_renders_context(fake_transport, capsys):
-    calls = fake_transport({"xrefs": {
-        "ok": True,
-        "result": {
-            "address": "0x175b20",
-            "target_context": {
-                "sections": [{"name": ".rodata"}],
-                "symbol": {"name": "common.HeadUnitInfo", "type": "DataSymbol"},
-                "string": {
-                    "value": "Usage: %s [OPTION]...\n",
-                    "encoding": "ascii",
-                    "truncated": True,
-                },
-            },
-            "code_refs": [
-                {
-                    "address": "0x586c0",
-                    "function": "sub_586a2",
-                    "kind": "code",
-                    "context": {
-                        "sections": [{"name": ".text"}],
-                        "segment": {"readable": True, "writable": False, "executable": True},
-                        "disasm": "adr r1, common.HeadUnitInfo",
-                    },
-                }
-            ],
-            "data_refs": [],
-        },
-    }})
-
-    rc = bn.cli.main(["evidence", "xrefs", "--format", "text", "--target", "active", "0x175b20"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "xrefs"
-    assert calls[-1]["params"]["identifier"] == "0x175b20"
-    output = capsys.readouterr().out
-    assert "target | section=.rodata | symbol=common.HeadUnitInfo[DataSymbol]" in output
-    assert 'string="Usage: %s [OPTION]...\\n" [truncated]' in output
-    assert "0x586c0  code  sub_586a2" in output
-    assert "seg=r-x" in output
-
-
 def test_render_xrefs_text_from_items_when_arrays_dropped():
     # #184: the xrefs op no longer ships the full code_refs/data_refs arrays, so
     # the text renderer reconstructs the grouped view from `items` (split by kind)
@@ -808,357 +759,6 @@ def test_render_xrefs_text_from_items_when_arrays_dropped():
     assert "0x401f00  sub_402000  (1 site: 0x402000)" in out
     assert "data refs: 1 site across 1 function" in out
     assert "0x402f00  sub_403000  (1 site: 0x403000)" in out
-
-
-def test_render_evidence_xrefs_text_from_items_when_arrays_dropped():
-    # #184: same for the evidence-xrefs renderer -- render from `items` + summary
-    # counts when the deprecated arrays are absent.
-    from bn import formatters
-    value = {
-        "address": "0x175b20",
-        "target_context": {},
-        "code_ref_count": 1,
-        "data_ref_count": 0,
-        "items": [
-            {"address": "0x586c0", "function": "sub_586a2", "kind": "code"},
-        ],
-        "total": 1, "offset": 0, "limit": None, "returned": 1, "has_more": False,
-    }
-    out = formatters._render_evidence_xrefs_text(value)
-    assert "xrefs to 0x175b20" in out
-    assert "code refs:" in out
-    assert "0x586c0  code  sub_586a2" in out
-    assert "data refs:" in out
-    assert "- none" in out
-
-
-def test_render_evidence_xrefs_text_marks_function_pointer_and_truncation():
-    # #323: a scan-discovered stored function pointer is marked [function pointer]
-    # in the evidence-xrefs renderer (NOT the field-xrefs one), and a truncated
-    # scan surfaces an honesty note.
-    from bn import formatters
-    value = {
-        "address": "0x401000",
-        "target_context": {},
-        "code_ref_count": 0,
-        "data_ref_count": 1,
-        "items": [
-            {"address": "0x420040", "function": None, "kind": "data",
-             "function_pointer": True,
-             "context": {"sections": [{"name": ".data.rel.ro"}]}},
-        ],
-        "total": 1, "offset": 0, "limit": None, "returned": 1, "has_more": False,
-        "fn_pointer_scan_truncated": True,
-    }
-    out = formatters._render_evidence_xrefs_text(value)
-    assert "[function pointer]" in out          # the scan marker (was dead code in #323 v1)
-    assert ".data.rel.ro" in out                # section context
-    assert "back-link" in out and "truncated" in out  # the honesty note
-
-
-def test_evidence_function_routes_and_renders_calls(fake_transport, capsys):
-    calls = fake_transport({"function_evidence": {
-        "ok": True,
-        "result": {
-            "function": {"name": "build_response", "address": "0x412470"},
-                "prototype": "int32_t build_response(void*)",
-                "calling_convention": "__cdecl",
-                "thunk": {"is_candidate": False},
-                "calls": [
-                    {
-                        "address": "0x4124a0",
-                        "operation": "LLIL_CALL",
-                        "direct": True,
-                        "target": {
-                            "raw": "0x461746",
-                            "normalized": "0x461746",
-                            "function": {"name": "send_message", "address": "0x461746"},
-                        },
-                        "llil": "call(0x461746)",
-                        "hlil_statement": "send_message(6, &response)",
-                        "argument_source": "hlil",
-                        "arguments": [
-                            {"index": 0, "text": "6"},
-                            {
-                                "index": 1,
-                                "text": "0x2a4f4",
-                                "resolved": {"string": "4", "section": ".rodata"},
-                            },
-                        ],
-                        "argument_candidates": [
-                            {"source": "mlil", "index": 0, "text": "r0"},
-                        ],
-                    }
-                ],
-            },
-        }})
-
-    rc = bn.cli.main(["evidence", "function", "--target", "active", "--context", "1", "build_response"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "function_evidence"
-    assert calls[-1]["params"] == {"identifier": "build_response", "context": 1, "offset": 0}
-    output = capsys.readouterr().out
-    assert "build_response @ 0x412470" in output
-    assert "target: send_message @ 0x461746" in output
-    assert "arguments: (hlil)" in output
-    assert '0x2a4f4 -> "4" [.rodata]' in output
-    # uncertain extras are JSON-only; not shown in text
-    assert "r0" not in output
-
-
-def test_evidence_function_forwards_callee_filters_and_text_switches_1037(fake_transport, capsys):
-    calls = fake_transport({"function_evidence": {"ok": True, "result": {
-        "function": {"name": "session_close", "address": "0x402000"},
-        "thunk": {"is_candidate": False},
-        "total_calls": 44, "matched_calls": 1, "offset": 0, "limit": None,
-        "callee_filter": {"callee": ["log_line"], "exclude_callee": ["operator delete", "0x401038"],
-                          "excluded": 43},
-        "calls": [{"address": "0x402020", "operation": "LLIL_CALL", "direct": True,
-                   "target": {"raw": "0x401040", "normalized": "0x401040",
-                              "function": {"name": "log_line", "address": "0x401040"}},
-                   "hlil_statement": "log_line(\"closing\")",
-                   "arguments": [{"text": "\"closing\""}],
-                   "arity_witnesses": {"library": {"status": "unavailable",
-                                                   "reason": "no_library_entry"}}}],
-    }}})
-
-    rc = bn.cli.main(["evidence", "function", "--target", "active", "session_close",
-                      "--callee", "log_line", "--exclude-callee", "operator delete",
-                      "--exclude-callee", "0x401038", "--compact"])
-    assert rc == 0
-    assert calls[-1]["params"] == {
-        "identifier": "session_close", "context": 2, "offset": 0,
-        "callee": ["log_line"], "exclude_callee": ["operator delete", "0x401038"],
-    }
-    out = capsys.readouterr().out
-    assert "calls: 1 of 1 matching the callee filter (of 44 total; 43 excluded)" in out
-    assert "- 0x402020  direct  log_line @ 0x401040  (\"closing\")" in out
-    assert "hlil:" not in out
-
-    # Default text hides the non-contradiction witness row; -v prints it.
-    assert bn.cli.main(["evidence", "function", "--target", "active", "session_close"]) == 0
-    assert "callee" not in calls[-1]["params"] and "exclude_callee" not in calls[-1]["params"]
-    out = capsys.readouterr().out
-    assert "witnesses:" not in out and "1 hidden; --verbose shows all" in out
-    assert bn.cli.main(["evidence", "function", "--target", "active", "session_close", "-v"]) == 0
-    assert "  witnesses: library=unavailable (no_library_entry)" in capsys.readouterr().out
-
-
-def test_evidence_table_record_mode_threads_params_and_renders(fake_transport, capsys):
-    # #455: --record-size/--ptr-fields route to record-aware mode and render the
-    # {row, base, fields} shape.
-    calls = fake_transport({"pointer_table": {"ok": True, "result": {
-        "kind": "record_table", "address": "0x500000", "record_size": 24,
-        "ptr_fields": ["0x8", "0x10"],
-        "items": [{"row": 0, "base": "0x500000", "fields": [
-            {"offset": 0, "kind": "scalar", "value": "0x12", "size": 8},
-            {"offset": 8, "kind": "function_pointer", "target": "0x401234", "name": "handle_foo"},
-            {"offset": 16, "kind": "data_pointer", "target": "0x600100", "preview": "CMD_FOO"},
-        ]}],
-        "count": 1, "total": 1, "warnings": [],
-    }}})
-    rc = bn.cli.main(["evidence", "table", "--target", "active",
-                      "--record-size", "0x18", "--ptr-fields", "0x8,0x10", "0x500000"])
-    assert rc == 0
-    assert calls[-1]["op"] == "pointer_table"
-    assert calls[-1]["params"]["record_size"] == "0x18"
-    assert calls[-1]["params"]["ptr_fields"] == ["0x8", "0x10"]
-    out = capsys.readouterr().out
-    assert "record table @ 0x500000" in out
-    assert "handle_foo" in out and "CMD_FOO" in out
-
-
-def test_evidence_table_routes_and_renders_targets(fake_transport, capsys):
-    calls = fake_transport({"pointer_table": {
-        "ok": True,
-        "result": {
-            "kind": "pointer_table",
-            "address": "0x64ea0",
-                "pointer_size": 4,
-                "stride": 4,
-                "warnings": [
-                    "table start is in an executable segment; this may be code, not a pointer table"
-                ],
-                "items": [
-                    {
-                        "index": 0,
-                        "entry_address": "0x64ea0",
-                        "value": "0x46971",
-                        "readable": True,
-                        "plausible": True,
-                        "target": {
-                            "raw": "0x46971",
-                            "normalized": "0x46970",
-                            "thumb_adjusted": True,
-                            "function": {"name": "sub_46970", "address": "0x46970"},
-                        },
-                    }
-                ],
-            },
-        }})
-
-    rc = bn.cli.main(["evidence", "table", "--target", "active", "--entries", "1", "0x64ea0"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "pointer_table"
-    assert calls[-1]["params"]["address"] == "0x64ea0"
-    assert calls[-1]["params"]["entries"] == 1
-    output = capsys.readouterr().out
-    assert "pointer table @ 0x64ea0" in output
-    assert "warning: table start is in an executable segment" in output
-    assert "sub_46970 @ 0x46970 (raw 0x46971) [thumb-adjusted]" in output
-
-
-def test_evidence_table_renders_interior_function_targets(fake_transport, capsys):
-    fake_transport({"pointer_table": {
-        "ok": True,
-        "result": {
-            "kind": "pointer_table",
-            "address": "0x402000",
-                "pointer_size": 8,
-                "stride": 8,
-                "warnings": ["1 entries resolve inside functions but not at function starts"],
-                "items": [
-                    {
-                        "index": 0,
-                        "entry_address": "0x402000",
-                        "value": "0x401001",
-                        "readable": True,
-                        "plausible": True,
-                        "target": {
-                            "raw": "0x401001",
-                            "normalized": "0x401001",
-                            "thumb_adjusted": False,
-                            "function": {
-                                "name": "target",
-                                "address": "0x401000",
-                                "exact_start": False,
-                                "offset": "0x1",
-                            },
-                        },
-                    }
-                ],
-            },
-        }})
-
-    rc = bn.cli.main(["evidence", "table", "--target", "active", "--entries", "1", "0x402000"])
-
-    assert rc == 0
-    output = capsys.readouterr().out
-    assert "warning: 1 entries resolve inside functions but not at function starts" in output
-    assert "target @ 0x401000+0x1 (target 0x401001, not start)" in output
-    assert "[thumb-adjusted]" not in output
-
-
-def test_evidence_calls_routes_and_renders_descriptor_rows(fake_transport, capsys):
-    """#469 end to end through the CLI: the declared fields reach the bridge and
-    every callsite reaches the reader.
-
-    `--field` is repeatable and arrives under a different key than its flag, so
-    the request shape is asserted; and the rendered listing must show the row
-    the bridge could NOT resolve, because a reader who sees only the resolved
-    rows would read an incomplete sweep as a complete one.
-    """
-    calls = fake_transport({"call_descriptors": {
-        "ok": True,
-        "result": {
-            "kind": "call_descriptors",
-            "callee": "register_handler",
-            "arg_index": 1,
-            "fields": [{"name": "version", "type": "u32", "offset": "0x0"},
-                       {"name": "on_event", "type": "ptr", "offset": "0x8"}],
-            "total": 2,
-            "count": 2,
-            "warnings": ["1 callsite(s) did not resolve arg 1 to a local descriptor "
-                         "(indirect/aliased pointer, or the descriptor is not stack-local)"],
-            "items": [
-                {
-                    "caller": "install_handlers",
-                    "caller_address": "0x401000",
-                    "call_address": "0x401020",
-                    "status": "ok",
-                    "fields": [
-                        {"name": "version", "offset": 0, "type": "u32",
-                         "status": "resolved", "value": "0x7",
-                         "source_address": "0x401010"},
-                        {"name": "on_event", "offset": 8, "type": "ptr",
-                         "status": "resolved", "value": "0x401500",
-                         "symbol": "on_event_cb", "source_address": "0x401018"},
-                    ],
-                },
-                {
-                    "caller": "install_static",
-                    "caller_address": "0x401100",
-                    "call_address": "0x401120",
-                    "status": "not_a_local_descriptor",
-                    "fields": [],
-                },
-            ],
-        }}})
-
-    rc = bn.cli.main(["evidence", "calls", "--target", "active", "register_handler",
-                      "--arg-struct", "1",
-                      "--field", "version:u32@0", "--field", "on_event:ptr@0x8"])
-
-    assert rc == 0
-    assert calls[-1]["op"] == "call_descriptors"
-    assert calls[-1]["params"]["identifier"] == "register_handler"
-    assert calls[-1]["params"]["arg_index"] == 1
-    assert calls[-1]["params"]["fields"] == ["version:u32@0", "on_event:ptr@0x8"]
-    output = capsys.readouterr().out
-    assert "descriptors passed to register_handler (arg 1): 2 callsite(s)" in output
-    assert "warning: 1 callsite(s) did not resolve arg 1" in output
-    assert "caller=install_handlers call=0x401020 version=0x7 on_event=0x401500 (on_event_cb)" \
-        in output
-    assert "caller=install_static call=0x401120 [not_a_local_descriptor]" in output
-
-
-def test_evidence_message_routes_and_renders_lens(fake_transport, capsys):
-    calls = fake_transport({"message_lens": {
-        "ok": True,
-        "result": {
-            "kind": "messages",
-            "query": "HeadUnitInfo",
-                "count": 1,
-                "items": [
-                    {
-                        "type_string": {
-                            "address": "0x175b20",
-                            "value": "common.HeadUnitInfo",
-                            "context": {"sections": [{"name": ".rodata"}]},
-                        },
-                        "xrefs": {
-                            "code_refs": [{"address": "0x586c0", "function": "sub_586a2"}],
-                            "data_refs": [{"address": "0x175bd8"}],
-                        },
-                        "metadata_table_windows": [{"address": "0x175bd0"}],
-                    }
-                ],
-            },
-        }})
-
-    rc = bn.cli.main(
-        [
-            "evidence",
-            "message",
-            "--target",
-            "active",
-            "--limit",
-            "5",
-            "--table-entries",
-            "4",
-            "HeadUnitInfo",
-        ]
-    )
-
-    assert rc == 0
-    assert calls[-1]["op"] == "message_lens"
-    assert calls[-1]["params"] == {"query": "HeadUnitInfo", "limit": 5, "table_entries": 4}
-    output = capsys.readouterr().out
-    assert "message lens: HeadUnitInfo (1 matches)" in output
-    assert "0x175b20  \"common.HeadUnitInfo\"" in output
-    assert "metadata table windows: 1" in output
 
 
 def test_render_callsites_text_footer_when_paged():
@@ -1837,17 +1437,6 @@ def test_xrefs_function_pointer_scan_routes_to_bridge(monkeypatch, capsys):
     assert captured["params"]["fn_pointer_scan"] is True
 
 
-def test_evidence_xrefs_json_limit_pages_instead_of_erroring(monkeypatch, capsys):
-    captured = _capture_xrefs_call(monkeypatch)
-    rc = bn.cli.main(
-        ["evidence", "xrefs", "sub_401000", "--target", "active", "--format", "json", "--limit", "3", "--offset", "6"]
-    )
-    assert rc == 0
-    assert captured["op"] == "xrefs"
-    assert captured["params"].get("limit") == 3
-    assert captured["params"].get("offset") == 6
-
-
 def test_xrefs_text_does_not_page_the_op(monkeypatch, capsys):
     # #184: text mode groups the FULL set, so the CLI must not forward --limit/
     # --offset to the op (that would page `items` and group only a slice). --limit
@@ -1855,17 +1444,6 @@ def test_xrefs_text_does_not_page_the_op(monkeypatch, capsys):
     captured = _capture_xrefs_call(monkeypatch)
     rc = bn.cli.main(
         ["xrefs", "sub_401000", "--target", "active", "--format", "text", "--limit", "5"]
-    )
-    assert rc == 0
-    assert captured["op"] == "xrefs"
-    assert "limit" not in captured["params"]
-    assert "offset" not in captured["params"]
-
-
-def test_evidence_xrefs_text_does_not_page_the_op(monkeypatch, capsys):
-    captured = _capture_xrefs_call(monkeypatch)
-    rc = bn.cli.main(
-        ["evidence", "xrefs", "sub_401000", "--target", "active", "--format", "text", "--limit", "5"]
     )
     assert rc == 0
     assert captured["op"] == "xrefs"
@@ -1939,18 +1517,6 @@ def test_xrefs_text_mode_refuses_offset_instead_of_discarding_it_738(monkeypatch
     assert "--format json" in err and "--limit" in err
 
 
-def test_evidence_xrefs_text_mode_refuses_offset_too_738(monkeypatch, capsys):
-    # The issue names BOTH stems; a fix that lands on one leaves the other
-    # silently wrong, which is how a per-renderer defect survives a fix.
-    _assert_no_bridge_call(monkeypatch)
-
-    rc = bn.cli.main(["evidence", "xrefs", "0x401000", "--offset", "150",
-                      "--target", "active"])
-
-    assert rc == 2
-    assert "--offset only applies to --format json" in capsys.readouterr().err
-
-
 def test_xrefs_json_mode_still_pages_with_offset_738(fake_transport, capsys):
     # Must-not-fire twin: JSON honours --offset correctly today and the
     # refusal must not touch it -- that is the mode the message redirects to,
@@ -1992,7 +1558,7 @@ def test_the_slicing_hint_stops_advising_an_offset_that_text_mode_refuses_889c()
     # Right about acceptance, wrong about effect, in both directions.
     from bn.cli import _slice_hint_for_command
 
-    for path in (("xrefs",), ("evidence", "xrefs")):
+    for path in (("xrefs",),):
         text = _slice_hint_for_command(path, True)
         assert "--offset" not in text, path
         # It must still advise the flag that DOES bound a text read.
@@ -2051,24 +1617,6 @@ def test_xrefs_same_label_functionless_refs_still_coalesce():
     out = formatters._render_xrefs_text(value)
     assert "data refs: 2 sites across 1 location" in out   # function-less -> location (#49)
     assert any("0xaaaa" in ln and "0xbbbb" in ln for ln in out.splitlines())
-
-
-def test_evidence_xrefs_text_reports_truncation_total():
-    # Capping evidence xrefs must surface the true total + a "showing first N"
-    # marker, not silently drop refs (#31, the #13 honesty convention).
-    from bn import formatters
-    value = {
-        "address": "0x1000",
-        "code_refs": [{"address": hex(0x2000 + i), "kind": "code"} for i in range(14)],
-        "data_refs": [],
-    }
-    out = formatters._render_evidence_xrefs_text(value, limit=3)
-    assert "code refs: 14 total, showing first 3" in out
-    # only 3 ref lines rendered
-    assert sum(1 for ln in out.splitlines() if ln.startswith("- 0x")) == 3
-    # uncapped render shows the plain header (no truncation marker)
-    out_full = formatters._render_evidence_xrefs_text(value)
-    assert "code refs:" in out_full and "total, showing" not in out_full
 
 
 def test_function_list_reverse_threads_to_op(monkeypatch):
@@ -2613,24 +2161,6 @@ def test_disasm_count_on_empty_disasm_reports_one_indexed_range(monkeypatch, cap
     assert rc == 2
     _, err = capsys.readouterr()
     assert "1-indexed line numbers, not addresses" in err
-
-
-def test_render_message_lens_text_counts_table_window_items_303():
-    # #303 straggler: the RTTI vtable-window slot count must read the #275 `items`
-    # envelope, not the pre-#275 `entries` key -- which always rendered "(0 slots)"
-    # for a resolved vtable while the JSON carried the real slots.
-    from bn import formatters
-    value = {
-        "kind": "messages", "query": "Codec", "count": 0, "items": [],
-        "rtti_symbols": [
-            {"kind": "vtable", "symbol": "_ZTV5Codec", "address": "0x403dc8",
-             "xrefs": {"code_refs": [], "data_refs": []},
-             "table_window": {"address": "0x403dc8",
-                              "items": [{"index": 0}, {"index": 1}, {"index": 2}]}},
-        ],
-    }
-    out = formatters._render_message_lens_text(value)
-    assert "vtable window @ 0x403dc8 (3 slots)" in out
 
 
 # --- #653 dogfood papercuts -------------------------------------------------
@@ -3533,21 +3063,3 @@ def test_function_search_count_still_accepts_an_explicit_address_sort_1048(fake_
     })
     assert bn.cli.main(["function", "search", "main", "--count", "--sort", "address"]) == 0
 
-
-def test_evidence_surface_table_min_run_refuses_one_and_says_why_1058(capsys):
-    """#1058 item 11: the bridge refuses `table-min-run 1` (a run of one pointer
-    is not a table) but the CLI accepted it as a positive int and the help text
-    did not say so. Both now name the minimum."""
-    # The parser alone decides, so the test fails closed: with the refusal
-    # missing, `bn.cli.main` would go on to spawn a real bridge.
-    parser = bn.cli.build_parser()
-    with pytest.raises(SystemExit) as exit_info:
-        parser.parse_args(["evidence", "surface", "--table-min-run", "1"])
-    assert exit_info.value.code == 2
-    err = capsys.readouterr().err
-    assert "--table-min-run must be an integer >= 2, got 1" in err
-    assert parser.parse_args(["evidence", "surface", "--table-min-run", "2"]).table_min_run == 2
-
-    with pytest.raises(SystemExit):
-        parser.parse_args(["evidence", "surface", "--help"])
-    assert "must be at least 2" in capsys.readouterr().out

@@ -559,7 +559,6 @@ _GROUP_HELP: dict[tuple[str, ...], str] = {
     ("local",): "Inspect, rename, or retype locals",
     ("struct",): "Field-first structure editing",
     ("struct", "field"): "Operate on struct fields",
-    ("batch",): "Apply a batch manifest",
 }
 
 
@@ -1277,7 +1276,6 @@ _TEXT_ONLY_SLICE_FLAGS = frozenset({"--lines"})
 # wrong about effect -- in both directions, before and after the refusal.
 _JSON_ONLY_SLICE_FLAGS: dict[tuple[str, ...], frozenset[str]] = {
     ("xrefs",): frozenset({"--offset"}),
-    ("evidence", "xrefs"): frozenset({"--offset"}),
 }
 
 
@@ -1420,8 +1418,6 @@ def _spill_next_step_hint(
         # bridge-side and return a dict envelope rather than a bare list, #59).
         elif paged:
             core = "rerun with --limit/--offset to page through the results"
-        elif stem == "function-evidence":
-            core = "rerun with --limit N or --address-window A:B to bound the read"
         else:
             core = "rerun with --out <path> to write it to a file"
     if artifact_path is None or "--out" not in core:
@@ -3000,10 +2996,6 @@ def build_parser() -> argparse.ArgumentParser:
             "\n"
             "  Where does a value come from or go?\n"
             "    dataflow   per-function def/use, possible values, and local call graph\n"
-            "\n"
-            "  C++ classes and raw structure?\n"
-            "    class      C++ class hierarchy: vtables, bases, methods (from RTTI/symbols)\n"
-            "    evidence   raw vtable/pointer tables, protobuf, .init_array\n"
             "\n"
             "  Finding a function?\n"
             "    function list    enumerate, filter, or count functions\n"

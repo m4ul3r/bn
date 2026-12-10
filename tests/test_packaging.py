@@ -78,18 +78,18 @@ def test_wheel_excludes_python_bytecode_from_bridge_package(tmp_path):
     bytecode_dirs = (
         # module tree (src-layout package)
         tree / "src" / "bn_agent_bridge" / "__pycache__",
-        # data tree: the skill root, where `bootstrap.py` sits next to SKILL.md
-        tree / "skills" / "bn-kernel" / "__pycache__",
-        # data tree, nested: the importable kernel source inside the skill
-        tree / "skills" / "bn-kernel" / "src" / "bn_kernel" / "__pycache__",
+        # data tree: a skill root
+        tree / "skills" / "bn" / "__pycache__",
+        # data tree, nested
+        tree / "skills" / "bn" / "reference" / "__pycache__",
     )
     for directory in bytecode_dirs:
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "bootstrap.cpython-314.pyc").write_bytes(sentinel)
     loose_bytecode = (
         tree / "src" / "bn_agent_bridge" / "sentinel.pyo",
-        tree / "skills" / "bn-kernel" / "sentinel.pyo",
-        tree / "skills" / "bn-kernel" / "sentinel.pyc",
+        tree / "skills" / "bn" / "sentinel.pyo",
+        tree / "skills" / "bn" / "sentinel.pyc",
     )
     for path in loose_bytecode:
         path.write_bytes(sentinel)
@@ -107,10 +107,8 @@ def test_wheel_excludes_python_bytecode_from_bridge_package(tmp_path):
     # The exclude must not pass by nuking the trees it is filtering.
     assert any(name == "bn_agent_bridge/plugin.json" for name in names)
     expected_data = {
-        "bn-kernel/SKILL.md",
-        "bn-kernel/bootstrap.py",
-        "bn-kernel/scripts/smoke.py",
-        "bn-kernel/src/bn_kernel/__init__.py",
+        "bn/SKILL.md",
+        "bn/reference/reading.md",
         "bn-projects/SKILL.md",
     }
     shipped_data = {
