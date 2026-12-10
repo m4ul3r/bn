@@ -12,7 +12,7 @@ result mechanically against the unstripped build:
 
     uv run python bench/run.py --model deepseek/deepseek-v4-flash --out /tmp/bench-base
     uv run python bench/run.py --model ... --out ... --block "class go"         # ablation
-    uv run python bench/run.py --model ... --out ... --extra-skill skills/bn-kernel
+    uv run python bench/run.py --model ... --out ... --skill /tmp/skill-variant   # another skill text
     uv run python bench/run.py --grade /tmp/bench-base                          # re-grade only
 
 The numbers to watch are `found` (and `calls`, `seconds`) before and after a change.
@@ -173,7 +173,7 @@ def run_agent(task: dict[str, Any], run: Path, model: str, budget: int, minutes:
     skill_args = [arg for path in skills for arg in ("--skill", str(path))]
     with (run / "agent.log").open("w") as log:
         proc = subprocess.run(
-            ["omp", "-p", "--model", model, "--cwd", str(run), "--no-context-files", "--no-title",
+            ["omp", "-p", "--mode", "json", "--model", model, "--cwd", str(run), "--no-context-files", "--no-title",
              "--session-dir", str(run / "session"), "--max-time", f"{minutes}m", "--no-skills", *skill_args,
              prompt_for(task, run, budget)],
             stdout=log, stderr=subprocess.STDOUT, timeout=minutes * 60 + 120, check=False,
@@ -204,15 +204,32 @@ def marked(run: Path, rid: str, addr: int, tags: str) -> bool:
     return bool(comment.get("comment")) or hex(addr) in tags
 
 
+def usage(run: Path) -> tuple[int, float]:
+    """Total tokens and dollars the agent spent, summed over its turns."""
+    tokens, dollars = 0, 0.0
+    log = run / "agent.log"
+    for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        spent = event.get("message", {}).get("usage") if event.get("type") == "turn_end" else None
+        if spent:
+            tokens += int(spent.get("totalTokens") or 0)
+            dollars += float((spent.get("cost") or {}).get("total") or 0)
+    return tokens, dollars
+
+
 def grade(task: dict[str, Any], run: Path) -> dict[str, Any]:
     truth = json.loads((run / "truth.json").read_text())
     calls_log = run / "calls.log"
     calls = [line.split("\t")[1] for line in calls_log.read_text().splitlines()] if calls_log.exists() else []
     seconds_file = run / "seconds"
+    tokens, dollars = usage(run)
     row: dict[str, Any] = {
         "id": task["id"], "kind": task.get("kind", "locate"), "found": False, "rank": None, "calls": len(calls),
         "seconds": int(seconds_file.read_text()) if seconds_file.exists() else None,
-        "commands": sorted(set(calls)), "friction": [],
+        "tokens": tokens, "dollars": round(dollars, 4), "commands": sorted(set(calls)), "friction": [],
     }
     try:
         report = json.loads((run / "report.json").read_text())
@@ -222,6 +239,14 @@ def grade(task: dict[str, Any], run: Path) -> dict[str, Any]:
         report = {}
     if isinstance(report.get("tool_friction"), list):
         row["friction"] = report["tool_friction"]
+    log = run / "agent.log"
+    # A provider safety filter ending the run says nothing about bn; it is
+    # counted apart so it never reads as a miss. So is a provider error (an
+    # exhausted balance, an outage): a run it cut short is no evidence either.
+    text = log.read_text(errors="replace") if log.exists() else ""
+    row["refused"] = "flagged for possible cybersecurity risk" in text
+    error = None if row["refused"] else re.search(r'"errorMessage":"([^"]{0,200})', text)
+    row["provider_error"] = error.group(1) if error else None
     kind = row["kind"]
     if kind == "locate":
         for cand in report.get("candidates") or []:
@@ -234,7 +259,7 @@ def grade(task: dict[str, Any], run: Path) -> dict[str, Any]:
     elif kind == "annotate":
         name = "bench_" + task["id"].replace("-", "_")
         row["found"] = saved_view(task, run, lambda rid: named_at(run, rid, name, truth["start"])
-                                  and "bench" in bn(run, "-i", rid, "comment", "get", "--function", name))
+                                  and "bench" in bn(run, "-i", rid, "comment", "get", "--function", name).lower())
     elif kind == "rename":
         row["found"] = saved_view(task, run, lambda rid: all(
             named_at(run, rid, n, a) for n, a in truth["functions"].items()))
@@ -262,6 +287,7 @@ def main() -> None:
     ap.add_argument("--corpus", type=Path, default=Path.home() / "mg_testbins" / "targets")
     ap.add_argument("--only", default="", help="space-separated task ids")
     ap.add_argument("--block", default="", help="space-separated bn command groups to refuse (ablation)")
+    ap.add_argument("--skill", type=Path, help="bn skill dir to load (default: <checkout>/skills/bn)")
     ap.add_argument("--extra-skill", action="append", default=[], help="another skill dir (relative to --checkout)")
     ap.add_argument("--budget", type=int, default=90)
     ap.add_argument("--minutes", type=int, default=25)
@@ -277,20 +303,30 @@ def main() -> None:
     if args.grade is None:
         if not (args.checkout / ".venv" / "bin" / "bn").exists():
             ap.error(f"no .venv/bin/bn in {args.checkout}; run `uv sync` there")
-        skills = [args.checkout / "skills" / "bn", *(args.checkout / s for s in args.extra_skill)]
+        skills = [args.skill or args.checkout / "skills" / "bn", *(args.checkout / s for s in args.extra_skill)]
         runs = [prepare(t, args.corpus, out, args.checkout, args.budget, args.block) for t in tasks]
         with ThreadPoolExecutor(args.jobs) as pool:
             list(pool.map(lambda pair: run_agent(pair[0], pair[1], args.model, args.budget, args.minutes, skills),
                           zip(tasks, runs, strict=True)))
     rows = [grade(t, out / t["id"]) for t in tasks if (out / t["id"]).is_dir()]
+    labels = {"model": args.model, "skill": str(args.skill or ""), "block": args.block, "extra_skill": args.extra_skill}
+    previous = out / "results.json"
+    if args.grade is not None and previous.exists():
+        labels = {key: json.loads(previous.read_text())["summary"].get(key) for key in labels}
     summary = {
-        "model": args.model, "block": args.block, "extra_skill": args.extra_skill, "tasks": len(rows),
+        **labels,
+        "tasks": len(rows), "refused": sum(r["refused"] for r in rows),
+        "provider_errors": sum(bool(r.get("provider_error")) for r in rows),
         "found": sum(r["found"] for r in rows), "rank1": sum(r["rank"] == 1 for r in rows),
         "calls": sum(r["calls"] for r in rows), "seconds": sum(r["seconds"] or 0 for r in rows),
+        "tokens": sum(r["tokens"] for r in rows), "dollars": round(sum(r["dollars"] for r in rows), 2),
     }
     (out / "results.json").write_text(json.dumps({"summary": summary, "rows": rows}, indent=1))
     for r in rows:
-        print(f"{r['id']:16s} found={str(r['found']):5s} rank={r['rank']!s:4s} calls={r['calls']:3d} seconds={r['seconds']}")
+        flag = " REFUSED" if r["refused"] else " PROVIDER-ERROR" if r.get("provider_error") else ""
+        print(f"{r['id']:16s} found={str(r['found']):5s}{flag} rank={r['rank']!s:4s} "
+              f"calls={r['calls']:3d} "
+              f"seconds={r['seconds']} tokens={r['tokens']} ${r['dollars']}")
     print(json.dumps(summary))
 
 
