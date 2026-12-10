@@ -46,21 +46,6 @@ def _render_fallback_text(value: Any) -> str:
     return json.dumps(value, indent=2, sort_keys=True)
 
 
-def _render_function_bundle_text(value: Any) -> str:
-    """`bundle function` is a composite JSON artifact (function info + decompile +
-    IL + xrefs + types) with no compact text form. Without a renderer the explicit
-    --format text path emitted a single line of escaped JSON; pretty-print it with
-    a note instead so a text-defaulting agent gets something readable (#362)."""
-    if not isinstance(value, (dict, list)):
-        return _render_fallback_text(value)
-    try:
-        body = json.dumps(value, indent=2, sort_keys=True)
-    except (TypeError, ValueError):
-        return _render_fallback_text(value)
-    return ("# function bundle: composite JSON (use --format json for machine "
-            "consumption)\n" + body)
-
-
 def _as_dict(value: Any) -> dict[str, Any]:
     """Coerce a nested field to a dict for safe ``.get()`` chains.
 
@@ -207,7 +192,7 @@ def _count_field(source: Any, key: str) -> int:
 
     The count sibling of ``_field_list``/``_field_dict``, and it exists for both
     of that pair's failure modes at once. ``int(source.get(key) or 0)`` RAISED on
-    a string or a container -- each of `go rename`'s six counters cost the WHOLE
+    a string or a container -- one such counter cost the WHOLE
     summary, where the same payload with the counter ABSENT rendered cleanly --
     and quietly answering ``0`` instead is the other half of the same bug: a
     fabricated zero is indistinguishable from a real one, and a zero on this op
@@ -292,7 +277,7 @@ def _stated_count(source: Any, key: str) -> str:
     read, and ``?`` when the key was present in a shape no count reads out of.
 
     The trailing ``@_discloses`` note is not enough on its own for a HEADLINE a
-    caller acts on: "go rename: 0 renamed, 0 failed, 0 skipped" from an
+    caller acts on: "0 renamed, 0 failed, 0 skipped" from an
     unreadable counter reads byte-identically to a genuine all-noop run, which
     is the #683 fabricated-zero harm with a footnote attached. The compact
     status already states an unreadable count as unknown (``changed=None``);
@@ -402,9 +387,9 @@ def _row_list(source: Any, key: str) -> list[dict[str, Any]]:
 
     The ELEMENT-granularity sibling of ``_field_list``, and it exists because
     the field-level answer was only half of one. Four sites spelled it
-    ``[r for r in _field_list(v, "results") if isinstance(r, dict)]``; the
-    fifth (`go rename`'s failure list) took the list raw and let the shared
-    builder's own ``isinstance`` filter drop the element instead. Either way it
+    ``[r for r in _field_list(v, "results") if isinstance(r, dict)]``; a
+    fifth took the list raw and let the shared builder's own ``isinstance``
+    filter drop the element instead. Either way it
     is DISCARDED silently -- so a batch carrying one row
     nobody could classify beside one that verified reported ``ok: true``,
     ``failed_count: 0`` and ``first_error: null``, and the text card showed
@@ -615,10 +600,7 @@ def _fmt_field_offset(value: Any) -> str:
 def _int_or_default(value: Any, default: int = 0) -> int:
     """Coerce a field expected to be an int, degrading a ``None``/non-numeric
     value to ``default`` instead of raising inside ``int(...)`` or an ordering
-    comparison. Distinct from ``read_evidence._as_int``, which parses hex
-    strings and returns ``-1`` on failure -- same-named helpers with
-    different contracts are a trap, so this one names its defaulting
-    behavior explicitly (#619)."""
+    comparison; it names its defaulting behavior explicitly (#619)."""
     if isinstance(value, bool):
         return default
     if isinstance(value, int):
@@ -639,13 +621,6 @@ def _fmt_offset(value: Any) -> str:
     if isinstance(value, int) and not isinstance(value, bool):
         return str(value)
     return "<unknown>"
-
-
-def _render_string_literal(value: Any, *, truncated: bool = False) -> str:
-    text = json.dumps(value, ensure_ascii=True)
-    if truncated:
-        text += " [truncated]"
-    return text
 
 
 def _format_local_entry(item: dict[str, Any]) -> str:
@@ -746,7 +721,7 @@ def _render_decompile_warnings(value: Any, *, explain: bool = False) -> str:
 
 _DETAIL_WIDTH = 120
 # A word, where a backticked command counts as one word: wrapping must never
-# split `bn evidence table 0x435ea0 --stride 4 --width 4` across lines. A
+# split `bn read 0x435ea0 64 --encoding hex` across lines. A
 # backtick with no partner is an ordinary character.
 _DETAIL_TOKEN = re.compile(r"(?:`[^`]*`|[^\s`]|`)+")
 
@@ -913,7 +888,7 @@ def _shown_name(entry: Any, *, mangled: bool = False, name_key: str = "name",
                 display_key: str = "display_name") -> Any:
     """The function/symbol name a text row prints (#978): the demangled
     ``display_name`` the bridge sends beside the raw name -- the spelling
-    ``decompile`` and ``class show`` print, so a name carries from one command to
+    ``decompile`` prints, so a name carries from one command to
     the next -- unless ``--mangled`` asked for the raw one. Falls back to the raw
     name when there is no display name (a C symbol, an older bridge)."""
     if not isinstance(entry, dict):
@@ -1312,65 +1287,6 @@ def _session_mark(row: Any, key: str = "written_this_session") -> str:
     (#676 item 4) -- the decompile's own mark (#977). No mark is not a claim
     that someone else wrote it: the bridge marks only what its ledger holds."""
     return "[this session] " if _flag_field(row, key) is True else ""
-
-
-@_discloses
-def _render_tag_types_text(value: Any) -> str:
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    types = _field_list(value, "tag_types")
-    if not types:
-        return _EMPTY_RESULT
-    lines = []
-    for t in types:
-        if not isinstance(t, dict):
-            lines.append(_render_fallback_text(t))
-            continue
-        builtin = "  [builtin]" if t.get("is_builtin") else ""
-        # Both cells are operator-set and pass to the view with no charset check
-        # (`tag type create <name> [--icon]`), so they take the same escaper as
-        # the tag row -- one raw cell splits the row (#771).
-        lines.append(f"{_escape_control_chars(t.get('icon', ''))}  "
-                     f"{_escape_control_chars(t.get('name', '<unknown>'))}{builtin}")
-    return "\n".join(lines)
-
-
-@_discloses
-def _render_tag_get_text(value: Any) -> str:
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    tags = _field_list(value, "tags")
-    if not tags:
-        return _empty_result("tags")
-    return "\n".join(_render_tag_row(t) for t in tags if isinstance(t, dict))
-
-
-def _render_tag_row(t: dict) -> str:
-    # A function-scope tag has no address; show the function name it belongs to
-    # instead of a bare placeholder. The JSON already carries `function`, so the
-    # text renderer just surfaces it (address scope keeps the address, which is
-    # the more precise locator when both are present).
-    loc = t.get("address") or t.get("function") or "<function>"
-    # Every settable cell carries text that can split the row: `data` via
-    # `tag add --data`, `type`/`icon` via `tag type create` (both reach the view
-    # with no charset check), and the function-scope `loc` is a symbol name
-    # (`rename` accepts a control char). Each takes the escaper -- one raw cell
-    # splits the row just as well as `data` did (#771).
-    return (f"{_escape_control_chars(loc)}  [{t.get('scope', '?')}]  "
-            f"{_escape_control_chars(t.get('icon', ''))} "
-            f"{_escape_control_chars(t.get('type', ''))}  "
-            f"{_escape_control_chars(t.get('data', ''))}")
-
-
-@_discloses
-def _render_tag_list_text(value: Any) -> str:
-    if _field_declared(value, "items"):
-        return _render_paged_list_text(value, "items", _render_tag_list_text)
-    if not isinstance(value, list):
-        return _render_fallback_text(value)
-    if not value:
-        return _EMPTY_RESULT
-    return "\n".join(_render_tag_row(t) for t in value if isinstance(t, dict))
 
 
 @_discloses
@@ -2710,7 +2626,7 @@ def _render_target_info_text(value: Any) -> str:
 
 def _database_flags_fragment(annotations: Any) -> str:
     """``, opened-from-database=<bool>, restored-from-cache=<bool>`` for the
-    existing-annotations line of `target info` and `evidence orient` (#1036
+    existing-annotations line of `target info` (#1036
     item 5: one flag used to mean "opened from any .bndb" while reading as
     "restored from the shared cache"). Through the flag choke point, for the
     one shape a raw truthiness test gets exactly backwards ("false")."""
@@ -2738,7 +2654,7 @@ def _own_save_lines(annotations: Any) -> list[str]:
 
 def _source_verified_fragment(annotations: Any) -> str:
     """The ``, source-verified=<true|false|unknown>`` tail of the existing-
-    annotations line, shared by `target info` and `evidence orient` so the
+    annotations line of `target info`, so the
     load-time provenance verdict is readable in text as well as JSON. ``unknown``
     is the bridge's explicit null (no database was judged); an older bridge
     that never sent the key prints nothing, so its line is unchanged.
@@ -2760,10 +2676,7 @@ def _render_target_info_annotations_text(value: Any) -> str:
     row through that summary: folding it in would print a provenance block per
     named target, and the fact this block states is about ONE view.
 
-    The wording is deliberately the same as `_render_orient_text`'s
-    `existing_annotations` block: one bridge key, one fact, two commands -- an
-    agent that read the line on `evidence orient` must recognize it here. The
-    INDENT follows this renderer's own grammar (tab-indented detail lines).
+    The INDENT follows this renderer's own grammar (tab-indented detail lines).
 
     Returns "" when the payload carries no block at all -- an older bridge, or a
     `target list` row -- so ABSENT stays distinguishable from a block that
@@ -3115,222 +3028,6 @@ def _render_mangled_name_address_list_text(value: Any) -> str:
     return _render_name_address_list_text(value, mangled=True)
 
 
-@_discloses
-def _render_go_rename_text(value: Any) -> str:
-    """Render `go rename` (#217): a compact summary (verified / failed / skipped
-    counts) with the preview/rollback banner and a capped FAILED list -- never a
-    per-success wall, since a bulk auto-name renames hundreds/thousands at once.
-    `results` carries only failures; the applied names are in the database."""
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    # Through the COUNT choke point, for the three counters this renderer
-    # actually reads. The CLI installs it as the `--verbose` DETAIL view for
-    # `go rename` (the compact status is the default since #645), and it read
-    # `skipped_user_named`, `go_renamed_candidates` and `go_verified_count`
-    # through a helper that silently defaults an unreadable count to 0 and
-    # records nothing. A candidate counter arriving in the wrong shape
-    # therefore rendered the confident "nothing to do -- no auto-named Go
-    # functions to rename" for a batch that had just committed 1783 renames,
-    # undisclosed: the #683 harm again, in the sibling of the transform that
-    # was fixed for it. A second count contract beside the choke point is how
-    # this keeps coming back, so there is now one (#619). The other three
-    # counters -- `go_committed_count`, `go_failed_count` and
-    # `skipped_changed_during_apply` -- this view never reads at all, which is
-    # its own disclosure gap and is routed by name (see the ROUTED block in
-    # `tests/test_cli_formatters.py`, item 1).
-    # `_stated_count` for the three counters this view INTERPOLATES: an
-    # unreadable one renders `?`, because "go rename: 0 renamed, 0 failed, 0
-    # skipped" is byte-identical to a genuine all-noop run and the headline is
-    # the line a caller acts on -- the trailing disclosure note arrives after
-    # the decision. `targeted` stays an int: it GATES control flow below and
-    # already has the stronger whole-line refusal.
-    skipped = _stated_count(value, "skipped_user_named")
-    targeted = _count_field(value, "go_renamed_candidates")
-    if not targeted:
-        if _field_skewed("go_renamed_candidates"):
-            # "nothing to do" is an ACTIONABLE claim, not a missing detail: a
-            # caller reads it and stops. A fabricated 0 must never be allowed
-            # to make it, so say what is actually known instead -- the note the
-            # boundary appends says which field could not be read.
-            return ("go rename: cannot say what this run did -- the candidate "
-                    "count was unreadable, so neither the renames nor the "
-                    "skips can be reported; re-read with --format json")
-        # #818 review: the two reasons below are the ones this op used to drop
-        # SILENTLY, so this line is where a reader learned "1848 defined, 0
-        # already user-named, nothing to do" with no way to reconcile it --
-        # the envelope's two-totals defect, in text. Each is stated through the
-        # count choke point and its fragment exists only when the bridge
-        # reported the bucket, the same absent-key convention the analyst split
-        # uses above.
-        reasons = [
-            f"{_stated_count(value, 'defined_count')} defined at pcln addresses",
-            f"{skipped} already user-named",
-        ]
-        if _field_present(value, "skipped_interior_pc"):
-            reasons.append(
-                f"{_stated_count(value, 'skipped_interior_pc')} resolving only "
-                "inside another function (no BN function starts there)"
-            )
-        if _field_present(value, "skipped_already_named"):
-            reasons.append(
-                f"{_stated_count(value, 'skipped_already_named')} already carrying "
-                "the recovered name"
-            )
-        return ("go rename: nothing to do — no auto-named (sub_*) Go functions to rename "
-                f"({', '.join(reasons)})")
-    failed = _row_list(value, "results")
-    # The default is a MEASUREMENT (targeted minus the failures), so it is used
-    # only when the envelope claimed no verified count at all -- asking
-    # `_count_field` for an absent key would fabricate a 0 over it.
-    verified = (_stated_count(value, "go_verified_count")
-                if _field_present(value, "go_verified_count")
-                else str(targeted - len(failed)))
-    preview = bool(value.get("preview"))
-    committed = bool(value.get("committed", True))
-    rolled_back = value.get("rolled_back")
-    # The question the compact summary also answers -- a preview whose run
-    # reported a failure is NOT a preview of what would land (#693 item 2). The
-    # op is all-or-nothing, so the failure reverted the whole batch and a live
-    # run of the same state commits zero; stating the rows that verified as
-    # "would rename" misleads a caller that plans on it, and this view is the
-    # one that CLAIMS those counts. It is asked here from `success` and the
-    # failure ROWS only, and that is NOT the compact summary's question: the
-    # summary refuses when `go_failed_count` disagrees with the rows and when
-    # any counter it read came back in a shape no count reads out of, neither
-    # of which this view asks -- and it classifies each row BY STATUS where
-    # this view counts the raw list, which splits them the OTHER way (a
-    # non-failure row beside a zero counter is `ok` to the summary and a
-    # failure to this view). So on a skewed payload the two faces differ in
-    # both directions. A pre-existing gap, named here rather than papered over
-    # by a comment claiming they cannot (#693 r2/r3/r4).
-    ok = value.get("success") is not False and not failed
-    lines: list[str] = []
-    # A revert that did not complete is the ONE state where no line here may
-    # state a number for what is live: an unknown subset of the renames the
-    # apply made is still in the view, which is exactly why the compact face of
-    # this payload reports `changed=None` (#693 item 1). Both lines this branch
-    # replaces stated a confident `0` -- "0 would rename" on the preview, "0
-    # renamed" live -- so the two views of ONE payload disagreed, and on this op
-    # a 0 is the "nothing changed, do not save" verdict a control loop acts on.
-    #
-    # The preview line also named "the failure" and pointed at "the failure(s)
-    # below". A failed preview revert may have NO apply failure at all: the
-    # bridge computes `rolled_back` whenever the run was a preview OR something
-    # failed, so `results: []` beside `go_failed_count: 0` (every rename
-    # verified, only the revert failed) is one of its two shapes -- the other
-    # carries rows, and this branch prints them below either way. Naming "the
-    # failure" was wrong on the first shape; directing a re-run was wrong on
-    # both, at a view the banner above says may be left modified (#693 r2/r3).
-    if rolled_back is False and not committed:
-        lines.append(
-            "rollback failed: the preview could not be reverted -- the view "
-            "may be left modified by an unknown number of the renames"
-            if preview else
-            "rollback failed: the view may be left modified")
-        lines.append(
-            f"go rename{' (preview)' if preview else ''}: an unknown number of "
-            f"the renames this run applied are still live -- the revert failed, "
-            f"so this is neither a plan nor a zero ({verified} verified, "
-            f"{len(failed)} failed, {skipped} skipped); re-read the view and "
-            f"save or discard it deliberately")
-    elif preview:
-        lines.append("preview: renames applied + reverted (nothing committed)")
-        if ok:
-            lines.append(f"go rename (preview): {verified} would rename, {len(failed)} failed, "
-                         f"{skipped} skipped (already user-named)")
-        else:
-            lines.append(f"go rename (preview): 0 would rename ({verified} verified before "
-                         f"the failure, {len(failed)} failed, {skipped} skipped); "
-                         f"fix the failure(s) below and re-run")
-    elif not committed and not ok:
-        # All-or-nothing: a failure reverted the WHOLE batch, so NOTHING landed --
-        # don't claim "N renamed" for rows that passed readback before the revert.
-        lines.append("rolled back: the batch was reverted because a rename failed — "
-                     "NOTHING was committed")
-        lines.append(f"go rename: 0 renamed ({verified} would have, {len(failed)} failed, "
-                     f"{skipped} skipped); fix the failure(s) below and re-run")
-    else:
-        lines.append(f"go rename: {verified} renamed, {len(failed)} failed, "
-                     f"{skipped} skipped (already user-named)")
-    for r in failed[:50]:
-        lines.append(f"  failed: {r.get('new_name', '?')} @ {r.get('address', '?')} "
-                     f"({r.get('status', '?')})")
-    if len(failed) > 50:
-        lines.append(f"  ... and {len(failed) - 50} more failed")
-    return "\n".join(lines)
-
-
-@_discloses
-def _render_go_functions_text(value: Any) -> str:
-    """Render the Go pcln function lens (#217): a header with the detected Go
-    version + how many recovered addresses already map to a BN function, the
-    optional PIE-rebase note, then the name/address rows + paging footer."""
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    head = "go functions"
-    if value.get("go_version"):
-        head += f" ({value['go_version']})"
-    parts = []
-    if isinstance(value.get("total"), int):
-        parts.append(f"{value['total']} recovered")
-    if isinstance(value.get("defined_count"), int):
-        parts.append(f"{value['defined_count']} mapped to a BN function")
-    if parts:
-        head += ": " + ", ".join(parts)
-    lines = [head]
-    if value.get("truncated"):
-        # #528: a partial walk must not read as a complete count.
-        lines.append(
-            f"warning: partial pcln walk -- {value.get('recovered')} of "
-            f"{value.get('expected')} declared functions recovered "
-            f"({value.get('skipped')} skipped/truncated); the table is malformed or truncated."
-        )
-    if value.get("note"):
-        lines.append(f"note: {value['note']}")
-    lines.append(_render_paged_list_text(value, "items", _render_name_address_rows))
-    return "\n".join(lines)
-
-
-@_discloses
-def _render_go_functions_summary_text(value: Any) -> str:
-    """#414: compact go-metadata summary -- enough to decide whether to run
-    `go rename` without listing every function."""
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    head = "go functions summary"
-    if value.get("go_version"):
-        head += f" ({value['go_version']})"
-    lines = [head]
-    for label, key in (("recovered", "recovered"), ("defined", "defined"),
-                       ("undefined", "undefined"), ("renamable", "renamable")):
-        if isinstance(value.get(key), int):
-            lines.append(f"  {label}: {value[key]}")
-    # #818 review: `defined` is satisfied by CONTAINMENT, so the split between
-    # "resolved at its START" and "resolved only as an interior PC" is the number
-    # that decides whether the addresses can be trusted -- and it was JSON-only
-    # here, through a renderer that did not print it at all. Read in the same
-    # isinstance style as the four counters above (this view's own convention).
-    if isinstance(value.get("start_match_count"), int):
-        lines.append(f"  start_matches: {value['start_match_count']}")
-    if value.get("truncated"):
-        # #528: disclose that the declared table was only partially recovered.
-        lines.append(
-            f"  expected: {value.get('expected')} (partial walk -- "
-            f"{value.get('skipped')} skipped/truncated)"
-        )
-    ts, tsb = value.get("text_start"), value.get("text_start_bv")
-    if ts is not None:
-        rebase = "" if (tsb is None or tsb == ts) else f"  (BN text {tsb} -- rebase needed)"
-        lines.append(f"  text_start: {ts}{rebase}")
-    # #818 review: this view is the go/no-go headline before `go rename`, and the
-    # rebase/containment warning is exactly what it must not lose -- pre-#818 it
-    # was the view that said `defined 0 / undefined 1848` (loud and wrong), and
-    # the note is what keeps the corrected counters from being quiet and wrong.
-    if value.get("note"):
-        lines.append(f"  note: {value['note']}")
-    return "\n".join(lines)
-
-
 # The conditions under which a page's three counts cannot describe any window,
 # stated as a SET rather than as a chain of comparisons inside the footer.
 #
@@ -3439,8 +3136,7 @@ def _paging_footer(value: dict[str, Any], items: list[Any],
     # `--offset -4` into an actionable instruction, and that arithmetic is not
     # a measurement of anything. Every refused condition is NAMED in the line,
     # and the payload's own numbers are stated instead of a derivation from
-    # them, for the same reason `go rename` refuses a counter its own rows
-    # contradict -- and stated rather than dropped, because a silent drop
+    # them -- and stated rather than dropped, because a silent drop
     # renders a self-contradicting envelope byte-identically to an unpaged one.
     # The conditions live in `_IMPOSSIBLE_PAGE` so they can be enumerated by a
     # test rather than re-listed by one (#619).
@@ -3503,8 +3199,7 @@ def _quick_partial_prefix(value: Any, what: str = "function list/count") -> str:
 
     ``what`` names the partial artifact in the reader's own terms (#820): every
     op that answers on a quick view now carries the same `partial` flag, so the
-    one message would otherwise tell a `decompile`/`class list`/`types`/
-    `evidence function` reader that a "function list/count" was partial."""
+    one message would otherwise tell a `decompile`/`types` reader that a "function list/count" was partial."""
     if isinstance(value, dict) and value.get("partial"):
         return _QUICK_PARTIAL_WARNING.format(what=what) + "\n"
     return ""
@@ -3884,8 +3579,7 @@ def _render_xrefs_text(value: Any, limit: int | None = None, *, mangled: bool = 
     lines.extend(_render_group(data_refs, total_data, "data refs"))
     # #622's honesty fields reached the JSON envelope only: a caller scan that
     # stopped at its budget rendered byte-identically to a complete one, so an
-    # empty list read as "no callers" (see the fn_pointer_scan_truncated note
-    # below for the same rule on the evidence card). Both reads go through the
+    # empty list read as "no callers". Both reads go through the
     # choke point, so a SKEWED flag or note is disclosed rather than dropped.
     if _flag_field(value, "truncated"):
         note = _text_value(value, "scan_note")
@@ -3900,1094 +3594,6 @@ def _render_xrefs_text(value: Any, limit: int | None = None, *, mangled: bool = 
     if unreferenced_note:
         lines.append("")
         lines.append(f"note: {_escape_control_chars(unreferenced_note)}")
-    return "\n".join(lines)
-
-
-def _context_suffix(context: Any) -> str:
-    """The `| section=… | seg=rwx | symbol=…` tail on a ref row.
-
-    Every sub-field goes through the choke point. They used to be `.get()` plus
-    an `isinstance` filter, which is the #619 defect one container down: a ref
-    whose `symbol` or `sections` arrived skewed rendered a row with NO context at
-    all -- byte-identical to a ref that genuinely has none -- and the caller
-    reads the absence as fact. The filters stay (a wrong shape still renders
-    nothing rather than garbage); what changes is that the skew is now RECORDED,
-    so the render says so."""
-    if not isinstance(context, dict):
-        return ""
-    parts = []
-    sections = _field_list(context, "sections")
-    if sections:
-        names = [str(item.get("name", "")) for item in sections if isinstance(item, dict) and item.get("name")]
-        if names:
-            parts.append("section=" + ",".join(names))
-    segment = _field_dict(context, "segment")
-    if segment:
-        perms = (
-            ("r" if segment.get("readable") else "-")
-            + ("w" if segment.get("writable") else "-")
-            + ("x" if segment.get("executable") else "-")
-        )
-        parts.append(f"seg={perms}")
-    symbol = _field_dict(context, "symbol")
-    if symbol.get("name"):
-        sym_type = symbol.get("type")
-        if sym_type:
-            parts.append(f"symbol={symbol['name']}[{sym_type}]")
-        else:
-            parts.append(f"symbol={symbol['name']}")
-    string = _field_dict(context, "string")
-    if string.get("value"):
-        enc = string.get("encoding")
-        label = "string" if enc in (None, "ascii") else f"string({enc})"
-        parts.append(
-            f"{label}={_render_string_literal(string['value'], truncated=bool(string.get('truncated')))}"
-        )
-    # Through the text choke point, not an inline isinstance: a
-    # container-shaped `disasm` dropped the clause and left the ref row
-    # byte-identical to a ref carrying NO context at all, undisclosed, on six
-    # renderers -- the same defect as the prototype leaf, at the sub-field the
-    # docstring above claimed already went through it (#619).
-    disasm = _text_value(context, "disasm")
-    if disasm:
-        parts.append(f"disasm={disasm}")
-    return " | " + " | ".join(parts) if parts else ""
-
-
-@_discloses
-def _render_evidence_xrefs_text(value: Any, limit: int | None = None) -> str:
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    lines = [f"xrefs to {value.get('address', '<unknown>')}"]
-    suffix = _context_suffix(_field_dict(value, "target_context"))
-    if suffix:
-        lines.append(f"target{suffix}")
-
-    code_refs, data_refs, total_code, total_data = _xref_buckets(value)
-    for nice, kind, refs, total in (
-        ("code refs", "code", code_refs, total_code),
-        ("data refs", "data", data_refs, total_data),
-    ):
-        shown = refs[:limit] if limit else refs
-        lines.append("")
-        # Report the true total and a truncation marker when capped, matching
-        # the honesty convention used by strings/function list/evidence message
-        # -- a bare cap with no "N more" would hide that refs exist (#31).
-        if limit and total > len(shown):
-            lines.append(f"{nice}: {total} total, showing first {len(shown)}")
-        else:
-            lines.append(f"{nice}:")
-        if not shown:
-            lines.append("- none")
-            continue
-        for ref in shown:
-            if not isinstance(ref, dict):
-                lines.append("- " + _render_fallback_text(ref))
-                continue
-            address = ref.get("address", "<unknown>")
-            function = ref.get("function") or "<unknown>"
-            ref_kind = ref.get("kind") or kind
-            # A stored function pointer the back-link scan discovered (#323): mark
-            # it [function pointer] so an analyst sees it's a scan-found callback
-            # table slot, distinct from a BN-modeled data ref (the section is in
-            # the context suffix).
-            fp = " [function pointer]" if ref.get("function_pointer") else ""
-            lines.append(
-                f"- {address}  {ref_kind}  {function}{_context_suffix(_field_dict(ref, 'context'))}{fp}"
-            )
-    if value.get("fn_pointer_scan_truncated"):
-        lines.append(
-            "\nnote: the function-pointer back-link scan was truncated (data "
-            "sections exceeded the scan budget); some table references may be missing"
-        )
-    return "\n".join(lines)
-
-
-def _render_target_line(target: Any, *, mangled: bool = False) -> str:
-    if not isinstance(target, dict):
-        return "<unknown>"
-    if target.get("status") == "unmapped":
-        raw = target.get("raw") or "<unknown>"
-        return f"{raw} [unmapped/non-pointer]"
-    if target.get("status") == "null":
-        return "0x0 [null]"
-    raw = target.get("raw")
-    normalized = target.get("normalized")
-    fn = _field_dict(target, "function")
-    # #978 (#994 comment): the demangled `display_name` the bridge sends beside
-    # the raw name, unless --mangled; the raw name when there is none.
-    fn_name = _shown_name(fn, mangled=mangled)
-    if fn_name:
-        fn_address = fn.get("address", normalized or raw or "<unknown>")
-        base = f"{fn_name} @ {fn_address}"
-        if fn.get("exact_start") is False:
-            offset = fn.get("offset")
-            if offset:
-                base += str(offset) if str(offset).startswith("-") else f"+{offset}"
-            actual = normalized or raw
-            if actual and actual != fn_address:
-                base += f" (target {actual}, not start)"
-            else:
-                base += " (not start)"
-    else:
-        addr = normalized or raw or "<unknown>"
-        context = _field_dict(target, "context")
-        # Through the choke point: a skewed `symbol`/`string`/`sections` here
-        # silently downgraded a resolved target to a bare address, which reads
-        # as "this pointer names nothing" (#619).
-        symbol = _field_dict(context, "symbol")
-        string = _field_dict(context, "string")
-        sections = _field_list(context, "sections")
-        section_name = None
-        if sections and isinstance(sections[0], dict):
-            section_name = sections[0].get("name")
-        if symbol.get("name"):
-            base = f"{symbol['name']} @ {addr}"
-            annot = [str(a) for a in (section_name, symbol.get("type")) if a]
-            if annot:
-                base += f" [{', '.join(annot)}]"
-        elif string.get("value"):
-            enc = string.get("encoding")
-            base = json.dumps(string["value"], ensure_ascii=True)
-            annot = [
-                str(a)
-                for a in (
-                    section_name,
-                    (enc if enc and enc != "ascii" else None),
-                    ("truncated" if string.get("truncated") else None),
-                )
-                if a
-            ]
-            if annot:
-                base += f" [{', '.join(annot)}]"
-        else:
-            base = str(addr)
-    if raw and normalized and raw != normalized:
-        base += f" (raw {raw})"
-    if target.get("thumb_adjusted"):
-        base += " [thumb-adjusted]"
-    if target.get("plausible") is False:
-        base += " [low-confidence]"
-    return base
-
-
-@_discloses
-def _render_function_evidence_text(value: Any, *, mangled: bool = False,
-                                   verbose: bool = False, compact: bool = False) -> str:
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    function = _field_dict(value, "function")
-    lines = [
-        f"{_escape_control_chars(_shown_name(function, mangled=mangled) or '<unknown>')} @ {function.get('address', '<unknown>')}",
-        f"prototype: {value.get('prototype', '<unknown>')}",
-        f"calling convention: {value.get('calling_convention', '<unknown>')}",
-    ]
-    # #820: the view-level analysis state leads the card. Prepended HERE rather
-    # than at the final join because an empty call set returns early -- and a
-    # quick-loaded read with no calls is exactly the card a reader would take for
-    # a complete answer.
-    quick_prefix = _quick_partial_prefix(value, "function evidence")
-    if quick_prefix:
-        lines.insert(0, quick_prefix.rstrip("\n"))
-    thunk = _field_dict(value, "thunk")
-    # The target envelope goes through the choke point too: a malformed one used
-    # to vanish from the card because the raw truth test never told anyone the
-    # payload was unusable (#619).
-    thunk_target = _field_dict(thunk, "target")
-    if thunk.get("is_candidate"):
-        lines.append(f"thunk: candidate ({thunk.get('reason', 'no reason recorded')})")
-        if thunk_target:
-            lines.append(f"  target: {_render_target_line(thunk_target, mangled=mangled)}")
-    elif thunk_target:
-        lines.append("thunk: no (tail branch to a local function, not a trampoline)")
-        lines.append(f"  tail branch -> {_render_target_line(thunk_target, mangled=mangled)}")
-    else:
-        lines.append("thunk: no")
-
-    # The deferral the bridge records when a sliced read skipped the Pseudo-C
-    # decompile: it writes the sentence into `warnings` AND sets the flag, and
-    # TEXT mode printed neither -- it dropped the whole `warnings` list, so a
-    # sliced card read like a full-fidelity one. Placed before the early
-    # `return` on an empty call set, so it is reached either way.
-    warnings = _field_list(value, "warnings")
-    for warning in warnings:
-        lines.append(f"warning: {warning}")
-    if _flag_field(value, "decompile_deferred") and not warnings:
-        # The flag without its sentence: the payload said the decompile was
-        # skipped and carried no text saying so, so state it here rather than
-        # render a sliced card that reads like a full-fidelity one. Guarded on
-        # `not warnings` by design -- the bridge already writes the deferral
-        # sentence there, and printing both states one claim twice.
-        lines.append("warning: Pseudo-C decompile deferred for this sliced read; "
-                     "decompiler warnings were not collected -- re-read unsliced "
-                     "for full fidelity")
-
-    calls = _field_list(value, "calls")
-    lines.append("")
-    # #471: show the slice window when the call set was paged/windowed.
-    total_calls = value.get("total_calls")
-    matched = value.get("matched_calls")
-    # #1037: a callee filter always states what it kept out of how many.
-    callee_filter = _field_dict(value, "callee_filter")
-    call_hdr = f"calls: {len(calls)}"
-    if callee_filter:
-        call_hdr = _callee_filter_call_header(callee_filter, len(calls), total_calls, matched)
-        paged = True
-    else:
-        paged = isinstance(total_calls, int) and (
-            value.get("offset") or value.get("limit") is not None or matched != total_calls
-        )
-        if paged:
-            call_hdr += f" of {matched if matched is not None else total_calls}"
-            if matched is not None and matched != total_calls:
-                call_hdr += f" in window (of {total_calls} total)"
-    if paged and value.get("has_more"):
-        # Through the count choke point, like every other arithmetic read of
-        # a paging counter (see the paged-listing footer): `int(x or 0)`
-        # RAISED on a string and on a container, and it cost the WHOLE
-        # evidence card where the same payload with `offset` absent rendered
-        # cleanly (#619). The choke point answers 0 and discloses instead.
-        nxt = _count_field(value, "offset") + len(calls)
-        if _field_skewed("offset"):
-            # An ACTIONABLE number, not a descriptive one: a fabricated
-            # resume offset sends an agent paging from a window the payload
-            # never stated, which is the invented-offset harm the paging
-            # footer was fixed for (#722). Refuse the hint instead.
-            call_hdr += " -- more: page position unreadable, re-read with --format json"
-        else:
-            call_hdr += f" -- more: rerun with --offset {nxt}"
-    lines.append(call_hdr)
-    # #1037: a row's witness line is printed by default only when one of its
-    # verdicts is a contradiction -- the only status that is evidence against
-    # the row -- so a card of agreeing/unavailable witnesses is not one line per
-    # call of noise. Decided once per row here, because the tally line above the
-    # rows discloses how many were hidden.
-    row_witnesses: list[tuple[dict[str, Any], bool]] = []
-    for call in calls:
-        witnesses = _field_dict(call, "arity_witnesses") if isinstance(call, dict) else {}
-        row_witnesses.append((witnesses, _witnesses_contradict(witnesses)))
-    hidden = 0 if verbose else sum(
-        1 for witnesses, contradicts in row_witnesses if witnesses and not contradicts)
-    hidden_clause = (f"per-row witness lines shown only for contradictions "
-                     f"({hidden} hidden; --verbose shows all)") if hidden else ""
-    witness_counts = _render_arity_witness_counts(_field_dict(value, "arity_witness_counts"),
-                                                  total_calls)
-    if witness_counts:
-        lines.append(witness_counts + (f"; {hidden_clause}" if hidden_clause else ""))
-    elif hidden_clause:
-        lines.append(hidden_clause)
-    if not calls:
-        return "\n".join(lines)
-
-    for call, (witnesses, contradicts) in zip(calls, row_witnesses):
-        if not isinstance(call, dict):
-            lines.append("- " + _render_fallback_text(call))
-            continue
-        if compact:
-            lines.append(_render_compact_call_row(call, mangled=mangled,
-                                                  contradicts=contradicts))
-            # #1046 review: the witness rule (and --verbose) holds in compact
-            # form too, so a contradiction keeps its compared counts.
-            if witnesses and (verbose or contradicts):
-                lines.append(_render_arity_witnesses(witnesses))
-            continue
-        call_addr = call.get("address", "<unknown>")
-        operation = call.get("operation", "<unknown>")
-        direct = "direct" if call.get("direct") else "indirect"
-        lines.append(f"- {call_addr}  {operation}  {direct}")
-        target = _field_dict(call, "target")
-        if target:
-            lines.append(f"  target: {_render_target_line(target, mangled=mangled)}")
-        instr = _field_dict(call, "call_instruction")
-        if instr:
-            lines.append(f"  instruction: {instr.get('address', call_addr)}  {instr.get('text', '')}".rstrip())
-        if call.get("hlil_statement"):
-            lines.append(f"  hlil: {call['hlil_statement']}")
-        elif call.get("hlil_statement_reason"):
-            # #557: expose WHY the HLIL statement is null.
-            lines.append(f"  hlil: null ({call['hlil_statement_reason']})")
-        if call.get("mlil"):
-            lines.append(f"  mlil: {call['mlil']}")
-        if call.get("llil"):
-            lines.append(f"  llil: {call['llil']}")
-        argument_rows = _field_list(call, "arguments")
-        args = [arg for arg in argument_rows if isinstance(arg, dict)]
-        # Confidence and arity diagnostics also describe empty argument lists.
-        if args or call.get("argument_confidence") or call.get("arity_mismatch"):
-            source = call.get("argument_source")
-            # #549/#865: mark whether `arguments` is what HLIL recovered for a
-            # resolved callee (`recovered`), an HLIL list with a positive reason to
-            # doubt its arity (`inferred`), or a heuristic lower-IL fallback, so an
-            # agent traces the right field.
-            confidence = call.get("argument_confidence")
-            # The tag is joined, so a non-string source or confidence cost the
-            # WHOLE evidence card -- and it renders cleanly with the field
-            # absent, which is the asymmetry #619 is about.
-            tag = " ".join(str(x) for x in (source, confidence) if x)
-            lines.append("  arguments:" + (f" ({tag})" if tag else ""))
-            for arg in args:
-                lines.append(f"    {arg.get('text', '')}"
-                             f"{_render_resolved_arg(_field_dict(arg, 'resolved'))}")
-            if call.get("arity_unknown"):
-                # #648: the callee has no recovered prototype, so BN assumed every
-                # argument register was live and HLIL rendered whatever sat in them.
-                note = ("  arity: UNKNOWN — callee has no recovered prototype, so these "
-                        "arguments are BN's register guess, not its signature")
-                if call.get("abi_register_saturated"):
-                    note += "; the count saturates the ABI argument registers"
-                lines.append(note + ". Confirm with `bn proto get <callee>` / `proto set`.")
-            if call.get("arity_mismatch"):
-                # #648/#704: a resolved, non-variadic callee's recovered prototype
-                # declares a DIFFERENT argument count than the canonical list rendered
-                # (extra OR missing). `_argument_arity_evidence` only sets this flag
-                # when `argument_source == "hlil"` (#704 round-3), but name the layer
-                # from `source` rather than hard-coding "HLIL" so this note can never
-                # attribute the list to a layer that did not actually produce it.
-                declared = call.get("declared_arity")
-                # `str()` first: the layer name is only a LABEL, and a non-string
-                # `argument_source` made `.upper()` an AttributeError that cost
-                # the whole evidence card (#619).
-                layer = str(source).upper() if source else "the rendered list"
-                # A missing/malformed list or discarded member supplies no exact
-                # count. Validate this row, not render-wide skew from other calls.
-                if (
-                    isinstance(declared, int)
-                    and isinstance(call.get("arguments"), list)
-                    and len(args) == len(argument_rows)
-                ):
-                    note = (f"  arity: MISMATCH — {layer} rendered {len(args)} argument(s) but "
-                            f"the callee's recovered prototype declares {declared}")
-                else:
-                    note = (f"  arity: MISMATCH — {layer} rendered a different argument count "
-                            "than the callee's recovered prototype declares")
-                lines.append(note + "; the canonical list is not the declared signature. "
-                             "Confirm with `bn proto get <callee>` / `proto set`.")
-        if call.get("callee_unresolved") and not call.get("arity_unknown"):
-            # #648/#704: the call's destination could not be matched to any callee
-            # function at all (genuinely indirect, or a resolved-but-unmatched
-            # direct destination) -- no signature exists to check arguments
-            # against, so `argument_confidence` was demoted regardless of source.
-            lines.append(
-                "  arity: UNKNOWN — call target could not be resolved to a callee "
-                "function, so no signature exists to check arguments against."
-            )
-        if call.get("prototype_unverified"):
-            # #759/#862: the third demotion cause. `arity_unknown`,
-            # `arity_mismatch` and `callee_unresolved` each explain themselves on
-            # this surface; a row demoted because a bundled library CONTRADICTS
-            # the callee's recovered prototype rendered a bare
-            # `arguments: (hlil inferred)` with no reason, which is the silent
-            # demotion this issue family exists to stop.
-            declared_n = call.get("declared_arity")
-            library_n = call.get("library_arity")
-            source_lib = call.get("library_source")
-            counts = (
-                f"declares {declared_n} but {source_lib or 'an attached type library'} "
-                f"declares {library_n}"
-                if isinstance(declared_n, int) and isinstance(library_n, int)
-                else "disagrees with an attached type library"
-            )
-            lines.append(
-                f"  arity: UNVERIFIED — the callee's recovered prototype {counts}, "
-                "so the recovered signature is not corroborated and these arguments "
-                "may be under-recovered. That disagreement is one reason this row is "
-                "not fully corroborated; any other `arity:` line above names another, "
-                "and a list recovered from MLIL/LLIL is heuristic whatever the library "
-                "says. Check `bn proto get <callee>`: if you "
-                "pinned that prototype deliberately, this row disagrees with your "
-                "statement -- BN cannot tell a pinned prototype from a recovered one "
-                "here, so decide which is right for this binary."
-            )
-        if witnesses and (verbose or contradicts):
-            lines.append(_render_arity_witnesses(witnesses))
-        variadic = _field_dict(call, "variadic")
-        if variadic.get("is_variadic"):
-            # #558: surface variadic under-recovery / recovered format string.
-            #
-            # #827 item 6: both lines below are derived from an ABI+format
-            # HEURISTIC -- `read_evidence` stamps the diagnostic
-            # `confidence: heuristic` / `provenance: abi-format-heuristic` -- but
-            # that stamp reached JSON only. A text reader saw "expected >= N
-            # argument(s)" in the same firm voice the recovered facts on this
-            # card use, with nothing saying the count came from counting
-            # conversion specifiers in a string literal. Print the marker the
-            # payload already carries rather than inventing a second vocabulary.
-            #
-            # This marker is the VARIADIC DIAGNOSTIC's own `confidence`, not
-            # `argument_confidence` (#865 retired `authoritative` there). The
-            # bridge only ever stamps it `heuristic`, so the only marker it
-            # produces is `[count: heuristic]`. The renderer still prints
-            # whatever word a payload carries: a firm word (a hypothetical
-            # `[count: firm]`) states the count is firm and does not hedge it,
-            # where a bare `[firm]` beside `UNDER-RECOVERED` would hedge the
-            # whole finding -- so there is NO omission rule. An earlier cut
-            # omitted the marker for a firm word, and that made a payload
-            # CALLING the count firm render byte-identically to one that said
-            # nothing about it, on a branch no producer in this repo reaches.
-            #
-            # Read through `_text_value`, not an inline isinstance: a bare shape
-            # test DROPS a present-but-unreadable confidence with nothing
-            # rendered and nothing recorded, so the line comes out
-            # byte-identical to a payload that never carried the field -- the
-            # same defect again. `_text_value` already treats PRESENT-AND-EMPTY
-            # as a real "no text here" answer; a whitespace-only word is that
-            # answer with padding, so it is stripped to nothing rather than
-            # rendered as `[count:    ]`, a marker with no word in it.
-            _conf = (_text_value(variadic, "confidence") or "").strip()
-            _mark = f" [count: {_conf}]" if _conf else ""
-            if variadic.get("under_recovered") and variadic.get("warning"):
-                lines.append(f"  variadic: UNDER-RECOVERED{_mark} — {variadic['warning']}")
-            elif variadic.get("format_string") is not None:
-                lines.append(
-                    f"  variadic: {variadic.get('callee', '?')}{_mark} "
-                    f"format={variadic['format_string']!r} "
-                    f"conversions={variadic.get('format_conversions')}"
-                )
-    return "\n".join(lines)
-
-
-_WITNESS_STATUSES = ("agreement", "contradiction", "unavailable", "refused")
-# Rendered first, in this order, whatever order the payload's keys arrive in
-# (the wire sorts them); a witness this CLI does not know follows.
-_WITNESS_ORDER = ("library", "callee_body")
-
-
-def _witness_items(mapping: dict[str, Any]) -> list[tuple[str, Any]]:
-    known = [(name, mapping[name]) for name in _WITNESS_ORDER if name in mapping]
-    return known + [(str(name), value) for name, value in mapping.items()
-                    if name not in _WITNESS_ORDER]
-
-
-def _scoped_reads(read: Callable[[], str]) -> str:
-    """Run *read* inside its own skew capture, then re-record what it refused.
-
-    `_stated_count` answers `?` whenever `_field_skewed(key)` is true, and that
-    record covers the WHOLE render keyed by field name only -- so one malformed
-    `witness_arity` on one row would turn every later row's well-formed one into
-    `?`, and one witness's malformed `agreement` tally the other's (#865
-    review). The class listing's per-row `method_count` capture is the same
-    repair; re-recording keeps the card's disclosure naming the field."""
-    token = _SKEWED_FIELDS.set([])
-    try:
-        text = read()
-        unreadable = list(_SKEWED_FIELDS.get() or ())
-    finally:
-        _SKEWED_FIELDS.reset(token)
-    for key in unreadable:
-        _record_skew(key)
-    return text
-
-
-def _render_arity_witness(name: str, verdict: dict[str, Any]) -> str:
-    """One witness verdict as `name=status (detail)` (#865). Read through the
-    field choke points, so a skewed field is disclosed rather than dropped, and
-    inside its own capture, so it is disclosed for THIS verdict only."""
-    return _scoped_reads(lambda: _arity_witness_text(name, verdict))
-
-
-def _arity_witness_text(name: str, verdict: dict[str, Any]) -> str:
-    if not verdict:
-        return f"{name}=no verdict"
-    status = _text_value(verdict, "status")
-    detail = ""
-    if status in ("agreement", "contradiction"):
-        observed = _stated_count(verdict, "witness_arity")
-        declared = _stated_count(verdict, "declared_arity")
-        if name == "library":
-            who = _text_value(verdict, "source") or "library"
-            detail = f"{who} declares {observed}, prototype {declared}"
-        elif name == "callee_body":
-            register = _text_value(verdict, "register")
-            via = f" up to {register}" if register else ""
-            detail = f"body uses {observed}{via}, prototype {declared}"
-        else:
-            detail = f"witness {observed}, prototype {declared}"
-    else:
-        detail = _text_value(verdict, "reason") or ""
-    return f"{name}={status or 'unreadable'}" + (f" ({detail})" if detail else "")
-
-
-def _render_arity_witnesses(witnesses: dict[str, Any]) -> str:
-    """The per-row arity witness line (#865), or "" when the row carries none."""
-    if not witnesses:
-        return ""
-    return "  witnesses: " + "; ".join(
-        _render_arity_witness(name, _field_dict(witnesses, name))
-        for name, _ in _witness_items(witnesses))
-
-
-def _render_arity_witness_counts(counts: dict[str, Any], total_calls: Any) -> str:
-    """The function-level arity witness tally (#865), or "" when absent. The
-    trailing clause is the contract an agent most needs: an `unavailable` or
-    `refused` witness says nothing about the arguments either way."""
-    if not counts:
-        return ""
-    parts = []
-    for name, _ in _witness_items(counts):
-        tally = _field_dict(counts, name)
-        cells = _scoped_reads(lambda tally=tally: ", ".join(
-            f"{status} {_stated_count(tally, status)}"
-            for status in _WITNESS_STATUSES if status in tally))
-        parts.append(f"{name} {cells}" if cells else f"{name} no tally")
-    scope = f" over {total_calls} call(s)" if isinstance(total_calls, int) else ""
-    return (f"arity witnesses{scope}: " + "; ".join(parts)
-            + " -- only a contradiction is evidence against a row; unavailable/refused "
-            "is neither")
-
-
-def _witnesses_contradict(witnesses: dict[str, Any]) -> bool:
-    """Does any verdict on this row state `contradiction` (#1037)?"""
-    return any(_text_value(_field_dict(witnesses, name), "status") == "contradiction"
-               for name, _ in _witness_items(witnesses))
-
-
-def _callee_filter_call_header(callee_filter: dict[str, Any], shown: int,
-                               total_calls: Any, matched: Any) -> str:
-    """The `calls:` header when `evidence function --callee/--exclude-callee`
-    narrowed the set (#1037): how many matched out of the full count, and how
-    many the filter removed. Zero matches is stated as such, so the card never
-    reads like a function that makes no calls."""
-    total = str(total_calls) if isinstance(total_calls, int) else "?"
-    excluded = _stated_count(callee_filter, "excluded") if "excluded" in callee_filter else None
-    # A window applied on top of the filter shrinks `matched` below what the
-    # filter alone kept; name it so the count is not blamed on the filter.
-    scope = "the callee filter"
-    if (isinstance(total_calls, int) and isinstance(matched, int)
-            and excluded is not None and excluded.isdigit()
-            and matched < total_calls - int(excluded)):
-        scope = "the callee filter and address window"
-    tail = f"of {total} total" + (f"; {excluded} excluded" if excluded is not None else "")
-    if matched == 0:
-        return f"calls: 0 -- no call matched {scope} ({tail})"
-    of = str(matched) if isinstance(matched, int) else "?"
-    return f"calls: {shown} of {of} matching {scope} ({tail})"
-
-
-def _render_compact_call_row(call: dict[str, Any], *, mangled: bool,
-                             contradicts: bool) -> str:
-    """`evidence function --compact` (#1037): one line per call -- address,
-    direct/indirect, target, argument texts with what each resolves to -- plus
-    the operation when it is not a plain call, the argument source and
-    confidence (how far the list can be trusted), and a tag carrying the facts
-    of each diagnostic the full row explains in its own line (counts, library,
-    variadic format and its confidence). Only the IL lines, the instruction
-    context and the diagnostics' advice prose are left out (#1046 review)."""
-    target = _field_dict(call, "target")
-    shown_target = _render_target_line(target, mangled=mangled) if target else "?"
-    direct = "direct" if call.get("direct") else "indirect"
-    operation = _text_value(call, "operation")
-    kind = direct if operation in (None, "LLIL_CALL") else f"{direct} {operation}"
-    args = [arg for arg in _field_list(call, "arguments") if isinstance(arg, dict)]
-    arg_text = ", ".join(
-        f"{_text_value(arg, 'text') or ''}{_render_resolved_arg(_field_dict(arg, 'resolved'))}"
-        for arg in args)
-    tags = []
-    trust = " ".join(t for t in (_text_value(call, "argument_source"),
-                                 _text_value(call, "argument_confidence")) if t)
-    if trust:
-        tags.append(f"[args: {trust}]")
-    if call.get("arity_unknown"):
-        # No recovered prototype: the list is BN's register guess.
-        saturated = ", saturates the ABI argument registers" if call.get(
-            "abi_register_saturated") else ""
-        tags.append(f"[arity: unknown, no recovered prototype{saturated}]")
-    declared = call.get("declared_arity")
-    declared_n = declared if isinstance(declared, int) and not isinstance(declared, bool) else None
-    if call.get("arity_mismatch"):
-        tags.append("[arity: mismatch" + (f", prototype declares {declared_n}"
-                                          if declared_n is not None else "") + "]")
-    if call.get("prototype_unverified"):
-        library = call.get("library_arity")
-        library_n = library if isinstance(library, int) and not isinstance(library, bool) else None
-        source = _text_value(call, "library_source") or "a type library"
-        detail = (f", prototype declares {declared_n} but {_escape_control_chars(source)} "
-                  f"declares {library_n}"
-                  if declared_n is not None and library_n is not None
-                  else ", disagrees with an attached type library")
-        tags.append(f"[arity: unverified{detail}]")
-    if call.get("callee_unresolved") and not call.get("arity_unknown"):
-        tags.append("[target unresolved, no signature to check against]")
-    elif call.get("callee_unresolved"):
-        tags.append("[target unresolved]")
-    variadic = _field_dict(call, "variadic")
-    if variadic.get("is_variadic"):
-        # #1046 review: the variadic diagnostic is its own (heuristic) fact,
-        # separate from the recovered argument list; keep it and its marker.
-        conf = (_text_value(variadic, "confidence") or "").strip()
-        mark = f", count: {conf}" if conf else ""
-        if variadic.get("under_recovered") and variadic.get("warning"):
-            tags.append(f"[variadic: under-recovered{mark}]")
-        elif variadic.get("format_string") is not None:
-            tags.append(f"[variadic: {variadic.get('callee', '?')} "
-                        f"format={variadic['format_string']!r} "
-                        f"conversions={variadic.get('format_conversions')}{mark}]")
-    if contradicts:
-        tags.append("[witness: contradiction]")
-    row = f"- {call.get('address', '<unknown>')}  {kind}  {shown_target}  ({arg_text})"
-    return row + "".join(f" {tag}" for tag in tags)
-
-
-def _render_resolved_arg(resolved: Any) -> str:
-    if not isinstance(resolved, dict):
-        return ""
-    section = resolved.get("section")
-    suffix = f" [{section}]" if section else ""
-    if resolved.get("string") is not None:
-        value = json.dumps(resolved["string"], ensure_ascii=True)
-        encoding = resolved.get("encoding")
-        if encoding:
-            value += f"({encoding})"
-        if resolved.get("truncated"):
-            value += " [truncated]"
-        return f" -> {value}{suffix}"
-    if resolved.get("symbol"):
-        return f" -> {resolved['symbol']}{suffix}"
-    if resolved.get("function"):
-        return f" -> {resolved['function']}{suffix}"
-    return ""
-
-
-@_discloses
-def _render_surface_text(value: Any) -> str:
-    """#503: render the hidden code surface -- init/ctor pointers, candidate vtable/
-    dispatch tables, and data-referenced code BN did not functionize."""
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    s = _field_dict(value, "summary")
-    # An all-zero card is what a clean scan with nothing to report prints, so a
-    # malformed summary must not be able to impersonate one (#619). `?`, not 0,
-    # for the counts it should have carried; the disclosure names the field.
-    miss: Any = "?" if value.get("summary") and not s else 0
-    lines = [
-        f"hidden surface: {s.get('init_sections', miss)} init section(s), "
-        f"{s.get('candidate_tables', miss)} candidate table(s), "
-        f"{s.get('missing_function_candidates', miss)} missing-function candidate(s)"
-    ]
-    for w in _field_list(value, "warnings"):
-        lines.append(f"warning: {w}")
-
-    init = _field_list(value, "init_sections")
-    if init:
-        lines.append("")
-        lines.append("init / ctor sections (pre-main code):")
-        for sec in init:
-            if not isinstance(sec, dict):
-                continue
-            lines.append(
-                f"  {sec.get('name', '?')}  {sec.get('start', '?')}..{sec.get('end', '?')}  "
-                f"entries={sec.get('total_entries', '?')}  "
-                f"fn={sec.get('resolved_functions', 0)}  missing={sec.get('missing_functions', 0)}")
-
-    tables = _field_list(value, "candidate_tables")
-    hidden = s.get("vtable_tables_hidden")
-    if tables or (isinstance(hidden, int) and hidden):
-        lines.append("")
-        lines.append("candidate vtable / dispatch tables (runs of pointers-to-code):")
-        labels_note = _surface_vtable_census_note(_field_dict(s, "vtable_labels"))
-        if labels_note:
-            lines.append(f"  {labels_note}")
-        if isinstance(hidden, int) and hidden:
-            lines.append(f"  {hidden} table(s) lying wholly inside ELF vtable objects hidden "
-                         "(--hide-vtables); their missing slots stay listed as candidates")
-        for t in tables:
-            if not isinstance(t, dict):
-                continue
-            lines.append(
-                f"  {t.get('address', '?')} [{t.get('section', '?')}]  "
-                f"entries={t.get('entries', '?')}  fn={t.get('resolved_functions', 0)}"
-                f"{_surface_interior_note(t)}  "
-                f"missing={t.get('missing_functions', 0)}")
-            lines.extend(_surface_vtable_lines(t))
-
-    cands = _field_list(value, "missing_function_candidates")
-    if cands:
-        code_likely = [c for c in cands if isinstance(c, dict) and c.get("code_likely")]
-        lines.append("")
-        lines.append(
-            f"missing-function candidates (executable, data- or code-referenced, "
-            f"no BN function): {len(code_likely)} code-likely of {len(cands)}")
-        # Show the high-confidence subset first; then the rest, marked with why.
-        ordered = code_likely + [c for c in cands if isinstance(c, dict) and not c.get("code_likely")]
-        for c in ordered:
-            depth = c.get("decode_depth")
-            why = []
-            if not c.get("aligned"):
-                why.append("unaligned")
-            if isinstance(depth, int):
-                why.append(f"decode={depth}")
-            tag = "code-likely" if c.get("code_likely") else "weak"
-            # #647: a candidate that resolves to a printable string is self-refuting --
-            # show it, so a false lead reads as `-> "Set Channel Index"` rather than a
-            # bare address the agent must spend a command disproving.
-            preview = c.get("string")
-            if preview:
-                text = str(preview)
-                clipped = text[:48]
-                suffix = "  -> " + _render_string_literal(clipped, truncated=len(text) > 48)
-            else:
-                suffix = ""
-            sites_total = c.get("referenced_from_total")
-            more = (f" (+{sites_total - 1} more site(s))"
-                    if isinstance(sites_total, int) and sites_total > 1 else "")
-            lines.append(
-                f"  {c.get('address', '?')}  [{c.get('section') or '?'}]  "
-                f"via {c.get('provenance', '?')}{more}  [{tag}: {', '.join(why)}]{suffix}")
-            # #1017 comment: where the referencing code stores the address, as
-            # BN's MLIL writes the store. A fact about the store, no role guess.
-            stores = [s for s in _field_list(c, "stored_to") if isinstance(s, dict)]
-            for store in stores:
-                lines.append(
-                    f"    stored to {_escape_control_chars(str(store.get('destination', '?')))} "
-                    f"in {_escape_control_chars(str(store.get('function', '?')))} "
-                    f"@ {store.get('address', '?')}")
-            # #1046 review: the producer lists the first few stores; say how
-            # many more it counted, so a listed prefix is not read as all.
-            stores_total = c.get("stored_to_total")
-            if isinstance(stores_total, int) and not isinstance(stores_total, bool):
-                if stores_total > len(stores):
-                    lines.append(f"    +{stores_total - len(stores)} more store(s) of this "
-                                 "address not listed")
-            elif stores_total is not None:
-                # Unreadable: say the listed stores may not be all, and record it.
-                _record_skew("stored_to_total")
-                lines.append("    (more stores of this address may exist: the total is unreadable)")
-        # #1033: the bridge's verify command, already bound to this
-        # invocation's -i/-t routing by the CLI (#1046 review).
-        verify = _text_value(value, "next_action") or (
-            "verify with `bn disasm <addr> --linear 16` (a candidate lies outside every "
-            "function, so plain `disasm <addr>` refuses it), then `function create`")
-        lines.append("")
-        lines.append("(candidates -- NOT confirmed functions. `decode` = clean instructions "
-                     "before an undefined one; a low decode reliably means data. Start with the "
-                     f"code-likely subset; {verify}.)")
-    return "\n".join(lines)
-
-
-def _surface_interior_note(table: dict[str, Any]) -> str:
-    """#1017 item 3: ` (N inside 1 function body, not entries: name @ addr)` when
-    resolved slots point inside a function rather than at its entry."""
-    interior = table.get("resolved_interior")
-    if isinstance(interior, bool) or not isinstance(interior, int) or interior <= 0:
-        return ""
-    names = [f"{_escape_control_chars(str(fn.get('name', '?')))} @ {fn.get('address', '?')}"
-             for fn in _field_list(table, "interior_functions") if isinstance(fn, dict)]
-    total = table.get("interior_functions_total")
-    count = total if isinstance(total, int) and not isinstance(total, bool) else len(names)
-    more = f", +{count - len(names)} more" if count > len(names) else ""
-    return (f" ({interior} inside {count} function bod{'y' if count == 1 else 'ies'}, "
-            f"not entries: {', '.join(names)}{more})")
-
-
-def _surface_vtable_census_note(census: dict[str, Any]) -> str | None:
-    """Why `evidence surface` tables carry no (or only some) vtable labels. A
-    complete `.symtab` read with no vtable objects needs no note: the binary
-    simply defines none."""
-    if not census:
-        return None
-    reason = _text_value(census, "reason")
-    if not reason or (census.get("status") == "ok" and census.get("symtab") is True):
-        return None
-    if census.get("status") == "ok" and census.get("objects"):
-        return f"vtable labels: partial -- {_escape_control_chars(reason)}"
-    return f"vtable labels: none -- {_escape_control_chars(reason)}"
-
-
-def _surface_vtable_lines(table: dict[str, Any]) -> list[str]:
-    """#1017 item 1: the ELF `_ZTV`/`_ZTC` objects a candidate table lies in,
-    by symbol size, and the entries that lie outside every one of them."""
-    lines = []
-    for obj in _field_list(table, "elf_vtables"):
-        if not isinstance(obj, dict):
-            continue
-        label = _escape_control_chars(str(obj.get("label") or obj.get("object") or "?"))
-        raw = _escape_control_chars(str(obj.get("object", "?")))
-        where = f"{raw} @ {obj.get('object_address', '?')}, {obj.get('size', '?')} bytes"
-        inside = obj.get("entries_inside", "?")
-        first = _text_value(obj, "first_entry")
-        slots = f"{inside} entr{'y' if inside == 1 else 'ies'}" + (f" from {first}" if first else "")
-        lines.append(f"    in {label} ({where}): {slots}")
-    outside = table.get("entries_outside_elf_vtables")
-    if lines and isinstance(outside, int) and not isinstance(outside, bool) and outside > 0:
-        past = (" -- the run continues past the object's st_size into data that is not "
-                "part of it" if table.get("extends_past_elf_vtable") else "")
-        lines.append(f"    {outside} entr{'y' if outside == 1 else 'ies'} outside every ELF "
-                     f"vtable object{past}")
-    return lines
-
-
-@_discloses
-def _render_call_descriptors_text(value: Any) -> str:
-    """#469: one line per callsite of a registration API -- the declared descriptor
-    field values (constants + resolved callback symbols), with unknown/computed
-    fields marked explicitly rather than omitted."""
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    callee = value.get("callee", "<unknown>")
-    lines = [f"descriptors passed to {callee} (arg {value.get('arg_index', '?')}): "
-             f"{value.get('total', 0)} callsite(s)"]
-    for warning in _field_list(value, "warnings"):
-        lines.append(f"warning: {warning}")
-    for row in _field_list(value, "items"):
-        if not isinstance(row, dict):
-            lines.append(_render_fallback_text(row))
-            continue
-        head = f"caller={row.get('caller', '?')} call={row.get('call_address', '?')}"
-        status = row.get("status")
-        # arg_out_of_range / not_a_local_descriptor: no fields to show. no_field_writes:
-        # the descriptor was filled some other way (memcpy/template) -- still show the
-        # (all-unknown) fields so the layout attempt is visible.
-        if status in ("arg_out_of_range", "not_a_local_descriptor"):
-            lines.append(f"{head} [{status}]")
-            continue
-        parts = []
-        for f in _field_list(row, "fields"):
-            if not isinstance(f, dict):
-                continue
-            name = f.get("name", "?")
-            st = f.get("status")
-            if st == "resolved":
-                sym = f.get("symbol")
-                mark = "~" if f.get("via") == "sibling_slot" else ""   # heuristic recovery
-                val = f"{f.get('value')}" + (f" ({sym})" if sym else "")
-                parts.append(f"{name}={mark}{val}")
-            elif st == "computed":
-                parts.append(f"{name}=<computed>")
-            else:
-                parts.append(f"{name}=<unknown>")
-        suffix = "  [no field writes recovered -- memcpy/template init?]" if status == "no_field_writes" else ""
-        lines.append(f"{head} " + " ".join(parts) + suffix)
-    return "\n".join(lines)
-
-
-@_discloses
-def _render_virtual_call_text(value: Any) -> str:
-    """#466: resolve an imported virtual call to provider vtable method(s)."""
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    factory = value.get("factory") or "<unresolved factory>"
-    head = (f"virtual call @ {value.get('callsite', '?')} in {value.get('caller', '?')}: "
-            f"vtable slot {value.get('slot_offset', '?')} (index {value.get('slot_index', '?')}), "
-            f"object from {factory}")
-    lines = [head]
-    cands = _field_list(value, "candidates")
-    if not cands:
-        # #531: an unresolved slot (e.g. an unaligned offset that can't map to a slot
-        # index) carries a concrete reason -- surface it instead of the generic hint.
-        # #822: the typed discriminator rides along in parens (the
-        # `hlil: null (reason_code)` shape) so a reader sees WHICH kind of
-        # non-resolution this is: a capped scan is not an absent slot.
-        reason = value.get("unresolved_reason")
-        code = value.get("unresolved_reason_code")
-        code_s = f" ({code})" if code else ""
-        if reason:
-            lines.append(f"  unresolved: {reason}{code_s}")
-        else:
-            lines.append("  no provider class implements this slot "
-                         "(check --providers; a slot the provider's table ends "
-                         f"before is absent, not truncated){code_s}")
-        return "\n".join(lines)
-    if value.get("ambiguous"):
-        lines.append(f"  AMBIGUOUS: {len(cands)} provider classes implement slot "
-                     f"{value.get('slot_offset', '?')}")
-    # #706 follow-up (round-2 finding 9): a reason can be attached ALONGSIDE a
-    # resolved/ambiguous candidate set (an unscanned provider's capped vtable
-    # scan might supply another candidate) -- surface it here instead of only
-    # inside the `not cands` branch above, which would silently drop it.
-    for warning in _field_list(value, "warnings"):
-        lines.append(f"  warning: {warning}")
-    for c in cands:
-        if not isinstance(c, dict):
-            lines.append(f"  {c!r}")
-            continue
-        method = c.get("method") or "<unnamed>"
-        entry = c.get("vtable_entry") or "?"
-        # #533: include the concrete jump target (method_address) -- the pointer's
-        # VALUE, distinct from vtable_entry (the slot's address). Render as hex when
-        # present; tolerate None/absent (unrecovered target) without crashing.
-        ma = c.get("method_address")
-        if isinstance(ma, int):
-            ma = hex(ma)
-        target = str(ma) if ma else "?"
-        lines.append(f"  {c.get('class', '?')}  ->  {method} @ {target}"
-                     f"   [{c.get('provider', '?')} vtable {c.get('vtable', '?')} @ {entry}]")
-    return "\n".join(lines)
-
-
-@_discloses
-def _render_record_table_text(value: Any) -> str:
-    """#455: render a mixed-record dispatch table -- one block per record, each
-    field labeled fn / data / scalar / null so a scalar isn't read as a bad slot."""
-    if not isinstance(value, dict):
-        # #824: the same gate its siblings carry (_render_pointer_table_text,
-        # _render_message_lens_text). Unreachable through the CLI today -- the
-        # one caller gates before dispatching on kind -- but the renderer is
-        # reachable for internal callers, and a bare list died with
-        # AttributeError on the first `.get` instead of falling back.
-        return _render_fallback_text(value)
-    lines = [
-        f"record table @ {value.get('address', '<unknown>')}  "
-        f"record-size: {value.get('record_size', '?')}  "
-        f"ptr-fields: {', '.join(str(p) for p in _field_list(value, 'ptr_fields')) or _EMPTY_RESULT}"
-    ]
-    for warning in _field_list(value, "warnings"):
-        lines.append(f"warning: {warning}")
-    for row in _field_list(value, "items"):
-        if not isinstance(row, dict):
-            lines.append(_render_fallback_text(row))
-            continue
-        lines.append("")
-        lines.append(f"[{row.get('row', '?')}] {row.get('base', '<unknown>')}")
-        for f in _field_list(row, "fields"):
-            if not isinstance(f, dict):
-                continue
-            off = f.get("offset", 0)
-            off_s = f"+{off:#x}" if isinstance(off, int) else f"+{off}"
-            kind = f.get("kind")
-            # #467: a DECLARED typed field carries a name; show it so the record reads
-            # as its struct fields (fn fields keep BN's resolved callee in `name`).
-            fname = f.get("name") if kind in ("scalar", "char_array") else None
-            nm = f" {fname}" if fname else ""
-            if kind == "function_pointer":
-                lines.append(f"  {off_s:<6} fn      {f.get('target', '?')}  {f.get('name') or ''}".rstrip())
-            elif kind == "data_pointer":
-                note = f'  "{f["preview"]}"' if f.get("preview") else (f"  {f['symbol']}" if f.get("symbol") else "")
-                lines.append(f"  {off_s:<6} data    {f.get('target', '?')}{note}")
-            elif kind == "char_array":  # #467 inline string field
-                lines.append(f'  {off_s:<6} char[{f.get("size", "?")}]{nm}  "{f.get("value", "")}"'.rstrip())
-            elif kind == "scalar":
-                typ = f.get("type")
-                if typ and str(typ).startswith("i") and isinstance(f.get("value"), int):
-                    # #467: a SIGNED (i*) typed field shows its decimal value (+ hex),
-                    # so -100 isn't rendered as 0xff9c and confused with 65436.
-                    val_s = f"{f['value']} ({f.get('hex')})"
-                elif f.get("hex"):
-                    val_s = f["hex"]                       # unsigned typed field
-                else:
-                    val_s = f.get("value", "?")            # auto-scalar gap (hex string)
-                lines.append(f"  {off_s:<6} scalar{nm}  {val_s}  ({f.get('size', '?')}B)")
-            elif kind == "null":
-                lines.append(f"  {off_s:<6} null")
-            # Unmapped / unreadable: `kind` is whatever arrived, and a field row
-            # with no kind at all is the shape an older bridge sends --
-            # `{None:<7}` is a TypeError, so one such ELEMENT cost the whole
-            # table (#619).
-            else:
-                lines.append(
-                    f"  {off_s:<6} {'?' if kind is None else str(kind):<7} "
-                    f"{f.get('value', '')}".rstrip())
-    return "\n".join(lines)
-
-
-@_discloses
-def _render_pointer_table_text(value: Any) -> str:
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    if value.get("kind") == "record_table":  # #455 mixed-record mode
-        return _render_record_table_text(value)
-    lines = [
-        f"pointer table @ {value.get('address', '<unknown>')}",
-        f"pointer-size: {value.get('pointer_size', '<unknown>')}  stride: {value.get('stride', '<unknown>')}"
-        f"  read-width: {value.get('read_width', value.get('pointer_size', '<unknown>'))}",
-    ]
-    if value.get("decode") == "relative-int32":
-        lines[0] = f"relative-int32 table @ {value.get('address', '<unknown>')}"
-        lines.append(f"decode: signed int32 + base {value.get('base', '<unknown>')}")
-    # Through the choke point, so a malformed `context` envelope discloses
-    # instead of rendering the table byte-identically to one with no context.
-    suffix = _context_suffix(_field_dict(value, "context"))
-    if suffix:
-        lines.append(f"context{suffix}")
-    for warning in _field_list(value, "warnings"):
-        lines.append(f"warning: {warning}")
-    lines.append("")
-    for item in _field_list(value, "items"):  # #275: was `entries`
-        if not isinstance(item, dict):
-            lines.append(_render_fallback_text(item))
-            continue
-        prefix = f"[{_fmt_count(item.get('index', '?')):>2}] {item.get('entry_address', '<unknown>')}"
-        if not item.get("readable", True):
-            lines.append(f"{prefix}  <unreadable>")
-            continue
-        plausibility = "" if item.get("plausible", True) else "  [implausible]"
-        raw = str(item.get("value", "<unknown>"))
-        if value.get("decode") == "relative-int32":
-            raw += f" (offset {item.get('offset', '<unknown>')})"
-        lines.append(f"{prefix}  {raw} -> "
-                     f"{_render_target_line(_field_dict(item, 'target'))}{plausibility}")
-    return "\n".join(lines)
-
-
-@_discloses
-def _render_message_lens_text(value: Any) -> str:
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    shown = value.get("count", 0)
-    total = value.get("total", shown)
-    header = f"message lens: {value.get('query', '<unknown>')} ({total} matches"
-    if value.get("truncated"):
-        header += f"; showing first {shown}, increase --limit for the rest"
-    header += ")"
-    lines = [header]
-    for match in _field_list(value, "items"):  # #275: was `matches`
-        if not isinstance(match, dict):
-            lines.append(_render_fallback_text(match))
-            continue
-        type_string = _field_dict(match, "type_string")
-        lines.append("")
-        lines.append(f"{type_string.get('address', '<unknown>')}  {json.dumps(type_string.get('value', ''), ensure_ascii=True)}")
-        suffix = _context_suffix(_field_dict(type_string, "context"))
-        if suffix:
-            lines.append(f"  context{suffix}")
-        xrefs = _field_dict(match, "xrefs")
-        code_refs = _field_list(xrefs, "code_refs")
-        data_refs = _field_list(xrefs, "data_refs")
-        code_count = len(code_refs)
-        data_count = len(data_refs)
-        lines.append(f"  xrefs: {code_count} code, {data_count} data")
-        # #770: the per-match rows are display-capped at 3, and the cap said
-        # nothing -- an 8-code-ref match rendered three rows under a header that
-        # stated 8, so the five missing ones were unaccounted for. State the true
-        # total and how many are shown, the convention `_render_xrefs_text` uses
-        # for the same cap (a bare cap with no "N more" hides that refs exist).
-        code_shown = [r for r in code_refs[:3] if isinstance(r, dict)]
-        for ref in code_shown:
-            lines.append(f"    code {ref.get('address', '<unknown>')}  {ref.get('function') or '<unknown>'}{_context_suffix(_field_dict(ref, 'context'))}")
-        if code_count > len(code_shown):
-            lines.append(f"    code refs: {code_count} total, showing first {len(code_shown)}")
-        data_shown = [r for r in data_refs[:3] if isinstance(r, dict)]
-        for ref in data_shown:
-            lines.append(f"    data {ref.get('address', '<unknown>')}{_context_suffix(_field_dict(ref, 'context'))}")
-        if data_count > len(data_shown):
-            lines.append(f"    data refs: {data_count} total, showing first {len(data_shown)}")
-        table_windows = _field_list(match, "metadata_table_windows")
-        if table_windows:
-            lines.append(f"  metadata table windows: {len(table_windows)}")
-            for table in table_windows[:2]:
-                if isinstance(table, dict):
-                    lines.append(f"    table @ {table.get('address', '<unknown>')}")
-                    for warning in _field_list(table, "warnings")[:2]:
-                        lines.append(f"      warning: {warning}")
-    # Resolved RTTI data symbols (the real vtable/typeinfo the lens targets, #194)
-    for sym in _field_list(value, "rtti_symbols"):
-        if not isinstance(sym, dict):
-            continue
-        xr = _field_dict(sym, "xrefs")
-        cc = len(_field_list(xr, "code_refs"))
-        dc = len(_field_list(xr, "data_refs"))
-        lines.append("")
-        lines.append(f"rtti {sym.get('kind', '?')}: {sym.get('symbol', '')} @ {sym.get('address', '?')}"
-                     f"  xrefs: {cc} code, {dc} data")
-        tw = _field_dict(sym, "table_window")
-        if tw:
-            # #303: the table window is the #275 envelope keyed on `items`; the
-            # pre-#275 `entries` key always read 0, so a resolved RTTI vtable
-            # window falsely rendered "(0 slots)" in text while the JSON carried
-            # the real slots. (entries fallback for any legacy producer.)
-            slot_count = len(_field_list(tw, "items", "entries"))
-            lines.append(f"    vtable window @ {tw.get('address', '?')} "
-                         f"({slot_count} slots)")
-    for hint in _field_list(value, "hints"):
-        lines.append(f"hint: {hint}")
     return "\n".join(lines)
 
 
@@ -5069,165 +3675,6 @@ def _render_fanout_text(value: Any, inner_renderer: Callable[[Any], str] | None 
 
 
 @_discloses
-def _render_orient_text(value: Any) -> str:
-    """Render the orientation digest (#169 L2) as a compact triage card: analysis
-    state up front (so an empty strings/function set from a --quick view isn't
-    trusted), then function count, imports summary, sections, and the bounded
-    strings sample."""
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    target = _field_dict(value, "target")
-    name = target.get("basename") or target.get("filename") or target.get("name") or "<target>"
-    state = value.get("analysis_state") or ("full" if value.get("analyzed") else "?")
-    lines = [f"orientation: {name}  [analysis: {state}]"]
-    if not value.get("analyzed", True):
-        lines.append("  ! loaded with --quick — run `bn refresh` before trusting strings/functions")
-    fc = value.get("function_count")
-    if fc is not None:
-        lines.append(f"  functions: {fc}")
-        # #757: this count is the listing's POST-COLLAPSE total, so the note
-        # that explains it belongs under it here for the same reason it does on
-        # `target info` -- a first-contact card is exactly where a silently
-        # reduced number is acted on.
-        duplicate_starts = _duplicate_starts_note(value, total_key="function_count")
-        if duplicate_starts:
-            lines.append(f"  {duplicate_starts}")
-    imp = _field_dict(value, "imports_summary")
-    total = imp.get("total_symbols", imp.get("total"))
-    by_kind = _field_dict(imp, "by_kind")
-    kinds = ", ".join(f"{k}={v}" for k, v in list(by_kind.items())[:6])
-    lines.append(f"  imports: {total if total is not None else '?'}" + (f" ({kinds})" if kinds else ""))
-    secs = _field_dict(value, "sections")
-    sec_items = _field_list(secs, "items")
-    # Present-and-empty and present-but-malformed both render the count row, so
-    # the malformed rendering is a strict SUPERSET of the empty one (the note is
-    # appended by the decorator); a genuinely ABSENT listing omits it. PRESENT is
-    # asked of the choke point, never re-derived: spelling it `"items" in secs`
-    # disagreed with the helper about an explicit null and printed a confident
-    # `sections: 0` for a payload that had claimed nothing (#619).
-    if sec_items or _field_present(secs, "items"):
-        # #997 item 1: every returned name. The section listing is the whole
-        # table (not a sample), so a silent head cut read as the full list.
-        names = " ".join(str(s.get("name", "?")) for s in sec_items if isinstance(s, dict))
-        lines.append(f"  sections: {secs.get('total', len(sec_items))}  {names}")
-    # PRESENT, not DECLARED and not raw truth: an `existing_annotations` the
-    # payload CLAIMED renders its counts even when every count is zero (base
-    # rendered a `{}` that way), and a malformed one discloses instead of
-    # dropping the whole block as if the target had never been annotated (#619).
-    ea = _field_dict(value, "existing_annotations")
-    if _field_present(value, "existing_annotations"):
-        # #561: disclose annotations already present so an agent doesn't over-credit
-        # itself or trust inherited names/comments as current-run analysis.
-        if ea.get("unavailable"):
-            lines.append(f"  existing annotations: unavailable — {ea['unavailable']}")
-        else:
-            # #733 F2: the analyst/placeholder split is rendered only when the
-            # bridge actually reports it, so an older bridge's digest prints
-            # exactly the line it printed before rather than two fabricated
-            # zeroes.
-            row = (
-                f"  existing annotations: comments={ea.get('comments', 0)}, "
-                f"function-docs={ea.get('function_comments', 0)}, "
-                f"user-symbols={ea.get('user_symbols', 0)}"
-            )
-            if _field_present(ea, "analyst_symbols"):
-                # Each fragment gated on its OWN key and stated through
-                # `_stated_count`: a bridge that reports `analyst_symbols`
-                # without `placeholder_symbols` printed a bare
-                # `placeholders=None`, and `_stated_count` alone would have
-                # printed `0` for an absent key -- the fabricated zero this
-                # module refuses everywhere else. Absent -> the fragment is
-                # omitted; present but unreadable -> `?` (#733 F2 review).
-                row += f", analyst-symbols={_stated_count(ea, 'analyst_symbols')}"
-                if _field_present(ea, "placeholder_symbols"):
-                    row += (
-                        f", placeholders={_stated_count(ea, 'placeholder_symbols')}"
-                    )
-            row += _database_flags_fragment(ea)
-            row += _source_verified_fragment(ea)
-            lines.append(row)
-            lines.extend(f"  {line}" for line in _own_save_lines(ea))
-            if ea.get("provenance_hint"):
-                lines.append(f"  ! {ea['provenance_hint']}")
-    ss = _field_dict(value, "strings_sample")
-    if ss.get("unavailable"):
-        lines.append(f"  strings: unavailable — {ss['unavailable']}")
-    else:
-        items = _field_list(ss, "items")
-        # Disclose the min-length filter so orient's total reconciles with the
-        # `bn strings` total (which uses a lower default) (#357).
-        mn = value.get("strings_min_length")
-        filt = f"min-length {mn}; " if mn is not None else ""
-        # #646: name the sections the sample came from, so a low-signal sample is
-        # attributable instead of looking like the whole binary's flavour -- and
-        # when the bridge had to fall back past the data sections (M-12), say so,
-        # so instruction bytes are not read as literals.
-        drawn = _field_list(ss, "sample_sections")
-        from_where = f"; from {', '.join(str(d) for d in drawn)}" if drawn else ""
-        fallback = ss.get("sample_fallback")
-        if fallback:
-            from_where += f"; {fallback}"
-        # #997 item 1: name what `filtered` dropped, so `total` reconciles with
-        # the candidates the reader expected to see.
-        filtered = ss.get("filtered")
-        if isinstance(filtered, int) and not isinstance(filtered, bool) and filtered > 0:
-            from_where += f"; {filtered} dropped by min-length / non-data-section filter"
-        lines.append(
-            f"  strings ({filt}sample {len(items)} of {ss.get('total', len(items))}{from_where}):")
-        # #997 item 1: the sample is already bounded by `--strings-limit`, and the
-        # header states its size -- so the body prints every returned row rather
-        # than a silent head cut that disagreed with that header.
-        for s in items:
-            if isinstance(s, dict):
-                # `or ''` (not just the .get default) guards an explicit value:None.
-                raw = s.get("value")
-                shown = raw if isinstance(raw, str) else ("" if raw is None else repr(raw))
-                lines.append(f"    {s.get('address', '?')}  {shown[:80]!r}")
-        total = ss.get("total")
-        if isinstance(total, int) and not isinstance(total, bool) and total > len(items):
-            lines.append(f"  more strings: bn evidence orient --strings-limit {total}")
-    return "\n".join(lines)
-
-
-@_discloses
-def _render_init_arrays_text(value: Any) -> str:
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    sections = _field_list(value, "items")  # #275: was `sections`
-    if not sections:
-        # #448: on a `.so` you'd expect constructors, so a bare "none" reads like a
-        # possible miss. State the authoritative reason so an empty result is
-        # self-evidently correct, not a suspected gap.
-        return "init arrays: none (no DT_INIT / DT_INIT_ARRAY present)"
-    lines = [f"init arrays: {len(sections)} section(s), pointer-size={value.get('pointer_size', '<unknown>')}"]
-    for section in sections:
-        if not isinstance(section, dict):
-            lines.append(_render_fallback_text(section))
-            continue
-        lines.append("")
-        lines.append(
-            f"{section.get('name', '<unknown>')} "
-            f"{section.get('start', '<unknown>')}-{section.get('end', '<unknown>')} "
-            f"entries={section.get('total_entries', '?')}"
-        )
-        if section.get("truncated"):
-            lines.append(f"  showing first {section.get('shown_entries', '?')} entries")
-        table = _field_dict(section, "table")
-        for warning in _field_list(table, "warnings"):
-            lines.append(f"  warning: {warning}")
-        for item in _field_list(table, "items"):  # #275: embedded table is canonical too
-            if not isinstance(item, dict):
-                continue
-            prefix = f"  [{_fmt_count(item.get('index', '?')):>2}] {item.get('entry_address', '<unknown>')}"
-            if not item.get("readable", True):
-                lines.append(f"{prefix}  <unreadable>")
-                continue
-            lines.append(f"{prefix}  {item.get('value', '<unknown>')} -> "
-                         f"{_render_target_line(_field_dict(item, 'target'))}")
-    return "\n".join(lines)
-
-
-@_discloses
 def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
                            mangled: bool = False, scoped: bool = True) -> str:
     # callsites returns the {items,total,...} envelope (#131 / item 11). Keep the
@@ -5253,7 +3700,6 @@ def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
         caller_scan_note = value.get("caller_scan_note")
         data_ref_note = _callsites_data_ref_note(value.get("callee_data_ref_count"),
                                                  value.get("callee_data_refs"),
-                                                 value.get("callee_data_ref_vtables"),
                                                  value.get("callee_data_ref_objects"),
                                                  value.get("callee_data_ref_census"))
         value = _field_list(value, "items")
@@ -5402,8 +3848,7 @@ def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
     if caller_scan_note:
         # #816: the caller enumeration itself was partial, so everything printed
         # above is a LOWER BOUND. Name the reason -- a short caller list must never
-        # read as "not called". Same disclosure shape as the truncated
-        # function-pointer scan in `_render_evidence_xrefs_text`.
+        # read as "not called".
         note = (
             "note: the caller scan was incomplete "
             f"({caller_scan_note}); the callsites above are a lower bound, not the "
@@ -5417,23 +3862,14 @@ def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
     return body
 
 
-def _callsites_data_ref_note(raw_count: Any, raw_refs: Any, raw_vtables: Any = None,
-                             raw_objects: Any = None, raw_census: Any = None) -> str | None:
+def _callsites_data_ref_note(raw_count: Any, raw_refs: Any, raw_objects: Any = None,
+                             raw_census: Any = None) -> str | None:
     """Data storage is not a recovered indirect caller; offer bounded next reads."""
     if isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count <= 0:
         return None
     refs = [str(r) for r in _field_list({"callee_data_refs": raw_refs}, "callee_data_refs")]
-    known = {}
-    for row in _field_list({"callee_data_ref_vtables": raw_vtables}, "callee_data_ref_vtables"):
-        if not isinstance(row, dict) or row.get("evidence") != "elf_symbol_size":
-            continue
-        address = _text_value(row, "address")
-        class_name = _text_value(row, "class_name")
-        address_point = _text_value(row, "address_point")
-        if address and class_name and (address_point or row.get("address_point") is None):
-            known[address] = {"class_name": class_name, "address_point": address_point}
-    # #1018 item 1: sized ELF `_ZTV`/`_ZTC` objects holding a location whose
-    # class navigation is not proven -- a label from the symbol extent only.
+    # #1018 item 1: sized ELF `_ZTV`/`_ZTC` objects holding a location -- a
+    # label from the symbol extent only.
     objects: dict[str, list[str]] = {}
     for row in _field_list({"callee_data_ref_objects": raw_objects}, "callee_data_ref_objects"):
         if not isinstance(row, dict) or row.get("evidence") != "elf_symbol_size":
@@ -5453,20 +3889,12 @@ def _callsites_data_ref_note(raw_count: Any, raw_refs: Any, raw_vtables: Any = N
              "data refs do not identify indirect callers."]
     unknown = False
     for ref in refs:
-        row = known.get(ref)
-        if row is not None:
-            cls = str(row["class_name"])
-            point = row["address_point"]
-            point_note = f"primary address point {point}" if point else "primary address point not decoded"
-            lines.append(f"  {ref}: inside the named vtable for {_escape_control_chars(cls)} "
-                         f"({point_note}); "
-                         f"inspect its class layout with `bn class show -- {shlex.quote(cls)}`")
-        elif ref in objects:
+        if ref in objects:
             inside = objects[ref]
             what = (f"inside {inside[0]}" if len(inside) == 1
                     else f"inside overlapping ELF objects {', '.join(inside)}")
-            lines.append(f"  {ref}: {what} by ELF symbol size; class navigation is not proven, "
-                         f"so inspect references to this data location with "
+            lines.append(f"  {ref}: {what} by ELF symbol size; inspect references to "
+                         f"this data location with "
                          f"`bn xrefs {shlex.quote(ref)}` (not a virtual-caller list)")
         else:
             unknown = True
@@ -6358,19 +4786,12 @@ def _render_doctor_text(value: Any) -> str:
     if not isinstance(value, dict):
         return _render_fallback_text(value)
 
-    kernel_dirs = _field_list(value, "bn_kernel_skill_dirs")
     lines = [
         f"cli version: {value.get('cli_version', '<unknown>')}",
         f"plugin source: {value.get('plugin_source_dir', '<unknown>')}",
         f"plugin install: {value.get('plugin_install_dir', '<unknown>')}",
         f"plugin source build: {value.get('plugin_source_build_id', '<unknown>')}",
         f"plugin install build: {value.get('plugin_install_build_id', '<unknown>')}",
-        # #1039 item 2: the bn-kernel bootstrap's `skill_dir`, so a reset kernel
-        # can re-bootstrap without hunting for the install.
-        *(f"bn-kernel skill_dir: {d}" for d in kernel_dirs),
-        *(() if kernel_dirs or not _field_present(value, "bn_kernel_skill_dirs")
-          else (("bn-kernel skill_dir: not installed in a default skill root "
-                 "(bn skill install)"),)),
         "",
         "instances:",
     ]
@@ -6786,44 +5207,9 @@ def _add_mutation_ok(value: Any) -> Any:
     ``jq '.ok'`` check works across read and mutation commands (#447). ``ok`` is
     the verification-aware success: the bridge-reported ``success`` AND no failed
     op status. Additive -- ``success``/``committed`` are unchanged, and an ``ok``
-    the payload already carries is left alone.
-
-    One exception, and it is the whole point of the exception: on an op that
-    reports through its OWN counters (``go rename``) the op's compact status
-    decides ``ok``, this transform does not re-derive it, and it OVERRIDES an
-    ``ok`` already on the payload -- because the compact path overrides it too,
-    and the two must not answer differently (#447)."""
+    the payload already carries is left alone."""
     if not isinstance(value, dict):
         return value
-    # `go rename` reports through its own counters, and this transform reads
-    # only `success` and `results[]` -- which for that op holds the failure
-    # rows ALONE. A counter arriving in a shape no count reads out of therefore
-    # left `ok: true` HERE while the op's compact status -- the CLI's default
-    # since #645 -- refused the identical payload, so a uniform `jq '.ok'`
-    # flipped on whether the caller asked for detail: #447's half-parity again,
-    # on the one channel `_go_rename_summary` exists to read. The CLI selects
-    # between these two transforms on `--verbose`/`--out`/an explicit machine
-    # `--format`, so the flip is one flag away on the op whose whole reason for
-    # existing is #683.
-    #
-    # DELEGATED rather than re-derived. A second derivation of this op's `ok`
-    # is what drifted in the first place, and it would drift again the next
-    # time either side learns a new refusal -- the rows/counter contradiction
-    # already exists on one side only.
-    #
-    # ABOVE the already-has-`ok` short-circuit, and OVERRIDING any `ok` the
-    # payload arrived with, because the compact path overrides it too: the
-    # summary builder states `ok` unconditionally. Left below the
-    # short-circuit, an envelope that carried a stale `ok: true` kept it here
-    # and was refused there -- the same flip the delegation exists to close,
-    # surviving behind the guard that was supposed to make this transform
-    # idempotent. One decider means one on EVERY input (#447/#619/#685).
-    if value.get("kind") == "go_rename":
-        rest = {key: val for key, val in value.items() if key != "ok"}
-        # `ok` does not turn on the retained-import residue list (#1012), so
-        # it is not read here; the compact summary still discloses it.
-        decided = {key: val for key, val in rest.items() if key != "kept_library_imports"}
-        return {"ok": bool(_go_rename_summary(decided)["ok"]), **rest}
     if "ok" in value:
         return value
     # Read inside a capture: this transform runs BEFORE any renderer, so the
@@ -6901,7 +5287,6 @@ def _build_mutation_summary(
     overlapping_functions: Sequence[dict[str, Any]] = (),
     declared_types: dict[str, Any] | None = None,
     replaced_members: Sequence[dict[str, Any]] = (),
-    class_apply_types: dict[str, Any] | None = None,
     kept_library_imports: Sequence[str] = (),
     fallthrough_entries: Sequence[dict[str, Any]] = (),
     preview_skipped: Sequence[dict[str, Any]] = (),
@@ -6912,8 +5297,8 @@ def _build_mutation_summary(
     """The ONE compact-status schema every mutation summary emits (#685).
 
     The callers differ only in their INPUTS: `_mutation_summary` derives its
-    counts from `results[]`, while `go rename` reports through its own `go_*`
-    counters. Everything that must not drift between them lives here -- the key
+    counts from `results[]`, while an op such as `project link` reports through
+    its own counters. Everything that must not drift between them lives here -- the key
     set, the `ok`/`success` mirroring (#447), the `first_error` fallbacks, the
     `dirty_after` rule and the conditional residue key (#630). This table is
     documented in `skills/bn/reference/mutating.md`: a key change is a contract
@@ -6959,9 +5344,8 @@ def _build_mutation_summary(
         )
     # A revert that did NOT complete leaves an unknown subset of the applied
     # changes LIVE. `skills/bn/reference/mutating.md` states that rule of the
-    # ONE compact-status schema, so it belongs HERE and not in one caller:
-    # shipped in `_go_rename_summary` alone it was a documented contract the
-    # `results[]`-derived sibling did not obey, and a generic PREVIEW whose
+    # ONE compact-status schema, so it belongs HERE and not in one caller: a
+    # generic PREVIEW whose
     # non-journaled restore fails reaches exactly this state -- and reported a
     # confident plan for it while its own message said the view may be left
     # modified (#693 r2). The predicate is the one `dirty_after` uses below;
@@ -7056,11 +5440,6 @@ def _build_mutation_summary(
         # structs and the caller had to `struct show` each one to learn what
         # landed. Conditional like the keys above: only a declare carries it.
         summary["declared_types"] = declared_types
-    if class_apply_types:
-        # #993 item 3: what `class apply-types` planned beside its ops' counts --
-        # the vptr's table type, what happened to the instance struct, and the
-        # methods whose `this` it did NOT retype, with why.
-        summary["class_apply_types"] = class_apply_types
     if kept_library_imports:
         # #993 review round 2: a rolled-back live declare keeps the library
         # types it imported (Binary Ninja cannot un-import one without
@@ -7204,7 +5583,7 @@ def _mutation_summary(value: Any) -> Any:
     # outright -- so an op that reaches this GENERIC summary (no registered
     # `summary_transform`) with an EMPTY `results[]` is never reporting a real
     # zero-change measurement. It means the op reports through its OWN counters
-    # instead (the shape `_go_rename_summary` exists to handle) and forgot to
+    # instead (the shape `_project_link_summary` handles) and forgot to
     # register that escape hatch. A genuine zero-change result (e.g. a rename that
     # matched the current name already) still comes through as a `noop` STATUS ROW
     # inside a non-empty `results[]` -- it stays measured and distinct from the
@@ -7222,8 +5601,8 @@ def _mutation_summary(value: Any) -> Any:
     # `failed_count` never looks at it.
     #
     # Derived from the whole capture rather than from the row-set read alone,
-    # because the sibling caller of the one builder derives it that way
-    # (`_go_rename_summary`: `measured = not unreadable and ...`) and the two
+    # because the sibling callers of the one builder derive it that way
+    # (`_project_link_summary`: `measured = (not unreadable and ...`) and the two
     # answering `measured` differently for the same defect is the same drift
     # #685 exists to close, one key over from `ok` (#619/#685).
     unmeasured = not results or bool(unreadable)
@@ -7285,8 +5664,6 @@ def _mutation_summary(value: Any) -> Any:
             and r.get("status") in ("verified", "rollback_failed")
             for m in _row_list(r, "replaced_members")
         ],
-        class_apply_types=(_field_dict(value, "class_apply_types")
-                           if _field_declared(value, "class_apply_types") else None),
         kept_library_imports=_kept_library_imports(value, results),
         fallthrough_entries=[
             {"address": _text_value(r, "address") or "<unknown>",
@@ -7305,274 +5682,6 @@ def _mutation_summary(value: Any) -> Any:
         resolved_symbols=[_field_dict(r, "resolved_symbol") for r in results
                           if _field_dict(r, "resolved_symbol")],
     )
-
-
-# `go rename`'s own counters -- the ONE list, and the read loop below iterates
-# it, so another counter cannot be read outside the capture that decides
-# whether this summary was measured at all. A tuple maintained BESIDE the reads
-# would be a second declaration to drift; this one IS the reads.
-_GO_RENAME_COUNTERS = (
-    "go_renamed_candidates",
-    "go_committed_count",
-    "go_verified_count",
-    "go_failed_count",
-    "skipped_user_named",
-    "skipped_already_named",
-    "skipped_interior_pc",
-    "skipped_changed_during_apply",
-)
-
-
-@_discloses_in_summary
-def _go_rename_summary(value: Any) -> Any:
-    """Compact status for `go rename`, which reports through its OWN counters.
-
-    `_mutation_summary` derives every count from `results[]`. For this op that
-    array holds only the FAILURE rows (bridge `"results": failed_rows`), while
-    the work done is reported via `go_renamed_candidates` / `go_verified_count`
-    / `go_committed_count` / `go_failed_count` / `skipped_user_named`. Running it
-    through the generic summary therefore rendered a run that renamed 1783
-    functions as `changed=0 ... dirty_after=False`, and a caller reading that
-    closes without saving and silently discards every recovered name.
-
-    Derives the shared builder's inputs from those counters (#685), so the
-    compact SCHEMA -- and with it the `first_error` and `dirty_after` rules --
-    has exactly one definition.
-    """
-    if not isinstance(value, dict) or value.get("kind") != "go_rename":
-        return _mutation_summary(value)
-    committed = bool(value.get("committed", False))
-    preview = bool(value.get("preview", False))
-    # EVERY counter this summary derives a decision key from, read in ONE place
-    # so "which counters feed the decision" and "which counters were readable"
-    # cannot become two answers that drift apart. `measured` is DERIVED from
-    # those reads; asserting it True was a live defect, because `_count_field`
-    # answers 0 for a counter it could not read and 0 is this op's
-    # "nothing happened, do not save" verdict (#619/#683).
-    #
-    # Read inside a NESTED capture and re-recorded afterwards: the enclosing
-    # `@_discloses_in_summary` still discloses each unreadable counter by name,
-    # and the answer here does not depend on a boundary being installed.
-    token = _SKEWED_FIELDS.set([])
-    try:
-        counters = {key: _count_field(value, key) for key in _GO_RENAME_COUNTERS}
-        # The failure ROWS are read inside the capture too. Read in the
-        # builder's argument list -- after the reset -- an unreadable
-        # `results[]` still DISCLOSED through the enclosing summary drain but
-        # never reached `unusable`, so this op's compact status claimed
-        # `ok: true` on the payload `_add_mutation_ok` refuses. The compact path
-        # is the DEFAULT for `go rename`, so `jq '.ok'` flipped on whether the
-        # caller asked for detail -- the same half-parity #447 forbids, on the
-        # second caller of the one builder (#619/#685).
-        failure_rows = _row_list(value, "results")
-        # And the row STATUSES are classified here, which closing the list
-        # granularity alone still left out. `ok` and `failed_count` came off
-        # `go_failed_count` ALONE, so a row that NAMES a failure -- or one whose
-        # status nobody could read -- beside a counter saying zero produced
-        # `ok: true, failed_count: 0, first_error: null` with no disclosure,
-        # while `_add_mutation_ok` classifies those same rows and refuses. The
-        # compact path is this op's DEFAULT, so `jq '.ok'` flipped on the detail
-        # flag again, one granularity in. Both of `_add_mutation_ok`'s
-        # derivations now happen here: the unreadable status records its own
-        # skew inside this capture, and a readable failure row is counted below.
-        row_failures = [r for r in failure_rows if _is_failed_status(r)]
-        unreadable = list(_SKEWED_FIELDS.get() or ())
-    finally:
-        _SKEWED_FIELDS.reset(token)
-    for key in unreadable:
-        _record_skew(key)
-    candidates = counters["go_renamed_candidates"]
-    committed_count = counters["go_committed_count"]
-    verified = counters["go_verified_count"]
-    failed = counters["go_failed_count"]
-    skipped = counters["skipped_user_named"]
-    rolled_back = value.get("rolled_back")
-    reported_success = bool(value.get("success", True))
-    # The rows and the counter answer the SAME question on this op, and the
-    # bridge builds them from ONE list: `"results": failed_rows` beside
-    # `"go_failed_count": len(failed_rows)`. So they may not disagree in
-    # EITHER direction, and refusing is the only answer available here --
-    # inventing a count from whichever side looks more trustworthy would be
-    # the mirror fabrication.
-    #
-    # The earlier cut refused only `rows > counter` and excused the other
-    # direction as a CAPPED failure listing. The payload is not capped: only
-    # the `--verbose` text view's display is (`_render_go_rename_text` prints
-    # 50 rows and then "... and N more"), and the failure count it states
-    # beside them is the full row count. Believing the larger counter
-    # therefore let that view and this compact summary state DIFFERENT failure
-    # counts for one payload while both read `measured` -- the drift between
-    # an op's two views that #685 exists to close, one key over from `ok`.
-    rows_contradict = len(row_failures) != failed
-    # Did this run SUCCEED, by the builder's own rule (`reported_success and not
-    # failed and not unusable`)? Asked here as well because the count ladder
-    # below turns on it, and a ladder that decided from `value["success"]` alone
-    # would call a run with a failure row beside it clean -- while `ok` on the
-    # same payload reports it failed. One decider, one answer (#619/#685).
-    run_ok = (reported_success and not failed
-              and not unreadable and not rows_contradict)
-
-    # `changed` is what is LIVE in the view when the call returns, never the plan:
-    #   committed      -> what actually landed;
-    #   preview, ok    -> what WOULD land, i.e. the rows that verified (NOT the
-    #                     candidate count, which over-reports every candidate the
-    #                     apply skipped because it changed underneath us);
-    #   revert FAILED  -> UNKNOWN, decided by the SHARED builder rather than
-    #                     here: stating the rule in this caller alone left the
-    #                     `results[]`-derived sibling reporting a confident
-    #                     integer for the identical live state, while
-    #                     `mutating.md` states it of the one compact-status
-    #                     schema (#693 item 1 / r2). Whatever this ladder
-    #                     computes for that state, `_build_mutation_summary`
-    #                     overrides it to `None` beside the fail-safe
-    #                     `dirty_after: true` it already sets; `measured` stays
-    #                     True, because the counters DID read -- what is
-    #                     unknown is the live delta, not the measurement;
-    #   otherwise      -> nothing landed. A live run that failed and WAS
-    #                     reverted, or a PREVIEW that failed: the op is
-    #                     all-or-nothing, so running the same state live commits
-    #                     zero and the rows that verified before the failure are
-    #                     not "what would land" either (#693 item 2).
-    # Reporting `candidates` OR `verified` in those last two cases is the mirror
-    # image of the bug this function exists to fix, and `_render_go_rename_text`
-    # already refuses to claim "N renamed" for rows that passed readback before a
-    # revert.
-    # The counter `changed` is READ FROM is this summary's measurement source,
-    # and the third state matters here exactly as it does for a container:
-    # ABSENT means the op claimed nothing, so there is nothing to report
-    # against. `_count_field` answers 0 for an absent key, which on this op is
-    # the "nothing changed, do not save" verdict -- so a partial or
-    # version-skewed envelope with the counters MISSING produced the decision
-    # keys of a genuine all-noop commit, reaching #683's harm by absence
-    # instead of by wrong shape. `_mutation_summary` already calls its own
-    # missing measurement source unmeasured; both callers of the one builder
-    # must answer that the same way (#619/#685).
-    if committed:
-        changed = committed_count
-        source = "go_committed_count"
-    elif preview:
-        # #693 item 2 changed the VALUE a failed preview reports (0 -- the op
-        # is all-or-nothing, so a live run of that state commits zero), and it
-        # must not also change what this rung MEASURES. `go_verified_count`
-        # stays the source either way, because the summary still STATES it as
-        # `verified_count` and the detail view still prints it: letting a
-        # failed preview fall through to the sourceless rung below made an
-        # envelope that omits the counter report a fabricated
-        # `verified_count: 0` beside `measured: true`, switching off the #684
-        # fail-safe that exists for exactly that version-skewed envelope
-        # (#693 r2).
-        changed = verified if run_ok else 0
-        source = "go_verified_count"
-    elif rolled_back is False:
-        # A revert that did NOT complete. `changed` is 0 here only nominally --
-        # the shared builder overrides it to `None`, because an unknown subset
-        # of the renames is live -- so the counts this summary DOES state are
-        # the only numbers a remediation pass has, and `_count_field` answers 0
-        # for an absent key. A fabricated `verified_count: 0` is at its worst
-        # in this cell: it sits beside `changed_count: null` and disagrees with
-        # the detail view, which falls back to `candidates - failure rows` and
-        # printed a DIFFERENT number for the same payload (#693 r4). So the
-        # counter is required here even though the revert, not a counter,
-        # established `changed`.
-        changed = 0
-        source = "go_verified_count"
-    else:
-        # A live run that WAS reverted: nothing landed, and that is established
-        # by the revert rather than by a counter, so there is no measurement
-        # source to require -- pinned by
-        # `test_a_go_rename_summary_with_no_counters_is_not_a_measured_noop`.
-        changed = 0
-        source = None
-    measured = (not unreadable and not rows_contradict
-                and (source is None or _field_present(value, source)))
-
-    # `measured` covers the counter `changed` is read from. The summary STATES
-    # two more, and on the SOURCELESS rung nothing else gates them: a revert
-    # that completed establishes what LANDED, never how many rows verified
-    # before the failure, so an envelope omitting `go_verified_count` there
-    # reported `verified_count: 0` beside `measured: true` -- while the detail
-    # view of the SAME payload derived `candidates - failure rows` and printed
-    # a different, non-zero figure. A count the envelope never STATED is not a
-    # zero, on any rung: `_count_field` answers 0 for an absent key and 0 on
-    # this op is the "nothing happened, do not save" verdict #683 discarded a
-    # rename batch to (#693 r6).
-    #
-    # `failed` is deliberately not in this rule. The failure ROWS answer the
-    # same question, `rows_contradict` above refuses when the two disagree,
-    # and an empty `results[]` beside an absent counter is a zero the rows
-    # established -- withholding it would refuse a count this payload does
-    # support, which is the mirror of the fabrication.
-    stated_verified = (verified if _field_present(value, "go_verified_count")
-                       else None)
-    stated_noop = (skipped if _field_present(value, "skipped_user_named")
-                   else None)
-
-    # The failure explanation (a failure row's message/status, then the top-level
-    # `message`) and `dirty_after` come from the shared builder: gating on
-    # `not success`, not on `failed`, is what keeps a revert that failed AFTER
-    # every rename verified -- zero failure rows, message only -- from reporting
-    # failed=0 with no error while the view sits partially renamed.
-    summary = _build_mutation_summary(
-        # This op measures through its own counters rather than through
-        # `results[]` -- but "measures through" is not "measured": a counter
-        # that arrived in a shape no count reads out of leaves the derived
-        # counts exactly as unknown as an empty `results[]` does, and the
-        # builder's fail-safe (counts None, dirty_after True) is what stops a
-        # fabricated 0 from rendering the decision keys of a genuine all-noop
-        # commit. Hardcoding True here made that fail-safe unreachable from the
-        # one op whose whole reason for existing is #683.
-        measured=measured,
-        unusable=bool(unreadable) or rows_contradict,
-        # Named precisely, because this phrase is what the compact TEXT prints
-        # and what `_unmeasured_cause` reads back out: saying "counters" for an
-        # unreadable ROW sends a reader to the wrong field.
-        unmeasured_cause=(
-            "this op's own counters could not be read"
-            if any(key in _GO_RENAME_COUNTERS for key in unreadable)
-            else "this op's failure rows could not be read" if unreadable
-            else "this op's failure rows contradict its own counters"
-            if rows_contradict
-            else "this op reported none of its own counters"),
-        # NOT disjoint sets: the wire `skipped_user_named` FOLDS apply-time
-        # "changed underneath us" skips in (bridge: skipped_total =
-        # skipped_user_named + skipped_during_apply) while those same rows stay
-        # inside go_renamed_candidates. Already-named and interior-PC rows
-        # are scan-only skips, not operations; disclose them separately.
-        op_count=candidates + skipped
-                 - counters["skipped_changed_during_apply"],
-        reported_success=reported_success,
-        # `results[]` holds only the FAILURE rows for this op.
-        failure_rows=failure_rows,
-        failed=failed,
-        changed=changed,
-        verified=stated_verified,
-        # User-named skips retain the existing operation/noop population.
-        noop=stated_noop,
-        committed=committed,
-        preview=preview,
-        rolled_back=rolled_back,
-        message=_text_value(value, "message"),
-        default_error="go rename failed",
-        # #1012: the same retained-import list the generic summary carries.
-        kept_library_imports=_kept_library_imports(value, failure_rows),
-    )
-    # Preserve operation-count semantics while exposing the scan buckets.
-    # The user-named wire counter includes apply-time skips; its overlap is
-    # explicit here, just as it is in the detailed producer result.
-    summary["go_rename"] = {
-        name: (None if source in unreadable
-               or (source in {"go_renamed_candidates", "skipped_user_named"}
-                   and not _field_present(value, source))
-               else counters[source])
-        for name, source in (
-            ("candidates", "go_renamed_candidates"),
-            ("skipped_user_named", "skipped_user_named"),
-            ("skipped_already_named", "skipped_already_named"),
-            ("skipped_interior_pc", "skipped_interior_pc"),
-            ("skipped_changed_during_apply", "skipped_changed_during_apply"),
-        )
-    }
-    return summary
 
 
 @_discloses_in_summary
@@ -7779,46 +5888,6 @@ def _render_mutation_summary_text(value: Any, *,
     kept = [str(name) for name in _field_list(value, "kept_library_imports")]
     if kept:
         line += "\nkept library imports (a rollback cannot remove them): " + ", ".join(kept)
-    if _field_declared(value, "class_apply_types"):
-        plan = _field_dict(value, "class_apply_types")
-        action = _text_value(plan, "instance_struct") or "<unknown>"
-        size_note = ""
-        if action == "declared":
-            size = _text_value(plan, "size")
-            size_note = f" (size {size})" if size else " (size unknown: only the vptr is declared)"
-        elif _field_declared(plan, "vptr_member_before"):
-            before = _field_dict(plan, "vptr_member_before")
-            size_note = (f" (was {_text_value(before, 'field_type') or '<unknown>'} "
-                         f"{_text_value(before, 'field_name') or '<unnamed>'})")
-        line += (f"\nclass: {_text_value(plan, 'class') or '<unknown>'}  "
-                 f"vptr: struct `{_text_value(plan, 'vtable_type') or '<unknown>'}`*  "
-                 f"instance struct: {action}{size_note}")
-        # #993 review: count what each retype's own row says happened, not the
-        # plan: `verified` retyped, `noop` already had the type, anything else
-        # (a rolled-back run's `reverted`) did not land.
-        methods = _row_list(plan, "retyped_methods")
-        statuses = [_text_value(m, "status") for m in methods]
-        retyped, already = statuses.count("verified"), statuses.count("noop")
-        line += f"\nthis retyped: {retyped} method(s)"
-        if already:
-            line += f", already typed: {already}"
-        if len(methods) - retyped - already:
-            line += f", not applied: {len(methods) - retyped - already}"
-        # #1049: skips are counted by reason, not listed -- a stripped class
-        # can skip dozens -- and the JSON keeps every row with its `check`.
-        skipped = _row_list(plan, "skipped_methods")
-        if skipped:
-            reasons: dict[str, int] = {}
-            for m in skipped:
-                reason = _text_value(m, "reason") or "unknown reason"
-                reasons[reason] = reasons.get(reason, 0) + 1
-            line += (f"\nskipped: {len(skipped)} method(s) -- "
-                     + "; ".join(f"{n} {reason}" for reason, n in reasons.items())
-                     + " (`--format json` lists each)")
-            check = next((_text_value(m, "check") for m in skipped if _text_value(m, "check")), None)
-            if check:
-                line += (f"\nbefore typing a skipped method's parameters by hand, read its "
-                         f"prototype: `{check}` (each row carries its own `check`)")
     for entry in _row_list(value, "fallthrough_entries"):
         line += (f"\nwarning: {_text_value(entry, 'address') or '<unknown>'}: preceding word "
                  f"decodes as a fall-through instruction at {_text_value(entry, 'fallthrough_from') or '<unknown>'}; "
@@ -7826,14 +5895,6 @@ def _render_mutation_summary_text(value: Any, *,
     for deletion in _row_list(value, "function_deletions"):
         line += (f"\nfunction delete {_text_value(deletion, 'address')}: "
                  f"{_text_value(deletion, 'message')}")
-    if _field_declared(value, "go_rename"):
-        go = _field_dict(value, "go_rename")
-        line += "\ngo rename: " + "  ".join(
-            f"{key}={_fmt_count(go.get(key))}" for key in (
-                "candidates", "skipped_user_named", "skipped_already_named",
-                "skipped_interior_pc", "skipped_changed_during_apply",
-            )
-        )
     if _field_declared(value, "project_link"):
         line += "\n" + "\n".join(_project_link_lines(_field_dict(value, "project_link")))
     if _field_declared(value, "project_finding"):
@@ -8213,540 +6274,6 @@ def _render_skill_install_text(value: Any) -> str:
     force_args = _field_list(value, "force_args")
     if force_args:
         lines.append(_force_rerun_line(force_args))
-    # #1039 item 2: the bn-kernel bootstrap's `skill_dir` after a kernel reset.
-    lines.extend(
-        f"bn-kernel skill_dir: {d}" for d in _field_list(value, "bn_kernel_skill_dirs")
-    )
 
     return "\n".join(lines) + "\n"
 
-
-def _typeinfo_scan_candidates_note(value: Any) -> str:
-    """#1035.5 / #1049 review round 3: aligned data words equal to an ABI
-    class-typeinfo vtable's address point where BN put no typeinfo symbol --
-    raw candidates, never classes: no row here comes from them."""
-    if "typeinfo_scan_candidates" not in value:
-        return ""
-    n = _stated_count(value, "typeinfo_scan_candidates")
-    return (f"\n! typeinfo byte scan: {n} candidate typeinfo record(s) Binary Ninja named "
-            "nothing at; no class row comes from them. `--format json` lists the address and "
-            "raw name string of the first 64 under typeinfo_scan_listing")
-
-
-def _class_inputs_note(value: Any) -> str:
-    """#653.6: on a ZERO-class result, print the empty inputs so the absence is
-    ATTRIBUTABLE -- "this target is C" reads identically to "the lens failed to
-    cluster" otherwise, and an agent had to prove RTTI absence by hand."""
-    # PRESENT through the choke point, not a raw shape test: a malformed
-    # `inputs` dropped the whole attribution note, so a zero-class result read
-    # byte-identically to one the lens had never been given evidence for --
-    # the exact confusion #653.6 added this note to end (#619).
-    if not _field_present(value, "inputs"):
-        return ""
-    inputs = _field_dict(value, "inputs")
-    return (
-        f"\n  inputs: demangled C++ symbols: {inputs.get('demangled_cxx_methods', 0)}, "
-        f"RTTI typeinfo: {inputs.get('rtti_typeinfo_symbols', 0)}, "
-        f"vtable symbols: {inputs.get('rtti_vtable_symbols', 0)}"
-        " — zero across all three means the target has no C++ type evidence, "
-        "not that the lens failed"
-    )
-
-
-@_discloses
-def _render_class_list_text(value: Any) -> str:
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    # #820: the class lens answers on a --quick view, so its inventory leads with
-    # the analysis-state warning -- both the count-only line and the listing,
-    # since either is read as the target's complete class set.
-    quick_prefix = _quick_partial_prefix(value, "class list")
-    # The recorded read happens BEFORE the count-only branch, never after it.
-    # #484 count-only is a bare count envelope (no items), with the non-class
-    # artifact (#481) share broken out so the domain-class count is honest --
-    # but deciding that on the raw containers' truth returned before the choke
-    # point ran, so a FALSY wrong-shaped listing (`{}`, `0`, `""`, `False`)
-    # rendered the count line as if the listing had simply been absent, with no
-    # disclosure. Reading first leaves the branch condition alone and still
-    # makes the skew reach the note (#619).
-    rows = _field_list(value, "items", "classes")
-    # The third state of the PAGE, asked right after the read (and before any row
-    # can record a same-named key of its own), exactly as
-    # `_render_paged_list_text` asks it of its runtime key (#619). The page key
-    # here is the `items`/`classes` alias pair, so either spelling being wrong is
-    # a page nobody could read.
-    page_unreadable = _field_skewed("items") or _field_skewed("classes")
-    # Every number this renderer states besides its rows is folded-out share
-    # bookkeeping: how many of the surveyed rows it did NOT show. That makes
-    # each one a CARDINALITY, so each reads through `_nonnegative_count` -- a
-    # survey cannot have folded out -2 rows -- and each states an unreadable
-    # one as `?` through the `elif _field_skewed(...)` branch the imports card
-    # beside it already uses. Dropping the share instead (what the raw `or 0`
-    # did) renders byte-identically to a survey that folded out NOTHING, so
-    # the boundary note would arrive after the reader had already decided
-    # (#619/#683). The keys stay literal at every read on purpose: a local
-    # helper taking the key as a parameter hides all five from the module's
-    # own (renderer, key) count differential.
-    if "count" in value and not value.get("items") and not value.get("classes"):
-        # The headline STATES the number, so `_stated_count`. Read raw, this
-        # line described a payload two ways depending on which surface the
-        # caller hit: a flag as a quantity, a container as a Python repr, and
-        # an impossible "-2 non-class artifacts" at rc 0 with nothing said.
-        n = _stated_count(value, "count")
-        art = _nonnegative_count(value, "artifact_count")
-        if art:
-            tail = f" ({art} non-class RTTI/type artifact{'s' if art != 1 else ''})"
-        elif _field_skewed("artifact_count"):
-            tail = " (? non-class RTTI/type artifacts)"
-        else:
-            tail = ""
-        scan = ("\n! typeinfo byte scan stopped at its data cap; its candidate listing is "
-                "incomplete."
-                if value.get("abi_scan_truncated") else "")
-        scan += _typeinfo_scan_candidates_note(value)
-        return f"{quick_prefix}classes: {n}{tail}{_class_inputs_note(value)}{scan}"
-    # #770: the count line states the PAGE, and the shared paging footer carries
-    # the total/resume half -- the same split every other paged list uses. This
-    # header used to assert "classes: N shown of TOTAL" unconditionally, so a
-    # COMPLETE page claimed a paging comparison nobody asked for (and diverged
-    # from the --count line, which has always been a bare `classes: N`), while a
-    # partial page stated no resume instruction at all.
-    header = f"classes: {len(rows)}"
-    # Surface what was folded out so the count is self-documenting (#205/#309).
-    hidden_parts = []
-    cv = _nonnegative_count(value, "construction_vtables_suppressed")
-    if cv:
-        hidden_parts.append(f"{cv} construction-vtable artifact{'s' if cv != 1 else ''} "
-                            "(--include-hidden to show)")
-    elif _field_skewed("construction_vtables_suppressed"):
-        hidden_parts.append("? construction-vtable artifacts (--include-hidden to show)")
-    # #1040.3: typeinfo for non-class types is hidden by default, like the
-    # construction-vtable artifacts above.
-    nc = _nonnegative_count(value, "non_class_rtti_suppressed")
-    if nc:
-        hidden_parts.append(f"{nc} non-class RTTI artifact{'s' if nc != 1 else ''} "
-                            "(--include-hidden to show)")
-    elif _field_skewed("non_class_rtti_suppressed"):
-        hidden_parts.append("? non-class RTTI artifacts (--include-hidden to show)")
-    th = _nonnegative_count(value, "thunks_suppressed")
-    if th:
-        hidden_parts.append(f"{th} thunk{'s' if th != 1 else ''}")
-    elif _field_skewed("thunks_suppressed"):
-        hidden_parts.append("? thunks")
-    # These are read INSIDE their gate, not before it. A share the run
-    # never asked to fold out is a number this line was never going to print,
-    # so reading it early recorded a skew and drew a `! malformed` note about
-    # a value with nothing in the `hidden:` tail to act on -- a disclosure
-    # pointing at nothing, which is its own kind of wrong number.
-    if value.get("no_stl"):
-        lib = _nonnegative_count(value, "library_suppressed")
-        if lib:
-            hidden_parts.append(f"{lib} library/STL")
-        elif _field_skewed("library_suppressed"):
-            hidden_parts.append("? library/STL")
-    if value.get("no_vendor"):
-        ven = _nonnegative_count(value, "vendor_suppressed")
-        if ven:
-            hidden_parts.append(f"{ven} vendored")
-        elif _field_skewed("vendor_suppressed"):
-            hidden_parts.append("? vendored")
-    if value.get("local_only"):
-        imp = _nonnegative_count(value, "imported_suppressed")
-        if imp:
-            hidden_parts.append(f"{imp} defined in another module")
-        elif _field_skewed("imported_suppressed"):
-            hidden_parts.append("? defined in another module")
-    # #675.2: user-declared class types are folded out by the confidence gate the
-    # way name-only clusters are, so the default listing says they exist instead
-    # of reading as a lens that never saw the class the user declared.
-    #
-    # Read inside its OWN boundary, tight around these three reads so no other
-    # field's skew is swallowed (the mutation card's per-entry layout reads use
-    # the same pattern). The bridge sets this key to a sentinel ON PURPOSE when
-    # it could not measure the set -- or one declaration in it -- and the
-    # `@_discloses` note for a skewed read then says the payload's "rows or
-    # counts may be missing or partial", which reads as a corrupt response
-    # rather than the documented state (#907 review round 3). `_stated_count`
-    # still prints `?` on the line a caller acts on, which IS the disclosure;
-    # what is dropped is only the second, contradictory sentence.
-    with disclosure_boundary():
-        ds = _count_field(value, "declared_suppressed")
-        skewed = _field_skewed("declared_suppressed")
-        stated = _stated_count(value, "declared_suppressed")
-    if ds or skewed:
-        # `_stated_count`, not the raw count: an unreadable counter must not print
-        # as `0 user-declared class types`, which reads as "the lens looked and
-        # found none". The noun names the population exactly, because twice it did
-        # not: it counted the view's WHOLE type table when it said "declared type",
-        # and every type BN itself imported when it said "declared class type"
-        # (#907 review). What it counts is what `--all` adds: the class types this
-        # view's USER declared.
-        # `(--all to show)` is ADVICE, so it is printed only while it is still
-        # actionable. An `--all` run whose declared set could not be read still
-        # states the unknown, and telling the reader to pass the flag they just
-        # passed reads as a different, unsatisfied suggestion (#907 review r5).
-        hidden_parts.append(
-            f"{stated} user-declared class type{'s' if ds != 1 else ''}"
-            + ("" if value.get("include_all") else " (--include-hidden to show)"))
-    if hidden_parts:
-        header += " (hidden: " + ", ".join(hidden_parts) + ")"
-    header += _class_inputs_note(value)
-    lines = [header]
-    if value.get("abi_scan_truncated"):
-        # #1035.5: the byte scan for typeinfo BN did not name hit its cap.
-        lines.append(
-            "! typeinfo byte scan stopped at its data cap; its candidate listing is "
-            "incomplete.")
-    unnamed = _typeinfo_scan_candidates_note(value)
-    if unnamed:
-        lines.append(unnamed.lstrip("\n"))
-    if value.get("vtable_recovery_budget_exhausted"):
-        lines.append(
-            "! vtable recovery budget exhausted; unchecked rows are unknown, "
-            "not proven missing. Use class show to inspect them.")
-    for rec in rows:
-        if not isinstance(rec, dict):
-            lines.append(_render_fallback_text(rec))
-            continue
-        status = rec.get("vtable_status")
-        if rec.get("has_vtable") is None and status == "budget_exhausted":
-            vt = "vtable=? (unchecked)"
-        elif rec.get("has_vtable") is None and status == "unavailable":
-            vt = "vtable=? (unavailable)"
-        elif status == "not_found":
-            vt = "no-vtable (checked)"
-        else:
-            vt = "vtable" if rec.get("has_vtable") else "no-vtable"
-        size = rec.get("size")
-        size_s = size.get("value") if isinstance(size, dict) else size
-        # `bases` arrives as name-dicts (what class show renders) or bare strings;
-        # joining a dict crashed the whole listing (#619).
-        bases = ", ".join(str((b.get("name") or "?") if isinstance(b, dict) else b)
-                          for b in _field_list(rec, "bases") if b)
-        # #481: mark a non-class RTTI/type-signature artifact (rtti confidence but no
-        # methods and no vtable) so it doesn't read as a domain class.
-        art_s = "  [artifact: non-class RTTI]" if rec.get("artifact") else ""
-        # #1040.3: nothing of this class is defined here (`--local` hides it).
-        if rec.get("imported"):
-            art_s += "  [defined in another module]"
-        # The row's method count is STATED, so `_stated_count` -- the one
-        # number in this renderer the round-6 repair walked past, in the very
-        # renderer that repair was filed against. Raw, it printed a flag as a
-        # quantity and a container as a Python repr, undisclosed, at rc 0.
-        #
-        # Read inside a per-ROW capture, the same way the struct-batch card
-        # reads a per-ENTRY one: `_field_skewed` answers for the WHOLE render,
-        # so a single malformed row made every LATER row state `?` for a count
-        # that read perfectly -- the fabricated reading this choke point exists
-        # to end, pointed the other way, and position-dependent besides. Then
-        # re-record, so the render's boundary note still names the field.
-        token = _SKEWED_FIELDS.set([])
-        try:
-            methods = _stated_count(rec, "method_count")
-            # #1040.4: a library base that many classes name as their only
-            # base carries the count, so the row invites a check instead of
-            # reading as an ordinary hierarchy edge.
-            if bases and "base_sole_base_of" in rec:
-                bases += f" (only base of {_stated_count(rec, 'base_sole_base_of')} classes here)"
-            slot_s = ""
-            if "vtable_slot_count" in rec:
-                # A capped layout and a stopped/unsupported backwalk deliberately
-                # leave the count null. They are unknown, not malformed payloads.
-                if (rec["vtable_slot_count"] is None
-                        and status in ("recovered", "budget_exhausted", "unavailable")):
-                    slots = "?"
-                else:
-                    slots = _stated_count(rec, "vtable_slot_count")
-                slot_s = f"  slots={slots}"
-            row_unreadable = list(_SKEWED_FIELDS.get() or ())
-        finally:
-            _SKEWED_FIELDS.reset(token)
-        for key in row_unreadable:
-            _record_skew(key)
-        base_s = f"  : {bases}" if bases else ""
-        # #922 (d): the other demangled spellings this row absorbed, so a reader
-        # who knows the class by the expanded template spelling finds the row.
-        aliases = ", ".join(str(a) for a in _field_list(rec, "aliases") if a)
-        aka_s = f"  (aka {aliases})" if aliases else ""
-        lines.append(
-            f"  {rec.get('name', '<unknown>')}  "
-            f"methods={methods}  {vt}{slot_s}  "
-            f"size={size_s if size_s is not None else '?'}  "
-            f"[{rec.get('confidence', '?')}]{base_s}{art_s}{aka_s}"
-        )
-    footer = _paging_footer(value, rows, page_unreadable)
-    if footer is not None:
-        lines.extend(["", footer])
-    return quick_prefix + "\n".join(lines)
-
-
-def _vtable_slot_label(s: dict[str, Any]) -> str:
-    """Label for a vtable slot: the demangled method, `__cxa_pure_virtual`, a
-    named external (cross-module) slot, `<null>`, or `<unnamed>` (#441)."""
-    if s.get("pure_virtual"):
-        return "__cxa_pure_virtual"
-    method = _field_dict(s, "method")
-    slot_name = method.get("display_name") or method.get("name")
-    if slot_name:
-        return slot_name
-    if s.get("external"):
-        ext = s.get("external_name")
-        return f"{ext} [external]" if ext else "<external>"
-    if s.get("null"):
-        return "<null>"
-    return "<unnamed>"
-
-
-def _vtable_slot_facts(s: dict[str, Any]) -> str:
-    """#1040.2: the neutral body facts bn read for an UNNAMED slot, as one
-    bracketed tail ("" when none were read). No role is inferred from them."""
-    if not _field_present(s, "body"):
-        return ""
-    body = _field_dict(s, "body")
-    if not body.get("read"):
-        return f"  [body not read: {_text_value(body, 'reason') or 'unknown'}]"
-    facts = []
-    for write in _field_list(body, "writes_address_points"):
-        if isinstance(write, dict):
-            facts.append(f"writes {_text_value(write, 'class') or '?'}'s vtable address point"
-                         + (" into parameter 0" if write.get("into_parameter0") is True else ""))
-    calls = [c for c in _field_list(body, "calls") if isinstance(c, dict)]
-    if calls:
-        facts.append("calls " + ", ".join(
-            (_text_value(c, "name") or _text_value(c, "address") or "?")
-            + (" (tail)" if c.get("tail") else "") for c in calls))
-    if body.get("calls_operator_delete") and not any(
-            str(_text_value(c, "name") or "").startswith("operator delete") for c in calls):
-        facts.append("calls operator delete")
-    return f"  [{'; '.join(facts)}]" if facts else ""
-
-
-@_discloses
-def _render_class_show_text(value: Any) -> str:
-    if not isinstance(value, dict):
-        return _render_fallback_text(value)
-    if value.get("ambiguous"):
-        # Count the rows actually rendered, not the raw field: a skewed `matches`
-        # counted one match per CHARACTER of a string, which is invented data in
-        # the one line a reader uses to decide how ambiguous the query was.
-        matches = _field_list(value, "matches")
-        out = [f"ambiguous class {value.get('query', '')!r}: {len(matches)} matches"]
-        for rec in matches:
-            out.append("")
-            out.append(_render_one_class(rec))
-        return "\n".join(out)
-    return _render_one_class(value)
-
-
-def _class_method_label(method: dict[str, Any]) -> str:
-    label = f"{method.get('address', '?')}  {method.get('demangled', '')}"
-    thunk = _field_dict(method, "thunk")
-    target = _field_dict(thunk, "target")
-    if thunk.get("is_candidate"):
-        destination = f"target -> {_render_target_line(target)}" if target else "target unresolved"
-        reason = thunk.get("reason") or "no reason recorded"
-        label += f"  [thunk/veneer candidate: {reason}; {destination}]"
-    elif target:
-        label += f"  [local branch -> {_render_target_line(target)}; not a confirmed thunk/veneer]"
-    return label
-
-
-def _render_one_class(rec: Any) -> str:
-    if not isinstance(rec, dict):
-        return _render_fallback_text(rec)
-    # `size` arrives as a `{value: N}` envelope OR as a bare scalar -- the list
-    # view already renders both, and this card dropped the bare form, so a class
-    # that DID state its size rendered byte-identically to one that never said
-    # (#619). Not a choke-point read: a scalar is a legitimate shape here, not a
-    # skew, so every PRESENT value renders rather than disclosing.
-    size = rec.get("size")
-    if isinstance(size, dict):
-        # An envelope that carries no `value` still CLAIMED a size, so it
-        # renders `?` rather than vanishing: dropping it made the card
-        # byte-identical to a class whose size was never stated (#619).
-        size_s = size.get("value")
-        if size_s is None:
-            size_s = "?"
-    else:
-        size_s = size
-    # Through the choke point, so a malformed `vtable` container discloses
-    # itself instead of rendering byte-identically to a class that simply has
-    # none -- the cluster #619 names. `{}` is what absent and malformed both
-    # degrade to, and every read below already treats it as "no vtable".
-    vt = _field_dict(rec, "vtable")
-    vt_addr = vt.get("address")
-    # No element filter: a declared but EMPTY base entry is a base the payload
-    # claimed, so it renders as `?` the way base rendered it. Dropping it turned
-    # "has an unnamed base" into "has no such base" in a hierarchy view (#619).
-    bases = ", ".join(str((b.get("name") or "?") if isinstance(b, dict) else (b if b else "?"))
-                      for b in _field_list(rec, "bases"))
-    head = f"class {rec.get('name', '<unknown>')}"
-    bits = []
-    if size_s is not None:
-        bits.append(f"size {size_s}")
-    if vt_addr:
-        # #998 item 3: `address` is the object start the `_ZTV` symbol names;
-        # objects (and so xrefs) hold the address point two words in.
-        vt_ap = _text_value(vt, "address_point")
-        bits.append(f"vtable @ {vt_addr}")
-        if vt_ap:
-            bits.append(f"address point {vt_ap}")
-    if bases:
-        bits.append(f"base: {bases}")
-    if bits:
-        head += "  (" + ", ".join(bits) + ")"
-    lines = [head, f"  [{rec.get('confidence', '?')}]"]
-    # #922 (d): one class, several demangled spellings -- the card is the merge.
-    for alias in _field_list(rec, "aliases"):
-        lines.append(f"  aka: {alias}")
-    methods = _field_list(rec, "methods")
-    for m in methods:
-        if not isinstance(m, dict):
-            lines.append(f"  method {m!r}")
-            continue
-        if m.get("kind") in ("ctor", "dtor"):
-            lines.append(f"  {m.get('kind'):<6} {_class_method_label(m)}")
-    # A malformed slot container must fall through to the explanation below, not
-    # to a class card that shows a vtable address and then nothing at all -- that
-    # rendered strictly LESS than the genuinely-empty case (#619).
-    vt_slots = _field_list(vt, "slots")
-    if vt_slots:
-        for s in vt_slots:
-            if not isinstance(s, dict):
-                lines.append(f"  vtable {s!r}")
-                continue
-            lines.append(f"  vtable [{s.get('index')}] {s.get('address', '?')}  "
-                         f"{_vtable_slot_label(s)}{_vtable_slot_facts(s)}")
-    elif vt_addr:
-        # A vtable symbol exists but no slots resolved. The causes differ (an
-        # import/GOT slot for a vtable defined in another module, a PIE slot
-        # relocated to zero, a header whose typeinfo word did not decode), and
-        # naming one of them sent a reader after a shared library when the slots
-        # were in the image all along (#960). Say what is known -- the slots were
-        # not proven -- with the reason code and the next step.
-        reason = _text_value(vt, "truncated_reason") or "unknown"
-        lines.append(f"  vtable: symbol present, slots not proven ({reason}); "
-                     f"inspect the table with `bn evidence table {vt_addr}`")
-    if vt.get("truncated"):
-        # #822: the cap note now carries the bound instead of only the cap, so a
-        # reader can see how much the cap hid -- the validated minimum, never a
-        # count. (At a fixed cap the bound does NOT recover the real total: an
-        # 80-entry and a 4000-entry table both report `max_slots + 1`. An exact
-        # total is what `total` is for, and it is present exactly when the
-        # table's end was observed.)
-        bound = vt.get("total_lower_bound")
-        bound_s = f"of at least {bound} entries" if isinstance(bound, int) else "of an unknown total"
-        lines.append(
-            f"  vtable: showing {len(vt_slots)} slots {bound_s}; scan capped at "
-            f"{vt.get('max_slots')} -- more may exist (raise the cap or inspect the "
-            "table directly)"
-        )
-    elif vt.get("scan_truncated"):
-        # #822 review (round 1): the total is not exact for a reason the display
-        # cap did not cause -- the scan stopped at an entry it could not READ, so
-        # the table's end was never observed. Say which, instead of claiming a
-        # complete table or blaming a cap nothing hit.
-        bound = vt.get("total_lower_bound")
-        bound_s = f"of at least {bound} entries" if isinstance(bound, int) else "of an unknown total"
-        lines.append(
-            f"  vtable: showing {len(vt_slots)} slots {bound_s}; the scan stopped at an "
-            "unreadable entry -- more may exist (inspect the table directly)"
-        )
-    # #412: secondary (multiple-inheritance) vtables -- shown compactly so a simple
-    # single-inheritance class isn't cluttered (there are none to show there).
-    for sec in _field_list(rec, "secondary_vtables"):
-        if not isinstance(sec, dict):
-            continue
-        ott = sec.get("offset_to_top")
-        ott_s = f" (offset-to-top {ott})" if ott is not None else ""
-        # #922 (c): a backwalk-recovered secondary is a lead, not a recovered
-        # fact; say so on the line an analyst would quote.
-        conf = _text_value(sec, "confidence")
-        conf_s = f" [{conf}]" if conf else ""
-        sec_ap = _text_value(sec, "address_point")
-        ap_s = f" (address point {sec_ap})" if sec_ap else ""
-        lines.append(f"  secondary vtable @ {sec.get('address', '?')}{ap_s}{ott_s}{conf_s}:")
-        for s in _field_list(sec, "slots"):
-            if not isinstance(s, dict):
-                lines.append(f"    {s!r}")
-                continue
-            lines.append(f"    [{s.get('index')}] {s.get('address', '?')}  {_vtable_slot_label(s)}")
-        if sec.get("truncated"):
-            sec_bound = sec.get("total_lower_bound")
-            sec_bound_s = (f"of at least {sec_bound} entries" if isinstance(sec_bound, int)
-                           else "of an unknown total")
-            lines.append(
-                f"    vtable: showing {len(_field_list(sec, 'slots'))} slots {sec_bound_s}; "
-                f"scan capped at {sec.get('max_slots')} -- "
-                "more may exist (raise the cap or inspect the table directly)"
-            )
-        elif sec.get("scan_truncated"):
-            sec_bound = sec.get("total_lower_bound")
-            sec_bound_s = (f"of at least {sec_bound} entries" if isinstance(sec_bound, int)
-                           else "of an unknown total")
-            lines.append(
-                f"    vtable: showing {len(_field_list(sec, 'slots'))} slots {sec_bound_s}; "
-                "the scan stopped at an unreadable entry -- "
-                "more may exist (inspect the table directly)"
-            )
-    # Non-virtual member functions (kind=method). Virtual ones already appear as
-    # vtable slots above; listing the symbol-side methods makes `class show`
-    # useful for classes whose vtable is empty or absent (e.g. Controller).
-    member_methods = [m for m in methods if isinstance(m, dict) and m.get("kind") == "method"]
-    if member_methods:
-        lines.append(f"  methods ({len(member_methods)}):")
-        for m in member_methods:
-            lines.append(f"    {_class_method_label(m)}")
-    inst = _field_dict(rec, "instances")
-    parts = []
-    for site in _field_list(inst, "construction_sites"):
-        if not isinstance(site, dict):
-            parts.append(repr(site))
-            continue
-        # #1018.2: the allocation this ONE site constructs into, never a class
-        # size -- the wording keeps it attached to the site.
-        req = site.get("allocation_request")
-        sz = (f" (this = {site.get('allocator') or 'operator new'}"
-              f"({hex(req) if isinstance(req, int) else req}) @ {site.get('allocation_at', '?')})"
-              if req is not None else "")
-        fn = f" (in {site['function']})" if site.get("function") else ""
-        parts.append(f"{site.get('kind', '?')} @ {site.get('address', '?')}{sz}{fn}")
-    for g in _field_list(inst, "stored_globals"):
-        if not isinstance(g, dict):
-            parts.append(f"stored -> {g!r}")
-            continue
-        parts.append(f"stored -> {g.get('symbol') or '?'} @ {g.get('address', '?')}")
-    if parts:
-        lines.append("  instances: " + " ; ".join(parts))
-    hidden = []
-    for field, label in (("construction_sites", "construction sites"),
-                         ("stored_globals", "stored globals")):
-        if inst.get(f"{field}_truncated"):
-            hidden.append(f"{label}: showing {len(_field_list(inst, field))} "
-                          f"of {inst.get(f'{field}_total')}")
-    if hidden:
-        # #822: the 128-per-list cap is disclosed with exact totals, so a capped
-        # result is never read as a complete one (the vtable cap's shape).
-        lines.append("  instances (capped): " + "; ".join(hidden))
-    # #675.2: a declared-type record states WHY its vtable/methods/instances are
-    # empty (no RTTI class, no demangled methods, no construction sites for this
-    # name in this view), which is the one line that tells absence from silence on
-    # a card whose every other evidence block is legitimately empty. Through the
-    # choke point, so a malformed `notes` container discloses instead of dropping
-    # the line that carries the distinction.
-    for note in _field_list(rec, "notes"):
-        lines.append(f"  note: {note}")
-    # #675.2: the DECLARATION itself. The record carries the canonical `types`
-    # entry and no renderer read it, so the default format -- text -- printed a
-    # size and the note and nothing else: an agent that had just declared a class
-    # WITH members saw a card showing none, and the shipped reference promises
-    # this card carries "object size and the canonical `types` entry" (#907
-    # review round 3). Same precedence as `types show` (`_render_type_info_text`):
-    # the rendered layout when there is one, else the decl line, so an
-    # unfollowable alias states its reference rather than inventing members.
-    entry = _field_dict(rec, "type")
-    declaration = _text_value(entry, "layout") or _text_value(entry, "decl")
-    if declaration:
-        lines.append("  declared as:")
-        lines.extend(f"    {line}" for line in declaration.splitlines())
-    return "\n".join(lines)

@@ -96,9 +96,8 @@ def _variadic_hint_for_caller(hint: dict[str, Any], caller) -> dict[str, Any]:
         **hint,
         "note": (
             f"callee is {kind}; the HLIL statement may show only the fixed argument(s) "
-            f"even when ABI setup supplied {supplied}. Run `bn evidence function {where}` "
-            f"for the recovered arguments and raw ABI argument candidates, or read "
-            f"`bn disasm {where}`."
+            f"even when ABI setup supplied {supplied}. Read the argument setup with "
+            f"`bn disasm {where}` or `bn il {where}`."
         ),
     }
 
@@ -386,91 +385,6 @@ def _attach_callsite_arity(bv, func, rows: list[dict[str, Any]]) -> None:
 _CALLEE_DATA_REFS_LISTED = 8
 
 
-def _callee_vtable_address_point(bv, start: int, extent: int, class_name: str,
-                                ptr: int, endian: str) -> str | None:
-    """Read a primary header, not an assumed two-word prefix.
-
-    Virtual-base offset words can precede the offset-to-top/typeinfo header.
-    Limit this optional read to 64 words; an unseen/ambiguous header is unknown.
-    """
-    from .read_class import _is_alias_symbol, _rtti_kind_and_class
-
-    reader = getattr(bv, "read", None)
-    symbol_at = getattr(bv, "get_symbol_at", None)
-    if not callable(reader) or not callable(symbol_at):
-        return None
-    data = reader(start, min(extent, 64 * ptr))
-    if not data:
-        return None
-    points = []
-    order = "little" if endian == "<" else "big"
-    for offset in range(0, len(data) - 2 * ptr + 1, ptr):
-        if int.from_bytes(data[offset:offset + ptr], order) != 0:
-            continue
-        typeinfo = int.from_bytes(data[offset + ptr:offset + 2 * ptr], order)
-        symbol = symbol_at(typeinfo) if typeinfo else None
-        if symbol is None or _is_alias_symbol(symbol):
-            continue
-        if _rtti_kind_and_class(symbol) != ("typeinfo", class_name):
-            continue
-        point = start + offset + 2 * ptr
-        if point < start + extent:
-            points.append(point)
-    return hex(points[0]) if len(points) == 1 else None
-
-
-def _callee_vtable_named_refs(ctx, bv, candidates: list[dict[str, Any]],
-                              extents: dict[int, int]) -> list[dict[str, Any]]:
-    """Prove that name-only class navigation selects this exact ELF object."""
-    from .read_class import (
-        _build_class_registry, _is_alias_symbol, _is_construction_vtable_artifact,
-        _is_thunk_artifact, _rtti_kind_and_class,
-    )
-
-    if not candidates:
-        return []
-    # Registry construction scans both populations. Unsupported/unbounded native
-    # surfaces cannot establish uniqueness, even if an ELF lookup found a name.
-    functions = bv.functions
-    if len(functions) > 65536:
-        return []
-    symbols = bv.get_symbols()
-    if len(symbols) > 65536:
-        return []
-    local_names: dict[str, set[int]] = {}
-    for sym in symbols:
-        kind, name = _rtti_kind_and_class(sym)
-        if kind == "vtable" and not _is_alias_symbol(sym):
-            local_names.setdefault(name, set()).add(int(sym.address))
-    unique = []
-    for candidate in candidates:
-        name = candidate["class_name"]
-        start = int(candidate["vtable_address"], 16)
-        if _is_construction_vtable_artifact(name) or _is_thunk_artifact(name):
-            continue
-        addresses = local_names.get(name, set())
-        # Only a header-proven primary address point can be another marker for
-        # this object. Mere containment in its extent cannot prove identity.
-        allowed = {start}
-        if candidate["address_point"] is not None:
-            allowed.add(int(candidate["address_point"], 16))
-        if not addresses or any(
-                address not in allowed or (address != start and address in extents)
-                for address in addresses):
-            continue
-        unique.append(candidate)
-    if not unique:
-        return []
-    registry = _build_class_registry(ctx, bv)
-    result = []
-    for candidate in unique:
-        record = registry.get(candidate["class_name"])
-        vtable = record.get("vtable") if record else None
-        if vtable and vtable["address"] == candidate["vtable_address"]:
-            result.append(candidate)
-    return result
-
-
 #: Bounds on the ELF vtable census: section headers, symbols, and symbol plus
 #: string table bytes read per request.
 _ELF_CENSUS_MAX_SECTIONS = 4096
@@ -486,8 +400,8 @@ def _elf_vtable_census(bv) -> dict[str, Any]:
     file BN loaded, as ``[start, start + st_size)`` in BN's (possibly rebased)
     address space.
 
-    This is the one source of vtable identity and extent for `callsites` and
-    `evidence surface` (#1017, #1018): no header, filler or nearest-symbol
+    This is the one source of vtable identity and extent for `callsites`
+    (#1017, #1018): no header, filler or nearest-symbol
     rule, so an anonymous table right after a vtable stays outside it.
     ``status`` is ``ok`` or why nothing was read -- ``unavailable``,
     ``not_elf``, ``relocatable`` (ET_REL), ``no_sections``, ``malformed`` or
@@ -677,84 +591,11 @@ def _supported_vtable_objects(census: dict[str, Any] | None) -> list[dict[str, A
     return sorted(seen.values(), key=lambda o: (o["start"], o["raw_name"]))
 
 
-def _callee_vtable_refs(ctx, bv, refs: list[int],
-                        census: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Confirm membership only from a defined ELF _ZTV object's st_size.
-
-    No nearest-symbol or function-pointer-run inference: an anonymous table
-    immediately after a named vtable must remain unknown. Optional hint work is
-    capped at 4096 sections, 65536 symbols and 4 MiB of table/string bytes.
-    """
-    if not refs:
-        return []
-    getter = getattr(bv, "get_symbols_by_raw_name", None)
-    if getattr(bv, "parent_view", None) is None or not callable(getter):
-        return []
-    if census is None:
-        census = _elf_vtable_census(bv)
-    if census["status"] != "ok":
-        return []
-    try:
-        vtables = [obj for obj in census["objects"] if obj["kind"] == "vtable"]
-        # Every defined _ZTV, including zero-size linker aliases, must be
-        # resolved; dropping an unsupported shape would falsely prove uniqueness.
-        if any(not obj["supported"] for obj in vtables):
-            return []
-        ptr, endian = census["pointer_size"], census["endian"]
-        matches: dict[int, list[dict[str, Any]]] = {}
-        extents: dict[int, int] = {}
-        address_points: dict[tuple[int, int, str], str | None] = {}
-        marker = re.compile(r"^_?vtable[ _]for[ _](.+)$")
-        for obj in vtables:
-            name, start, extent = obj["raw_name"], obj["start"], obj["size"]
-            extents[start] = extent
-            relevant_refs = [ref for ref in refs if start + 2 * ptr <= ref < start + extent]
-            if not relevant_refs:
-                continue
-            local_identity_found = False
-            local_symbols = getter(name)
-            if len(local_symbols) > 65536:
-                return []
-            for sym in local_symbols:
-                if int(sym.address) != start:
-                    continue
-                symbol_type = getattr(sym, "type", None)
-                type_name = str(getattr(symbol_type, "name", symbol_type)).rsplit(".", 1)[-1]
-                if type_name in {"ImportAddressSymbol", "ImportedDataSymbol",
-                                 "ImportedFunctionSymbol", "ExternalSymbol"}:
-                    continue
-                class_match = marker.fullmatch(str(getattr(sym, "short_name", "") or ""))
-                if not class_match:
-                    continue
-                local_identity_found = True
-                for ref in relevant_refs:
-                    key = (start, extent, class_match[1])
-                    if key not in address_points:
-                        address_points[key] = _callee_vtable_address_point(
-                            bv, start, extent, class_match[1], ptr, endian)
-                    entry = {"address": hex(ref), "class_name": class_match[1],
-                             "vtable_address": hex(start), "address_point": address_points[key],
-                             "evidence": "elf_symbol_size"}
-                    candidates = matches.setdefault(ref, [])
-                    if entry not in candidates:
-                        candidates.append(entry)
-            # A relevant ELF object whose local class identity is unreadable
-            # can conceal an overlapping alias just like an unread table.
-            if not local_identity_found:
-                return []
-        # Conflicting overlapping symbol extents do not establish one class.
-        candidates = [matches[ref][0] for ref in refs if len(matches.get(ref, [])) == 1]
-        return _callee_vtable_named_refs(ctx, bv, candidates, extents)
-    except Exception:
-        return []
-
-
 def _elf_object_refs(bv, census: dict[str, Any] | None,
                      refs: list[int]) -> list[dict[str, Any]]:
     """For each of *refs* inside one or more sized ELF ``_ZTV``/``_ZTC``
-    objects: those objects and their labels. A fact about
-    symbol extents only -- it proves no class navigation (that is
-    ``callee_data_ref_vtables``), and overlapping objects are all listed."""
+    objects: those objects and their labels. A fact about symbol extents
+    only, and overlapping objects are all listed."""
     objects = _supported_vtable_objects(census)
     rows = []
     for ref in refs:
@@ -768,13 +609,11 @@ def _elf_object_refs(bv, census: dict[str, Any] | None,
     return rows
 
 
-def _callee_data_refs(ctx, bv, address: int) -> dict[str, Any]:
+def _callee_data_refs(bv, address: int) -> dict[str, Any]:
     """``callee_data_ref_count`` and the first ``_CALLEE_DATA_REFS_LISTED``
     ``callee_data_refs`` (hex) of BN's data refs to *address*; the count is
-    None when BN cannot list them. ``callee_data_ref_vtables`` annotates only
-    listed locations whose class navigation is proven from a section-backed
-    ELF symbol extent; ``callee_data_ref_objects`` names the sized ELF vtable
-    objects (``_ZTV`` and ``_ZTC``) holding the other listed locations, and
+    None when BN cannot list them. ``callee_data_ref_objects`` names the sized
+    ELF vtable objects (``_ZTV`` and ``_ZTC``) holding listed locations, and
     ``callee_data_ref_census`` says why none could be read."""
     getter = getattr(bv, "get_data_refs", None)
     try:
@@ -783,17 +622,12 @@ def _callee_data_refs(ctx, bv, address: int) -> dict[str, Any]:
         refs = None
     if refs is None:
         return {"callee_data_ref_count": None, "callee_data_refs": [],
-                "callee_data_ref_vtables": [], "callee_data_ref_objects": [],
-                "callee_data_ref_census": None}
+                "callee_data_ref_objects": [], "callee_data_ref_census": None}
     listed = refs[:_CALLEE_DATA_REFS_LISTED]
     census = _elf_vtable_census(bv) if listed else None
-    vtables = _callee_vtable_refs(ctx, bv, listed, census)
-    named = {row["address"] for row in vtables}
     return {"callee_data_ref_count": len(refs),
             "callee_data_refs": [hex(r) for r in listed],
-            "callee_data_ref_vtables": vtables,
-            "callee_data_ref_objects": _elf_object_refs(
-                bv, census, [r for r in listed if hex(r) not in named]),
+            "callee_data_ref_objects": _elf_object_refs(bv, census, listed),
             "callee_data_ref_census": _census_summary(census)}
 
 
@@ -988,10 +822,9 @@ def _callsites(
                 _scan_caller_functions(ctx, bv, {int(callee.start), *stub_addrs})
             )
     # Data locations holding the callee's address do not identify indirect callers.
-    # Report their count and addresses, and offer class-layout navigation only
-    # where bounded ELF object evidence proves a named vtable's ownership.
-    # Unknown locations keep an honest data-location xrefs fallback.
-    data_ref_fields = _callee_data_refs(ctx, bv, int(callee.start))
+    # Report their count and addresses, and label the ones inside a sized ELF
+    # vtable object; every location keeps a data-location xrefs fallback.
+    data_ref_fields = _callee_data_refs(bv, int(callee.start))
     # #558: an imported variadic (scanf/printf-family) callee's HLIL callsite text
     # can show only the fixed argument; attach a steer to the argument-recovery views.
     variadic_hint = _callee_variadic_hint(callee)
@@ -1032,10 +865,7 @@ def _callsites(
     # Producer side of the monotone `total` contract (#694 item 3): `total`
     # stays `null` here while the caller scan is capped, becomes the exact
     # count once a later page's scan completes without truncation, and never
-    # regresses from an int back to `null` or to a different int. The client
-    # page validators (`src/bn/client.py` and
-    # `skills/bn-kernel/src/bn_kernel/__init__.py`) enforce that monotonicity
-    # across pages of one collection.
+    # regresses from an int back to `null` or to a different int.
     if caller_scan_truncated:
         # #816: the caller ENUMERATION itself is partial (the #622-style LLIL call
         # scan ran out of budget, or some IL could not be read), so every count
@@ -1125,7 +955,7 @@ def _debug_info_symbols(bv) -> frozenset[tuple[str, str]]:
     ``auto=True`` -- the summary never sees those -- but a name its DWARF
     importer recovered arrives ``auto=False``, so a `cc -g` build of a
     three-function program reported two "analyst symbols" on a view nobody had
-    touched and `bn_kernel.assert_unannotated` refused it (#733 F2 review).
+    touched (#733 F2 review).
     Those names are the binary's own, so they are classified as placeholders.
 
     Keyed on the name AND the address the importer reported, because a bare
@@ -1181,9 +1011,7 @@ def _symbol_address_text(symbol) -> str | None:
     """A symbol's address as ``0x`` text, or None when it cannot be read.
 
     Separate and guarded so a sample ROW degrades on an unreadable address
-    while the COUNTS beside it stay exact -- those counts drive the
-    contamination refusal in `bn_kernel.assert_unannotated`, and a count that
-    collapsed to zero because one symbol's `address` raised reads as "this view
+    while the COUNTS beside it stay exact -- a count that collapsed to zero because one symbol's `address` raised reads as "this view
     is pristine" (#733 F2).
     """
     try:
@@ -1233,10 +1061,10 @@ def _mirrors_auto_symbol(bv, address: str, name: str) -> bool:
 
 
 # ONE bound for every sample array `_annotation_summary` publishes (#733 F2/#793
-# review). The counts beside them stay EXACT: `bn_kernel.assert_unannotated`
-# refuses on `comments` / `function_comments` / `user_symbols` (+`analyst_symbols`),
-# so capping a sample may not move a single counter, and `target info` /
-# `evidence orient` must remain readable on a target with thousands of loader
+# review). The counts beside them stay EXACT (`comments` / `function_comments` /
+# `user_symbols` / `analyst_symbols`), so capping a sample may not move a single
+# counter, and `target info`
+# must remain readable on a target with thousands of loader
 # placeholders -- the 20-row samples are what an agent reads; the numbers are what
 # a gate reads.
 _ANNOTATION_SAMPLE_LIMIT = 20
@@ -1251,8 +1079,8 @@ def _annotation_summary(ctx, bv) -> dict[str, Any]:
     ``_ANNOTATION_SAMPLE_LIMIT`` rows and one dropped-count field
     (``symbol_exclusions_dropped``) discloses the only sample whose shortfall a
     boolean could not state, so the block stays readable on a target with
-    thousands of loader placeholders -- while every COUNT stays exact, because
-    ``bn_kernel.assert_unannotated`` refuses on them (#793 review).
+    thousands of loader placeholders -- while every COUNT stays exact (#793
+    review).
     Address-comment counts include both the global map and each function's local
     map; function-doc comments have their own count."""
     comments = 0
@@ -1334,13 +1162,9 @@ def _annotation_summary(ctx, bv) -> dict[str, Any]:
     # `auto=False`, so without this a `cc -g` build reported its own function
     # names as inherited analyst work (#733 F2 review).
     debug_info_symbols = _debug_info_symbols(bv)
-    # A failure to ENUMERATE the symbols propagates: these counts drive
-    # `bn_kernel.assert_unannotated`'s refusal, so a summary nobody could
-    # measure, published as `analyst_symbols: 0`, certifies contaminated
-    # benchmark data clean. `_orient_digest` already degrades an unreadable
-    # view to an `unavailable` marker that the kernel's `_require_orient_digest`
-    # refuses as a contract violation; swallowing here into zeros was what kept
-    # that path from ever being reached (#733 F2 review). A PER-SYMBOL failure
+    # A failure to ENUMERATE the symbols propagates: a summary nobody could
+    # measure, published as `analyst_symbols: 0`, certifies a contaminated view
+    # clean (#733 F2 review). A PER-SYMBOL failure
     # is absorbed below instead, so one odd symbol cannot cost the whole read.
     getter = getattr(bv, "get_symbols", None)
     symbols = getter() if callable(getter) else list(getattr(bv, "symbols", []) or [])
@@ -1483,8 +1307,7 @@ def _annotations_unavailable(exc: BaseException, *, filename: str = "") -> dict[
 
     ONE spelling, used both when the counts themselves fail and when the view
     cannot be resolved at all: an unreadable summary published as
-    ``comments: 0`` certifies a contaminated view clean, and this marker is what
-    the kernel's ``assert_unannotated`` refuses instead. No counts are claimed --
+    ``comments: 0`` certifies a contaminated view clean. No counts are claimed --
     a reader of this marker must not find an absent ``analyst_symbols`` and
     assume zero.
     """
@@ -1498,13 +1321,8 @@ def _existing_annotations(ctx, bv, *, filename: str = "",
                           source_verified: bool | None = None) -> dict[str, Any]:
     """Counts + provenance hint for annotations ALREADY present in *bv* (#561).
 
-    ONE builder for the two surfaces that answer "can I trust this view as
-    pristine?" -- `target info` (#793) and the orient digest. #793 was filed on
-    the two of them DISAGREEING: the digest published ``existing_annotations``
-    (with its database flags and ``provenance_hint``) while `target
-    info` -- the command every agent runs first -- had no annotation key at all,
-    so the same cached target read annotated on one surface and clean on the
-    other. Both now publish this block under the same key, from here.
+    The answer `target info` (#793) gives to "can I trust this view as
+    pristine?", with its database flags and ``provenance_hint``.
 
     The caller resolves *bv* itself, the way its own read path resolves it (the
     digest through the bridge shim its unit doubles patch, `target info` from the
@@ -1515,8 +1333,7 @@ def _existing_annotations(ctx, bv, *, filename: str = "",
     content (True), restored unverified or naming other bytes (False), or no
     database was judged (None) -- published beside the flags and spelled out in the hint,
     so a later reader is not left with the one-shot load note. The COUNTS are
-    always the view's current ones: ``bn_kernel.assert_unannotated`` gates on
-    them.
+    always the view's current ones.
 
     Two flags, because one meant two things (#1036 item 5): ``opened_from_database``
     -- the view was opened from any `.bndb` -- and ``restored_from_cache`` -- that
@@ -1619,11 +1436,11 @@ def _analysis_state_fields(bv: Any) -> dict[str, Any]:
     """Envelope fields disclosing whether *bv* is quick-loaded (partial) or fully
     analyzed. A ``--quick`` function count is partial, but the ``functions``
     envelope looked complete ({count, total}); thread the same signal the bridge
-    already derives for ``target info`` / the orient digest through the listing
+    already derives for ``target info`` through the listing
     paths so a partial count is never mistaken for the whole binary (#437).
 
     The SAME shape is attached by the other read ops that answer on a quick view
-    (decompile, evidence function, types, class list -- #820), so a consumer sees
+    (decompile, types -- #820), so a consumer sees
     one contract for "this answer may be incomplete" across commands instead of a
     per-op spelling. Import it from here; never re-derive the fields."""
     quick = bv in _quick_loaded_views
@@ -2109,8 +1926,7 @@ def _paged_function_result(ctx, items: list[dict[str, Any]], *, offset: int,
     total itself -- it fetches a bounded page -- so the bridge, which has the
     filtered population, returns total/offset/limit/returned/has_more alongside
     the page. This lets `function list` state the real total + remainder (text)
-    and expose paging in JSON, the same honesty convention as evidence xrefs
-    (#59). `kind` is the envelope discriminator (#275); `items` is the sole data
+    and expose paging in JSON, the same honesty convention as xrefs (#59). `kind` is the envelope discriminator (#275); `items` is the sole data
     container (the legacy `functions` alias was dropped in the #275 clean
     break)."""
     # #827 item 3: this body was a verbatim twin of

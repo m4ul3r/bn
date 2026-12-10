@@ -34,7 +34,6 @@ import functools
 import json
 import re
 import threading
-import uuid
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -53,7 +52,6 @@ from .mutation_statuses import FAILED_MUTATION_STATUSES
 from ._shared import (
     USER_FACING_ERRORS,
     OperationFailure,
-    _BUILTIN_TAG_TYPE_NAMES,
     _lookup_named_type,
     _named_type_references,
     _normalize_prototype,
@@ -84,10 +82,6 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "types_declare": ("declaration",),
     "function_create": ("address",),
     "function_delete": ("address",),
-    "tag_add": ("type",),
-    "tag_remove": (),
-    "tag_type_create": ("name", "icon"),
-    "tag_type_remove": ("name",),
 }
 
 # Ops that accept one of several alternative locator fields. set_comment /
@@ -97,8 +91,6 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
 REQUIRED_ONE_OF: dict[str, tuple[tuple[str, ...], ...]] = {
     "set_comment": (("function", "address"),),
     "delete_comment": (("function", "address"),),
-    "tag_add": (("function", "address"),),
-    "tag_remove": (("tag_id", "address", "function"),),
 }
 
 # Fields restricted to a fixed value set, mirroring an interactive command's
@@ -152,8 +144,7 @@ _VAR_DRIFT_OPS = {"local_rename", "local_retype", "set_prototype"}
 _BATCH_OP_NAMES = (
     "rename_symbol", "set_comment", "delete_comment", "set_prototype",
     "local_rename", "local_retype", "data_retype", "struct_field_set", "struct_field_rename",
-    "struct_field_delete", "types_declare", "function_create", "function_delete", "tag_add", "tag_remove",
-    "tag_type_create", "tag_type_remove",
+    "struct_field_delete", "types_declare", "function_create", "function_delete",
 )
 
 
@@ -1162,7 +1153,7 @@ def _restamp_reverted_siblings(
 
 # Batch op types that provably CANNOT change how a function or symbol resolves by
 # NAME or ADDRESS: comments, local-variable edits, struct-field edits, type
-# declarations and tags all leave the function/symbol namespace untouched, and
+# declarations all leave the function/symbol namespace untouched, and
 # ``set_prototype`` sets a type through ``set_user_type`` WITHOUT renaming or
 # (re)defining any symbol (see ``_op_set_prototype``). Everything NOT on this
 # whitelist -- ``rename_symbol`` (a function rename, OR a ``define_user_symbol``
@@ -1176,7 +1167,6 @@ _RESOLUTION_SAFE_OPS = frozenset({
     "local_rename", "local_retype", "data_retype",
     "struct_field_set", "struct_field_rename", "struct_field_delete",
     "types_declare",
-    "tag_add", "tag_remove", "tag_type_create", "tag_type_remove",
 })
 
 
@@ -1439,14 +1429,6 @@ def _verify_operation(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
             return _verify_declared_types(ctx, bv, result)
         if op == "function_create":
             return _verify_function_create(ctx, bv, result)
-        if op == "tag_add":
-            return _verify_tag_add(ctx, bv, result)
-        if op == "tag_remove":
-            return _verify_tag_remove(ctx, bv, result)
-        if op == "tag_type_create":
-            return _verify_tag_type_create(ctx, bv, result)
-        if op == "tag_type_remove":
-            return _verify_tag_type_remove(ctx, bv, result)
         raise OperationFailure("unsupported", f"Unsupported verification path: {op}", requested=result.get("requested"))
     except OperationFailure as exc:
         item = dict(result)
@@ -1522,127 +1504,6 @@ def _verify_set_comment(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     item["status"] = "noop" if item.get("before_comment", "") == expected else "verified"
     return item
 
-
-
-def _verify_tag_add(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
-    item = dict(result)
-    type_name = str(item["tag_type"])
-    data = str(item["data"])
-    scope = item["scope"]
-    if scope == "function":
-        # Resolve by stored start address, not name: a later same-batch rename
-        # would otherwise false-fail this verify (#621).
-        fn = _function_at_result_address(ctx, bv, item)
-        present = any(t.type.name == type_name and t.data == data
-                      for t in fn.get_function_tags(auto=False))
-    else:
-        addr = _parse_address(item["address"])
-        if scope == "data":
-            present = any(t.type.name == type_name and t.data == data
-                          for t in bv.get_tags_at(addr, auto=False))
-        else:
-            # address scope: verify against the EXACT function the tag was added
-            # to (its recorded stable start address), not "any function containing
-            # addr" -- overlapping functions could otherwise let a match on a
-            # DIFFERENT function pass (#630). Fall back to the containing-functions
-            # sweep only for older result dicts that predate function_start (#621).
-            fn_start = item.get("function_start")
-            if fn_start is not None:
-                fn = bv.get_function_at(_parse_address(fn_start))
-                present = fn is not None and any(
-                    t.type.name == type_name and t.data == data
-                    for t in fn.get_tags_at(addr, auto=False))
-            else:
-                present = any(t.type.name == type_name and t.data == data
-                              for fn in bv.get_functions_containing(addr)
-                              for t in fn.get_tags_at(addr, auto=False))
-    item["observed"] = {"present": present}
-    if not present:
-        raise OperationFailure(
-            "verification_failed",
-            f"Tag {type_name!r} not found after add ({scope} scope).",
-            requested=item.get("requested"), observed=item["observed"],
-        )
-    # #779: the readback above is unchanged -- the tag must still be present or
-    # this raises. All that changes is WHICH success status is reported: an add
-    # that found its (type, data) pair already there wrote nothing, and `noop`
-    # is the status this codebase already uses for "already in the requested
-    # state" (it is a success, and it does not affect the exit code).
-    item["status"] = "noop" if item.get("pre_existing") else "verified"
-    return item
-
-
-def _verify_tag_remove(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
-    item = dict(result)
-    if not item.get("targets"):
-        item["status"] = "noop"
-        item["observed"] = {"removed": 0}
-        return item
-    still_present = []
-    for tgt in item["targets"]:
-        if tgt["scope"] == "function":
-            # Resolve the EXACT function by its stored start address (stable
-            # across a same-batch rename, #621). Only fall back to the name for
-            # older result dicts that predate the address field -- NOT when the
-            # stored address is present but resolves to nothing: a function gone
-            # from its start address has no function-scope tags left, so the
-            # removal verifies rather than matching a different function by name
-            # (#630).
-            if tgt.get("address") is not None:
-                fn = bv.get_function_at(_parse_address(tgt["address"]))
-                if fn is None:
-                    continue  # function gone -> its function tag cannot remain
-            else:
-                fn = ctx._find_function(bv, tgt["function"])
-            ids = {str(t.id) for t in fn.get_function_tags(auto=False)}
-        elif tgt["scope"] == "data":
-            ids = {str(t.id) for t in bv.get_tags_at(_parse_address(tgt["address"]), auto=False)}
-        else:
-            addr = _parse_address(tgt["address"])
-            ids = set()
-            for fn in bv.get_functions_containing(addr):
-                ids |= {str(t.id) for t in fn.get_tags_at(addr, auto=False)}
-        if tgt["id"] in ids:
-            still_present.append(tgt["id"])
-    item["observed"] = {"still_present": still_present}
-    if still_present:
-        raise OperationFailure(
-            "verification_failed",
-            f"{len(still_present)} tag(s) still present after remove.",
-            requested=item.get("requested"), observed=item["observed"],
-        )
-    item["status"] = "verified"
-    return item
-
-
-def _verify_tag_type_create(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
-    item = dict(result)
-    name = str(item["name"])
-    tt = bv.get_tag_type(name)
-    item["observed"] = {"present": tt is not None}
-    if tt is None:
-        raise OperationFailure(
-            "verification_failed",
-            f"Tag type {name!r} not present after create.",
-            requested=item.get("requested"), observed=item["observed"],
-        )
-    item["status"] = "noop" if item.get("existed") else "verified"
-    return item
-
-
-def _verify_tag_type_remove(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
-    item = dict(result)
-    name = str(item["name"])
-    tt = bv.get_tag_type(name)
-    item["observed"] = {"present": tt is not None}
-    if tt is not None:
-        raise OperationFailure(
-            "verification_failed",
-            f"Tag type {name!r} still present after remove.",
-            requested=item.get("requested"), observed=item["observed"],
-        )
-    item["status"] = "noop" if not item.get("existed") else "verified"
-    return item
 
 
 def _verify_delete_comment(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
@@ -2236,14 +2097,6 @@ def _apply_operation(ctx, bv, op: dict[str, Any], restores: list | None = None, 
         if kind == "function_create":
             return _op_function_create(ctx, bv, op, restores,
                                        defer_reanalysis=defer_reanalysis)
-        if kind == "tag_add":
-            return _op_tag_add(ctx, bv, op)
-        if kind == "tag_remove":
-            return _op_tag_remove(ctx, bv, op)
-        if kind == "tag_type_create":
-            return _op_tag_type_create(ctx, bv, op)
-        if kind == "tag_type_remove":
-            return _op_tag_type_remove(ctx, bv, op)
         # The batch op names are a different namespace than the CLI verbs
         # (`bn proto set` -> op `set_prototype`); an agent reusing the CLI verb
         # gets a bare "unsupported" and silently wastes a batch. Suggest the
@@ -2508,9 +2361,8 @@ def _normalized_locator(value: Any) -> Any:
 # Per-op key identifying WHAT a manifest op writes, grouped so that only ops
 # verified against the SAME piece of state share a family (#652). local_rename and
 # local_retype touch one variable but verify different attributes, so they do not
-# conflict; set_comment and delete_comment do. Accumulative ops (tag_add /
-# tag_remove) and ops with no cheaply-derivable key (types_declare,
-# function_create) are deliberately absent -- listing them would reject legitimate
+# conflict; set_comment and delete_comment do. Ops with no cheaply-derivable
+# key (types_declare, function_create) are deliberately absent -- listing them would reject legitimate
 # manifests, and a missed conflict still fails the way it does today.
 def _op_conflict_key(op: dict[str, Any]) -> tuple | None:
     kind = op.get("op")
@@ -2661,24 +2513,15 @@ def _later_create_needs_ranges(operations: list, index: int) -> bool:
 
 
 
-_QUICK_VIEW_REANALYSIS = (
-    "Mutations reanalyze under the write lock, which would wedge the instance."
-)
-
-
-def refuse_quick_view(bv, *, requested: dict[str, Any],
-                      why: str = _QUICK_VIEW_REANALYSIS) -> None:
+def refuse_quick_view(bv, *, requested: dict[str, Any]) -> None:
     """The mutation eligibility policy for a --quick view (#479): refuse before any
-    write, live and --preview alike, and point at `bn refresh`. Shared by the
-    generic engine and `go rename`, which bypasses the engine (#952) -- on a quick
-    view the pcln walk sees almost no defined functions, so a run would report a
-    measured zero-candidate success over a target that was never analysed. *why*
-    names the caller's own reason the view is ineligible."""
+    write, live and --preview alike, and point at `bn refresh`."""
     if bv in _quick_loaded_views:
         raise OperationFailure(
             "invalid_request",
             "Cannot apply mutations: this target was loaded with --quick (no "
-            f"analysis). {why} Run `bn refresh` first.",
+            "analysis). Mutations reanalyze under the write lock, which would wedge "
+            "the instance. Run `bn refresh` first.",
             requested=requested,
         )
 
@@ -2825,13 +2668,13 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
     #628 lock split: ``exclusive`` is the caller's EXCLUSIVE target-lock scope -- a
     context-manager FACTORY (``bridge._mutation`` passes ``self._target_lock.write``).
     The caller holds the bridge write GATE for the whole call, which is what
-    serializes writers (no mutation / py_exec / close / save / refresh / go_rename
+    serializes writers (no mutation / py_exec / close / save / refresh
     can interleave); the exclusive lock is taken here only around the phases that
     mutate or snapshot BN state. The post-apply ``update_analysis_and_wait()``
     deliberately runs OUTSIDE it, under the gate alone, so concurrent reads
     (doctor, target info, function list, ...) stay live instead of starving for a
-    multi-minute reanalysis -- parity with load_binary (#99), refresh (#321) and
-    go_rename (#365). #780 extends that to the per-op reanalysis a function_create
+    multi-minute reanalysis -- parity with load_binary (#99) and refresh (#321).
+    #780 extends that to the per-op reanalysis a function_create
     op used to run inside the apply loop: it is deferred to this post-apply pass, so
     an N-create batch reanalyzes once, never inside the exclusive lock -- except
     that a create FOLLOWED BY another create is analyzed before the next one
@@ -3362,262 +3205,6 @@ def _op_set_comment(ctx, bv, op: dict[str, Any]):
         "requested": _operation_requested(ctx, op),
     }
 
-
-
-def _resolve_tag_type_or_fail(ctx, bv, op, type_name: str):
-    tt = bv.get_tag_type(type_name)
-    if tt is None:
-        available = ", ".join(sorted(bv.tag_types)) or "(none)"
-        raise OperationFailure(
-            "invalid_request",
-            f"Unknown tag type {type_name!r}. Available types: {available}. "
-            "Create a custom type with `bn tag type create`.",
-            requested=_operation_requested(ctx, op),
-        )
-    return tt
-
-
-def _find_new_tag(before_ids: set[str], tags) -> Any | None:
-    """Both ``Function.add_tag`` and ``BinaryView.add_tag`` return ``None`` on
-    real Binary Ninja (only the test fakes return the created Tag, as a test
-    convenience) -- so the id needed for ``tag remove --id`` has to be
-    recovered by diffing the relevant tag collection before/after the add.
-    Discovered live (#see _op_tag_add): the old code called ``.id`` on the
-    ``None`` return and crashed every real-BN tag add."""
-    for t in tags:
-        if str(t.id) not in before_ids:
-            return t
-    return None
-
-
-def _op_tag_add(ctx, bv, op: dict[str, Any]):
-    type_name = str(op["type"])
-    data = str(op.get("data", ""))
-    _resolve_tag_type_or_fail(ctx, bv, op, type_name)
-    if op.get("function") and op.get("address"):
-        raise OperationFailure(
-            "invalid_request",
-            "Pass a function OR an address, not both: they target different locations.",
-            requested=_operation_requested(ctx, op),
-        )
-    if op.get("function") and op.get("force_data"):
-        # --data-scope forces the data-level (bv.add_tag) path, which is
-        # inherently address-based; a function tag has no address, so the two
-        # are contradictory. Reject rather than silently dropping force_data.
-        raise OperationFailure(
-            "invalid_request",
-            "--data-scope only applies to a tag at an address; it can't be "
-            "combined with --function (a function tag has no address).",
-            requested=_operation_requested(ctx, op),
-        )
-    requested = _operation_requested(ctx, op)
-
-    # #779: an add whose (type, data) pair is ALREADY present is a no-op, and
-    # BN's add_tag does not dedupe -- `_find_new_tag` exists precisely because
-    # every call mints a fresh Tag with its own id, so running `bn tag add`
-    # twice genuinely produced two identical tags and still reported `verified`
-    # both times. Check before writing, exactly as `_op_set_comment` compares
-    # `before_comment` before assigning, and hand the verifier a `pre_existing`
-    # flag so it can report `noop` instead of claiming a write that did not
-    # happen. Skipping the write is also what keeps revert honest: tag ops roll
-    # back through BN's undo journal, so an add that never happened records
-    # nothing to undo and a pre-existing tag cannot be destroyed by reverting
-    # someone else's preview.
-    def _existing(tags):
-        return next((t for t in tags if _tag_matches(t, type_name, data)), None)
-
-    if op.get("function"):
-        fn = ctx._find_function(bv, op["function"])
-        tag = _existing(fn.get_function_tags(auto=False))
-        pre_existing = tag is not None
-        if not pre_existing:
-            before_ids = {str(t.id) for t in fn.get_function_tags(auto=False)}
-            fn.add_tag(type_name, data, None)
-            tag = _find_new_tag(before_ids, fn.get_function_tags(auto=False))
-        return {"op": "tag_add", "tag_type": type_name, "data": data, "scope": "function",
-                "function": fn.name, "address": hex(int(fn.start)),
-                "tag_id": str(tag.id) if tag is not None else None,
-                "pre_existing": pre_existing,
-                "message": (f"Function tag {type_name!r} already present on {fn.name}."
-                            if pre_existing else
-                            f"Added function tag {type_name!r} to {fn.name}."),
-                "requested": requested}
-
-    addr = _parse_address(op["address"])
-    force_data = bool(op.get("force_data"))
-    funcs = bv.get_functions_containing(addr)
-    if force_data or not funcs:
-        tag = _existing(bv.get_tags_at(addr, auto=False))
-        pre_existing = tag is not None
-        if not pre_existing:
-            before_ids = {str(t.id) for t in bv.get_tags_at(addr, auto=False)}
-            bv.add_tag(addr, type_name, data)
-            tag = _find_new_tag(before_ids, bv.get_tags_at(addr, auto=False))
-        note = "" if force_data else " (no function contains this address)"
-        return {"op": "tag_add", "tag_type": type_name, "data": data, "scope": "data",
-                "address": hex(addr), "function": None,
-                "tag_id": str(tag.id) if tag is not None else None,
-                "pre_existing": pre_existing,
-                "message": (f"Data tag {type_name!r} already present at {hex(addr)}."
-                            if pre_existing else
-                            f"Added data tag {type_name!r} at {hex(addr)}{note}."),
-                "requested": requested}
-    fn = funcs[0]
-    tag = _existing(fn.get_tags_at(addr, auto=False))
-    pre_existing = tag is not None
-    if not pre_existing:
-        before_ids = {str(t.id) for t in fn.get_tags_at(addr, auto=False)}
-        fn.add_tag(type_name, data, addr)
-        tag = _find_new_tag(before_ids, fn.get_tags_at(addr, auto=False))
-    return {"op": "tag_add", "tag_type": type_name, "data": data, "scope": "address",
-            "address": hex(addr), "function": fn.name,
-            # Record the EXACT function the tag was added to (its stable start
-            # address) so verification checks that function, not "any function
-            # containing addr" -- overlapping functions could otherwise let a
-            # match on a DIFFERENT function pass verification (#630).
-            "function_start": hex(int(fn.start)),
-            "tag_id": str(tag.id) if tag is not None else None,
-            "pre_existing": pre_existing,
-            "message": (f"Tag {type_name!r} already present at {hex(addr)} in {fn.name}."
-                        if pre_existing else
-                        f"Added tag {type_name!r} at {hex(addr)} in {fn.name}."),
-            "requested": requested}
-
-
-def _tag_matches(tag, type_name, data) -> bool:
-    if type_name is not None and tag.type.name != type_name:
-        return False
-    if data is not None and tag.data != data:
-        return False
-    return True
-
-
-def _op_tag_remove(ctx, bv, op: dict[str, Any]):
-    tag_id = op.get("tag_id")
-    type_name = op.get("type")
-    data = op.get("data")
-    requested = _operation_requested(ctx, op)
-    if not tag_id and not type_name:
-        raise OperationFailure(
-            "invalid_request",
-            "tag remove needs --id, or a location plus --type.",
-            requested=requested,
-        )
-    # A tag id is a UUID (the `id` column of `bn tag list`). Reject a malformed
-    # id up front -- parity with `tag add`'s bad-type/bad-address errors -- so a
-    # typo'd id is a clear invalid_request instead of a silent no-op that reads
-    # like "there was no such tag". A well-formed but nonexistent id still falls
-    # through to the normal no-match `noop` (below).
-    if tag_id:
-        try:
-            uuid.UUID(str(tag_id))
-        except (ValueError, AttributeError, TypeError):
-            raise OperationFailure(
-                "invalid_request",
-                f"{tag_id!r} is not a valid tag id; expected a UUID from the "
-                "`id` column of `bn tag list`.",
-                requested=requested,
-            )
-    removed: list[dict[str, Any]] = []
-    targets: list[dict[str, Any]] = []  # for verification: (scope, address, id)
-
-    def match(tag) -> bool:
-        if tag_id:
-            return str(tag.id) == str(tag_id)
-        return _tag_matches(tag, type_name, data)
-
-    if op.get("function"):
-        fn = ctx._find_function(bv, op["function"])
-        for t in list(fn.get_function_tags(auto=False)):
-            if match(t):
-                fn.remove_user_function_tag(t)
-                removed.append({"type": t.type.name, "data": t.data, "scope": "function"})
-                targets.append({"scope": "function", "function": fn.name,
-                                "address": hex(int(fn.start)), "id": str(t.id)})
-    elif op.get("address") is not None:
-        addr = _parse_address(op["address"])
-        force_data = bool(op.get("force_data"))
-        if not force_data:
-            for fn in bv.get_functions_containing(addr):
-                for t in list(fn.get_tags_at(addr, auto=False)):
-                    if match(t):
-                        fn.remove_user_address_tag(addr, t)
-                        removed.append({"type": t.type.name, "data": t.data, "scope": "address"})
-                        targets.append({"scope": "address", "address": hex(addr), "id": str(t.id)})
-        for t in list(bv.get_tags_at(addr, auto=False)):
-            if match(t):
-                bv.remove_user_data_tag(addr, t)
-                removed.append({"type": t.type.name, "data": t.data, "scope": "data"})
-                targets.append({"scope": "data", "address": hex(addr), "id": str(t.id)})
-    elif tag_id:
-        # id-only: search every scope. bv.get_tags() only covers view-level
-        # DATA tags -- it never surfaces a function's ADDRESS-scope tags
-        # (fn.tags), so those need their own sweep, mirroring
-        # read_tags._collect_tags's address-tag sweep exactly. Track removed
-        # ids so a tag id that (in principle) turns up more than once across
-        # sweeps isn't double-removed/double-counted.
-        removed_ids: set[str] = set()
-        for addr, t in list(bv.get_tags(auto=False)):
-            if str(t.id) == str(tag_id) and str(t.id) not in removed_ids:
-                bv.remove_user_data_tag(addr, t)
-                removed.append({"type": t.type.name, "data": t.data, "scope": "data"})
-                targets.append({"scope": "data", "address": hex(addr), "id": str(t.id)})
-                removed_ids.add(str(t.id))
-        for fn in list(bv.functions):
-            for t in list(fn.get_function_tags(auto=False)):
-                if str(t.id) == str(tag_id) and str(t.id) not in removed_ids:
-                    fn.remove_user_function_tag(t)
-                    removed.append({"type": t.type.name, "data": t.data, "scope": "function"})
-                    targets.append({"scope": "function", "function": fn.name,
-                                    "address": hex(int(fn.start)), "id": str(t.id)})
-                    removed_ids.add(str(t.id))
-            for _arch, addr, t in list(fn.tags):
-                if str(t.id) == str(tag_id) and str(t.id) not in removed_ids:
-                    fn.remove_user_address_tag(addr, t)
-                    removed.append({"type": t.type.name, "data": t.data, "scope": "address"})
-                    targets.append({"scope": "address", "address": hex(addr), "id": str(t.id)})
-                    removed_ids.add(str(t.id))
-    else:
-        raise OperationFailure(
-            "invalid_request",
-            "tag remove needs --id, an address, or --function.",
-            requested=requested,
-        )
-
-    return {"op": "tag_remove", "removed": len(removed), "removed_tags": removed,
-            "targets": targets, "requested": requested,
-            "message": f"Removed {len(removed)} tag(s)."}
-
-
-def _op_tag_type_create(ctx, bv, op: dict[str, Any]):
-    name = str(op["name"])
-    icon = str(op["icon"])
-    requested = _operation_requested(ctx, op)
-    existed = bv.get_tag_type(name) is not None
-    bv.create_tag_type(name, icon)  # BN no-ops on an existing name
-    return {"op": "tag_type_create", "name": name, "icon": icon,
-            "existed": existed, "requested": requested,
-            "message": (f"Tag type {name!r} already exists." if existed
-                        else f"Created tag type {name!r}.")}
-
-
-def _op_tag_type_remove(ctx, bv, op: dict[str, Any]):
-    name = str(op["name"])
-    requested = _operation_requested(ctx, op)
-    if name in _BUILTIN_TAG_TYPE_NAMES:
-        raise OperationFailure(
-            "invalid_request",
-            f"Refusing to remove built-in tag type {name!r}. Only custom tag "
-            "types can be removed.",
-            requested=requested,
-        )
-    existed = bv.get_tag_type(name) is not None
-    if existed:
-        bv.remove_tag_type(name)
-    return {"op": "tag_type_remove", "name": name, "existed": existed,
-            "requested": requested,
-            "message": (f"Removed tag type {name!r}." if existed
-                        else f"Tag type {name!r} does not exist.")}
 
 
 def _op_delete_comment(ctx, bv, op: dict[str, Any]):
@@ -5720,7 +5307,7 @@ def _op_function_create(ctx, bv, op: dict[str, Any], restores: list | None = Non
     one-way import direction (create_comments imports mutation_engine, not the
     reverse).
 
-    #780 lock split: ``defer_reanalysis`` is the batch apply loop's request to run
+    #780 lock split: ``defer_reanalysis`` is the engine apply loop's request to run
     this op's reanalysis OUTSIDE the exclusive target lock, exactly as #628 did for
     the batch's post-apply reanalysis and for create_comments._function_create. The
     op then only creates (``create_user_function`` registers the function
@@ -5936,291 +5523,3 @@ def _verify_function_create(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
             item = create_comments._with_fallthrough_note(item, int(fallthrough_from, 16))
     return item
 
-
-def _class_apply_types_plan(ctx, selector: str | None, name: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """#993 item 3: the batch `class apply-types` runs, and what it covers.
-
-    Typing a class for named virtual calls took one declaration and one
-    `local retype` per method, by hand: the instance struct with a vptr typed as
-    BN's own ``<Base>::<Class>::VTable*`` (the table type sits on the data
-    variable at the vtable's slot array), then `this` on every method. This
-    builds exactly those ops for the ordinary engine to apply, verify and, under
-    `--preview` or on a failure, revert as one mutation:
-
-    * the instance struct is DECLARED when the view has none (sized from the
-      class card's ``size`` when one was recovered, padding after the vptr),
-      or its offset-0 member is retyped when it exists, keeping that member's
-      name; nothing when it already holds the typed vptr;
-    * `this` is retyped on each of the class's own methods that has a parameter
-      of that name. A thunk, or a method without one (a static member, or a
-      stripped build where BN did not name it), is skipped and listed, never
-      guessed at. Each skipped row carries a `bn proto get` check (#1049).
-
-    Refuses when the class has no primary vtable or BN defined no VTable type
-    for it: then there is no table type for the vptr to point at."""
-    from . import read_class
-    card = read_class._class_show(ctx, selector, name)
-    requested = {"op": "class_apply_types", "name": name}
-    if card.get("ambiguous"):
-        names = ", ".join(str(m.get("name")) for m in card.get("matches") or [])
-        raise OperationFailure(
-            "invalid_request",
-            f"{name!r} names more than one class ({names}); pass the full name of one.",
-            requested=requested,
-        )
-    cls = str(card.get("name") or name)
-    bv = ctx._resolve_view(selector)
-    vtable = card.get("vtable") or {}
-    if not vtable.get("address"):
-        raise OperationFailure(
-            "invalid_request",
-            f"class {cls} has no primary vtable bn could locate, so there is no vptr to type. "
-            "Declare the instance struct with `bn types declare` and retype `this` with "
-            "`bn local retype <function> this '<type>'`.",
-            requested=requested,
-        )
-    ptr = int(getattr(bv, "address_size", 8) or 8)
-    slot_start = int(str(vtable["address"]), 16) + 2 * ptr
-    vtable_type = read_class._bn_vtable_type_name(bv, slot_start)
-    instance = _lookup_named_type(bv, cls)
-    if vtable_type is None:
-        type_names = sorted(_view_type_names(bv) or ())
-        if instance is None:
-            # The struct-show note names a derived class's table when BN made
-            # only those (an abstract base), with the caveat that borrowing one
-            # is a choice this command does not make for the caller.
-            note = ctx._class_vtable_note(cls, type_names)
-        else:
-            # #993 review: that note says the struct does not exist and offers
-            # a declare that would replace it; this one is about the vptr only.
-            derived = sorted(n for n in type_names
-                             if n.startswith(f"{cls}::") and n.endswith("::VTable"))
-            note = (f" BN made VTable types only for classes derived from {cls} "
-                    f"({', '.join(derived[:3])}); their leading slots are {cls}'s virtuals, but "
-                    f"their `this` types belong to the derived class. To borrow one, retype the "
-                    f"vptr yourself: bn struct field set {cls} 0x0 <member> 'struct `{derived[0]}`*'."
-                    if derived else "")
-        # #1035.5: a view where BN made no VTable type for ANY class (its RTTI
-        # analysis named nothing -- the non-PIE builds) says so, so the refusal
-        # is not read as something about this one class.
-        none_at_all = ("" if any(n.endswith("::VTable") for n in type_names) else
-                       " This view has no `<Class>::VTable` type for any class: Binary Ninja's "
-                       "RTTI analysis created none here.")
-        raise OperationFailure(
-            "invalid_request",
-            f"Binary Ninja defined no `<Class>::VTable` type at {cls}'s slot array "
-            f"({hex(slot_start)}), so there is no table type of its own for the vptr to point "
-            "at." + none_at_all + (note or " Declare one with `bn types declare`, then type the "
-                                   "vptr with `bn struct field set`."),
-            requested=requested,
-        )
-    vptr_type = f"struct `{vtable_type}`*"
-    operations: list[dict[str, Any]] = []
-    size = card.get("size") or {}
-    width = 0
-    try:
-        width = int(str(size.get("value")), 16) if size.get("value") else 0
-    except ValueError:
-        width = 0
-    size_value = size.get("value") if width else None
-    size_source = card.get("size_source")
-    vptr_before: dict[str, str] | None = None
-    if instance is None:
-        body = f"struct `{vtable_type}`* vtable;"
-        if width > ptr:
-            body += f" uint8_t _unk{ptr:x}[{hex(width - ptr)}];"
-        operations.append({"op": "types_declare", "declaration": f"struct `{cls}` {{ {body} }};"})
-        struct_action = "declared"
-    else:
-        if _type_tag_kind(instance) not in ("struct", "class"):
-            # #993 review round 2: a union also has a Structure type class, and
-            # passed this check only to fail later in `local retype`.
-            raise OperationFailure(
-                "invalid_request",
-                f"{cls} names a {str(instance)!r} type, not a struct, so it cannot carry a vptr.",
-                requested=requested,
-            )
-        # #993 review: the vptr's 8 bytes may only replace ONE pointer-width
-        # scalar at offset 0 (a `void* vtable`, a `uint64_t`); an embedded base,
-        # a padding array, a union or two narrow fields there are layout the
-        # write would destroy, so they are refused, not overwritten.
-        occupying = [m for m in getattr(instance, "members", None) or []
-                     if int(getattr(m, "offset", 0)) < ptr]
-        first = occupying[0] if len(occupying) == 1 and int(getattr(occupying[0], "offset", -1)) == 0 else None
-        if first is not None and _is_pointer_to(getattr(first, "type", None), vtable_type):
-            struct_action = "unchanged"
-        elif occupying and (first is None or not _replaceable_vptr_slot(bv, getattr(first, "type", None), ptr)):
-            listed = ", ".join(
-                f"{getattr(m, 'name', '') or '<unnamed>'} ({getattr(m, 'type', '')} @{hex(int(getattr(m, 'offset', 0)))})"
-                for m in occupying)
-            # An embedded base is typed with ITS class's own table, not this
-            # class's (that is the borrowing the abstract-base refusal warns of).
-            resolved, base = _resolve_typedefs(bv, getattr(first, "type", None) if first is not None else None)
-            base_hint = ""
-            if base and "Structure" in _type_class_name(resolved or object()):
-                # Its own table exists iff BN named one `<base>::VTable` or
-                # `<Root>::<base>::VTable`; an abstract base has none.
-                own_table = any(n == f"{base}::VTable" or n.endswith(f"::{base}::VTable")
-                                for n in _view_type_names(bv) or ())
-                base_hint = (f"If {first.name} is an embedded base, type its vptr with "
-                             f"`bn class apply-types {base}`. " if own_table else
-                             f"If {first.name} is an embedded base, BN made no VTable type of "
-                             f"{base}'s own, so type the vptr inside {base} by hand "
-                             f"(`bn struct field set {base} 0x0 <member> '<type>'`). ")
-            raise OperationFailure(
-                "invalid_request",
-                f"struct {cls} holds {listed} where the {ptr}-byte vptr goes, and writing the vptr "
-                f"would replace it; only a single pointer-width pointer or integer member at 0x0 "
-                f"(typedefs of one included) is retyped. {base_hint}To replace it anyway, which "
-                f"removes it, run `bn struct field set {cls} 0x0 vtable '{vptr_type}'`.",
-                requested=requested,
-            )
-        else:
-            operations.append({
-                "op": "struct_field_set", "struct_name": cls, "offset": "0x0",
-                "field_name": str(getattr(first, "name", "") or "vtable") if first is not None else "vtable",
-                "field_type": vptr_type, "overwrite_existing": True,
-            })
-            struct_action = "vptr_retyped" if first is not None else "vptr_added"
-            if first is not None:
-                vptr_before = {"field_name": str(getattr(first, "name", "")),
-                               "field_type": str(getattr(first, "type", ""))}
-    retyped: list[dict[str, str]] = []
-    skipped: list[dict[str, str]] = []
-    seen: set[int] = set()
-
-    def skip(address: int, name: str, reason: str) -> None:
-        # #1049: every skipped row carries the read to make before typing it
-        # by hand; nothing here establishes what its parameters are.
-        skipped.append({"address": hex(address), "name": name, "reason": reason,
-                        "check": f"bn proto get {hex(address)}"})
-
-    for method in card.get("methods") or []:
-        try:
-            address = int(str(method.get("address")), 16)
-        except ValueError:
-            continue
-        if address in seen:
-            continue
-        seen.add(address)
-        row = {"address": hex(address), "name": str(method.get("demangled") or method.get("mangled") or "")}
-        if (method.get("thunk") or {}).get("is_candidate"):
-            skip(address, row["name"], "thunk")
-            continue
-        fn = bv.get_function_at(address)
-        params = list(getattr(fn, "parameter_vars", None) or []) if fn is not None else []
-        if not any(str(getattr(var, "name", "")) == "this" for var in params):
-            skip(address, row["name"], "no parameter named `this`")
-            continue
-        operations.append({"op": "local_retype", "function": hex(address), "variable": "this",
-                           "new_type": f"struct `{cls}`*"})
-        retyped.append(row)
-    # #993 review: a vtable slot that is not one of the class's own methods --
-    # inherited, or every slot of a stripped build, whose card has no methods
-    # -- is not retyped (its `this` may be a base's), but it is listed.
-    for slot in vtable.get("slots") or []:
-        target = (slot or {}).get("method") or {}
-        try:
-            address = int(str(target.get("address")), 16)
-        except ValueError:
-            continue
-        if address in seen:
-            continue
-        seen.add(address)
-        skip(address, str(target.get("display_name") or target.get("name") or ""),
-             "vtable slot that is not one of the class's own methods "
-             "(inherited, or unnamed in a stripped build)")
-    plan = {
-        "class": cls,
-        "vtable_type": vtable_type,
-        "instance_struct": struct_action,
-        "size": size_value,
-        "size_source": size_source,
-        "retyped_methods": retyped,
-        "skipped_methods": skipped,
-        **({"vptr_member_before": vptr_before} if vptr_before else {}),
-    }
-    return operations, plan
-
-
-def _is_pointer_to(type_obj, name: str) -> bool:
-    """Whether *type_obj* is exactly a pointer to the named type *name* (not a
-    pointer to a pointer, an array of them, or the type by value)."""
-    if type_obj is None or "Pointer" not in _type_class_name(type_obj):
-        return False
-    target = getattr(type_obj, "target", None)
-    if target is None:
-        return False
-    if "NamedTypeReference" in _type_class_name(target):
-        return str(getattr(target, "name", "") or "") == name
-    registered = getattr(target, "registered_name", None)
-    return registered is not None and str(getattr(registered, "name", "") or "") == name
-
-
-def _resolve_typedefs(bv, type_obj):
-    """*type_obj* with every typedef (named reference) followed, and the name
-    of the last named type on the way (`HB` -> `struct svc::Handler` gives the
-    struct and `svc::Handler`). The walk is keyed by name, so a cycle stops it
-    and a long chain does not."""
-    name = ""
-    seen: set[str] = set()
-    while type_obj is not None and "NamedTypeReference" in _type_class_name(type_obj):
-        name = str(getattr(type_obj, "name", "") or "")
-        if not name or name in seen:
-            return None, name
-        seen.add(name)
-        type_obj = _lookup_named_type(bv, name)
-    registered = getattr(type_obj, "registered_name", None) if type_obj is not None else None
-    registered_name = str(getattr(registered, "name", "") or "") if registered is not None else ""
-    return type_obj, registered_name or name
-
-
-def _replaceable_vptr_slot(bv, type_obj, ptr: int) -> bool:
-    """Whether an offset-0 member of this type may be retyped as the vptr: a
-    pointer or integer exactly one pointer wide, through any typedefs (a
-    `typedef void* opaque_ptr` member counts, #993 review round 2)."""
-    type_obj, _ = _resolve_typedefs(bv, type_obj)
-    try:
-        width = int(getattr(type_obj, "width", 0) or 0)
-    except (TypeError, ValueError):
-        return False
-    kind = _type_class_name(type_obj)
-    return width == ptr and ("Pointer" in kind or "Integer" in kind)
-
-
-def _with_class_apply_types_plan(result: Any, plan: dict[str, Any]) -> Any:
-    """Attach *plan* to the batch result, each retyped method stamped with its
-    own row's status (`verified`, or `noop` when `this` already had the type),
-    so `this retyped:` counts what changed rather than what was planned."""
-    if not isinstance(result, dict):
-        return result
-    rows = [row for row in result.get("results") or []
-            if isinstance(row, dict) and row.get("op") == "local_retype"]
-    plan = dict(plan)
-    plan["retyped_methods"] = [
-        {**method, "status": rows[index].get("status")} if index < len(rows) else dict(method)
-        for index, method in enumerate(plan.get("retyped_methods") or [])
-    ]
-    result["class_apply_types"] = plan
-    return result
-
-
-def _class_apply_types_noop(plan: dict[str, Any], *, preview: bool) -> dict[str, Any]:
-    """The result of a `class apply-types` with nothing left to write: the
-    struct already holds the typed vptr and no method has a `this` to retype
-    (a re-run on a stripped build). One `noop` row, like any all-noop batch,
-    so it exits 0 rather than being refused (#993 review)."""
-    return {
-        "preview": preview,
-        "success": True,
-        "committed": not preview,
-        "message": f"Nothing to apply: {plan.get('class')} is already typed.",
-        "results": [{"op": "class_apply_types", "status": "noop",
-                     "requested": {"op": "class_apply_types", "name": plan.get("class")}}],
-        "affected_functions": [],
-        "affected_types": [],
-        "affected_summary": {"referenced": 0, "reflowed": 0},
-        # Same convention as the engine: a preview reports its (empty) revert.
-        "rolled_back": bool(preview),
-        "class_apply_types": plan,
-    }

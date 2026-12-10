@@ -316,7 +316,7 @@ def test_annotation_summary_snapshots_the_live_address_comment_map_861(monkeypat
     # #861: `_annotation_summary` walked `list(address_comments.items())` -- the
     # ITEMS VIEW of the global comment map -- and the enclosing `except
     # Exception` turned any failure of that walk into a confident `comments: 0`
-    # with no locations. Those counts are what `bn_kernel.assert_unannotated`
+    # with no locations. Those counts are what a contamination gate
     # reads to certify a view pristine (#733 F2), so a walk that died must not be
     # able to fabricate a clean bill of health.
     #
@@ -443,9 +443,8 @@ def test_duplicate_start_group_with_an_unreadable_extent_is_disclosed_757(monkey
 
 
 def test_function_count_agrees_between_target_info_and_list_count_757(monkeypatch):
-    """#757 review: collapsing the listing left `target info` (and the `target`
-    block inside `evidence orient`) counting RAW records -- two answers to one
-    question, one of them inside a payload that carries both."""
+    """#757 review: collapsing the listing left `target info` counting RAW
+    records -- two answers to one question."""
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     functions = [
@@ -473,7 +472,7 @@ def test_annotation_summary_bounds_the_exclusion_sample_without_moving_a_count_7
     runs first, and the same block ships unconditionally on `refresh` and
     `bundle function`. It is capped like its four sibling samples now.
 
-    The cap may not move a single COUNTER: `bn_kernel.assert_unannotated` reads
+    The cap may not move a single COUNTER: a contamination gate reads
     `comments` / `function_comments` / `user_symbols` (+`analyst_symbols`) to
     certify a view, so the rows the cap drops are disclosed as a count on the
     same block instead of by shrinking `placeholder_symbols`.
@@ -517,13 +516,13 @@ def test_annotation_summary_degrades_instead_of_fabricating_zero_comments_793(mo
     comment_locations = []`, so any OTHER failure of the global comment read --
     not just the mid-walk mutation #861 fixed -- published a confident
     `comments: 0` with no `unavailable` marker. That is the count
-    `assert_unannotated` certifies a view on (#733 F2), and it was the only
+    a contamination gate certifies a view on (#733 F2), and it was the only
     branch of the surface whose failure a caller could not tell from a pristine
     view: an unreadable `get_symbols` already degraded correctly, which is what
     made this one a silent hole rather than a pattern.
 
-    It now propagates to `_existing_annotations`, the ONE builder `target info`
-    and `evidence orient` both publish, which answers with the same marker used
+    It now propagates to `_existing_annotations`, the builder `target info`
+    publishes, which answers with the same marker used
     for every other unreadable annotation count.
     """
     bridge = _load_bridge(monkeypatch)
@@ -586,7 +585,7 @@ def test_auto_alias_keeps_a_rename_to_one_of_several_alias_names_973(monkeypatch
     """#973 review: an address with several automatic names (a C alias) lets an
     analyst rename the function to one of them. That is a real choice, so the
     rename stays analyst work -- otherwise a view carrying it passes the
-    `assert_unannotated` gate as clean."""
+    contamination gate as clean."""
     from types import SimpleNamespace
 
     bridge = _load_bridge(monkeypatch)
@@ -826,8 +825,7 @@ def test_target_info_publishes_the_unresolved_duplicate_starts_757(monkeypatch):
 
     `function list` disclosed `duplicate_starts_collapsed` AND
     `duplicate_starts_unresolved`; `_function_name_summary` -- the block
-    `target info` spreads into its payload, and the `target` block inside
-    `evidence orient` -- unpacked the unresolved count and dropped it. The two
+    `target info` spreads into its payload -- unpacked the unresolved count and dropped it. The two
     surfaces agreed on every number they printed while one of them omitted the
     reason, which reads as "the larger extent won" for an address where no
     extent could be compared at all and both records are still live.
@@ -1161,11 +1159,9 @@ def _duplicate_starts_bullet() -> str:
 def _publishes_duplicate_starts(payload) -> bool:
     """Does this payload disclose a duplicated start ANYWHERE in JSON?
 
-    Recursive on purpose. `evidence orient` carries the counts twice -- at its
-    own level and inside its nested `target` block -- so a top-level-only test
-    reads a payload that still discloses in JSON as silent, and the entry's
-    parity claim then holds vacuously on exactly the surface it was written
-    for (#757 review round 7).
+    Recursive on purpose: a payload can carry the counts inside a nested
+    block, and a top-level-only test reads a payload that still discloses in
+    JSON as silent (#757 review round 7).
     """
     if isinstance(payload, Mapping):
         return any(str(k).startswith("duplicate_start")
@@ -1212,17 +1208,6 @@ def _duplicate_start_faces(bridge, instance, monkeypatch, population) -> dict:
     counted = instance._list_functions(None, count_only=True)
     searched = instance._search_functions("active", "")
     info = instance._target_info(None)
-    # Only the digest's sub-reads are stubbed, and only the ones that need a
-    # richer view than this population: its function count, and both counts,
-    # still come from the real collapse.
-    monkeypatch.setattr(bridge.read_misc, "_imports",
-                        lambda ctx, sel, **k: {"kind": "imports_summary",
-                                               "total_symbols": 0, "by_kind": {}})
-    monkeypatch.setattr(bridge.read_misc, "_strings",
-                        lambda ctx, sel, **k: {"kind": "strings", "items": [], "total": 0})
-    monkeypatch.setattr(bridge.read_misc, "_sections",
-                        lambda ctx, sel, **k: {"items": [{"name": ".text"}], "total": 1})
-    digest = instance._orient_digest(None)
     return {
         "function list": (listing, formatters._render_function_list_text(listing)),
         "function search": (searched,
@@ -1231,7 +1216,6 @@ def _duplicate_start_faces(bridge, instance, monkeypatch, population) -> dict:
                                   formatters._render_function_count_text(counted)),
         "target info": (info,
                         binary_cmd._render_target_info_text_with_annotations(info)),
-        "evidence orient": (digest, formatters._render_orient_text(digest)),
         # The renderer any payload without a dedicated one falls back to: it
         # prints the keys verbatim, so it discloses too -- measured, not
         # assumed, because the entry's claim is over every text face.
@@ -1239,7 +1223,7 @@ def _duplicate_start_faces(bridge, instance, monkeypatch, population) -> dict:
     }
 
 
-def test_target_and_orient_share_one_duplicate_start_note_900(monkeypatch):
+def test_target_info_shares_the_duplicate_start_note_900(monkeypatch):
     """The first-contact text faces use the same disclosure as function list."""
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
@@ -1249,19 +1233,19 @@ def test_target_and_orient_share_one_duplicate_start_note_900(monkeypatch):
         _FakeFunction(0x401100, "widget_poll", total_bytes=48),
     ])
     notes = []
-    for surface in ("function list", "target info", "evidence orient"):
+    for surface in ("function list", "target info"):
         payload, rendered = faces[surface]
         assert payload["duplicate_starts_collapsed"] == 1
         found = [line.strip() for line in rendered.splitlines()
                  if "// duplicate starts" in line]
         assert len(found) == 1, (surface, rendered)
         notes.append(found[0])
-    assert notes[0] == notes[1] == notes[2]
+    assert notes[0] == notes[1]
 
     clean = _duplicate_start_faces(bridge, instance, monkeypatch, [
         _FakeFunction(0x401000, "widget_init", total_bytes=96),
     ])
-    for surface in ("function list", "target info", "evidence orient"):
+    for surface in ("function list", "target info"):
         payload, rendered = clean[surface]
         assert "duplicate_starts_collapsed" not in payload
         assert "// duplicate starts" not in rendered
@@ -1596,9 +1580,8 @@ def test_reading_reference_states_the_duplicate_start_rule_the_bridge_applies_75
     assert m["paged_count"] == 1 and not m["paged_holds_a_counted_address"], m
 
     # --- TEXT / JSON PARITY ---------------------------------------------
-    # Publication is detected ANYWHERE in the payload: the orient digest
-    # carries the counts in its nested `target` block as well as at its own
-    # level, and a top-level-only predicate let that face hold vacuously.
+    # Publication is detected ANYWHERE in the payload: a nested block counts,
+    # and a top-level-only predicate let such a face hold vacuously.
     assert _publishes_duplicate_starts({"target": {"duplicate_starts_collapsed": 1}})
     assert _publishes_duplicate_starts({"items": [{"duplicate_start": "collapsed"}]})
     assert not _publishes_duplicate_starts({"target": {"function_count": 4}})
@@ -1955,10 +1938,9 @@ def _rendered_lines(bridge, monkeypatch, batches):
 
 
 @pytest.mark.parametrize("is64,endian", [(True, "<"), (True, ">"), (False, "<"), (False, ">")])
-@pytest.mark.parametrize("extent,symbol_address", [(24, 0x4000), (0, 0x4000), (24, 0x8000)])
-@pytest.mark.parametrize("symbol_type", ["DataSymbol", "ImportAddressSymbol", "ExternalSymbol"])
+@pytest.mark.parametrize("extent", [24, 0])
 @pytest.mark.parametrize("image_base", [0, 0x400000])
-def test_callee_data_refs_require_actual_elf_vtable_extent(monkeypatch, is64, endian, extent, symbol_address, symbol_type, image_base):
+def test_callee_data_refs_require_actual_elf_vtable_extent(monkeypatch, is64, endian, extent, image_base):
     import struct
     from types import SimpleNamespace
 
@@ -1990,8 +1972,8 @@ def test_callee_data_refs_require_actual_elf_vtable_extent(monkeypatch, is64, en
         assert 0 <= off <= off + size <= len(data)
         return data[off:off + size]
 
-    sym = SimpleNamespace(address=symbol_address + image_base, short_name="vtable for X",
-                          raw_name="_ZTV1X", type=symbol_type)
+    sym = SimpleNamespace(address=0x4000 + image_base, short_name="vtable for X",
+                          raw_name="_ZTV1X", type="DataSymbol")
     inside, adjacent = image_base + 0x4000 + 2 * ptr, image_base + 0x4000 + max(extent, 24)
     bv = SimpleNamespace(
         image_base=image_base, original_image_base=0,
@@ -1999,231 +1981,22 @@ def test_callee_data_refs_require_actual_elf_vtable_extent(monkeypatch, is64, en
         parent_view=SimpleNamespace(start=0, length=len(data), read=read),
         get_symbols_by_raw_name=lambda name: [sym] if name == "_ZTV1X" else [],
         get_data_refs=lambda address: [adjacent, inside])
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
+    result = bridge.read_listing._callee_data_refs(bv, 0x5000)
     assert result["callee_data_refs"] == [hex(inside), hex(adjacent)]
-    expected = [hex(inside)] if extent == 24 and symbol_address == 0x4000 and symbol_type == "DataSymbol" else []
-    assert [row["address"] for row in result["callee_data_ref_vtables"]] == expected
+    expected = [hex(inside)] if extent == 24 else []
+    assert [row["address"] for row in result["callee_data_ref_objects"]] == expected
     assert sum(size for _, size in reads) < 1024
-
-
-def _callee_elf_census_fixture(*, failure=None, irrelevant=0, aliases=()):
-    """Two real ELF symbol tables; the local one can hide an overlap."""
-    import struct
-    from types import SimpleNamespace
-
-    strings = b"\0_ZTV1X\0_ZTV1Y\0"
-    dyn_rows = [(1, 1, 0, 1, 0x4000, 24)]
-    for i in range(irrelevant):
-        name_offset = len(strings)
-        strings += f"_ZTVMiss{i}\0".encode()
-        dyn_rows.append((name_offset, 1, 0, 1, 0x4100 + i * 32, 24))
-    local_rows = [] if failure == "complete_single" else [(8, 1, 0, 1, 0x4000, 24)]
-    shapes = {
-        "size_zero": (8, 1, 0, 1, 0x4000, 0),
-        "short_extent": (8, 1, 0, 1, 0x4000, 16),
-        "notype": (8, 0, 0, 1, 0x4000, 24),
-        "unsupported_type": (8, 2, 0, 1, 0x4000, 24),
-        "absolute": (8, 1, 0, 0xfff1, 0x4000, 24),
-        "common": (8, 1, 0, 0xfff2, 0x4000, 24),
-        "wrong_owner": (8, 1, 0, 2, 0x4000, 24),
-        "bad_bounds": (8, 1, 0, 1, 0x3ff0, 24),
-        "overflow": (8, 1, 0, 1, (1 << 64) - 8, 24),
-        "invalid_index": (8, 1, 0, 6, 0x4000, 24),
-        "invalid_index_notype": (0, 0, 0, 6, 0, 0),
-        "xindex": (8, 1, 0, 0xffff, 0x4000, 24),
-        "xindex_companion": (8, 1, 0, 0xffff, 0x4000, 24),
-        "undefined": (8, 0, 0, 0, 0, 0),
-    }
-    if failure in shapes:
-        local_rows = [shapes[failure]]
-    if failure == "irrelevant_absolute":
-        local_rows = [(len(strings), 0, 0, 0xfff1, 0x4000, 0)]
-        strings += b"padding\0"
-    if failure == "symbol_cap":
-        local_rows = [(0, 0, 0, 0, 0, 0)] * 65536 + local_rows
-    if failure == "name_offset":
-        local_rows[0] = (len(strings), 1, 0, 1, 0x4000, 24)
-    local_strings = strings if failure != "unterminated" else b"\0_ZTV1X\0_ZTV1Y"
-    data = bytearray(512)
-
-    def append(blob):
-        off = len(data)
-        data.extend(blob)
-        return off, len(blob)
-
-    dynstr = append(strings)
-    dynsym = append(b"".join(struct.pack("<IBBHQQ", *row) for row in dyn_rows))
-    strtab = append(local_strings)
-    symtab = append(b"".join(struct.pack("<IBBHQQ", *row) for row in local_rows))
-    data[:16] = b"\x7fELF\x02\x01" + bytes(10)
-    struct.pack_into("<Q", data, 40, 64)
-    struct.pack_into("<HH", data, 58, 64, 6)
-    sections = [
-        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-        (0, 1, 2, 0x4000, 0, 0x100 + irrelevant * 32, 0, 0, 8, 0),
-        (0, 3, 0, 0, *dynstr, 0, 0, 1, 0),
-        (0, 11, 0, 0, *dynsym, 2, 0, 8, 24),
-        (0, 3, 0, 0, *strtab, 0, 0, 1, 0),
-        (0, 2, 0, 0, *symtab, 4, 0, 8, 24),
-    ]
-    if failure == "xindex_companion":
-        companion = append(struct.pack("<I", 1))
-        sections.append((0, 18, 0, 0, *companion, 5, 0, 4, 4))
-        struct.pack_into("<HH", data, 58, 64, len(sections))
-    if failure == "byte_cap":
-        sections[4] = (0, 3, 0, 0, strtab[0], 4 * 1024 * 1024, 0, 0, 1, 0)
-    if failure == "entry_size":
-        sections[5] = (*sections[5][:-1], 23)
-    if failure == "bad_link":
-        sections[5] = (*sections[5][:6], 6, *sections[5][7:])
-    if failure == "not_strings":
-        sections[4] = (0, 1, *sections[4][2:])
-    for i, section in enumerate(sections):
-        struct.pack_into("<IIQQQQIIQQ", data, 64 + i * 64, *section)
-    lookups, header_reads = [], []
-
-    def read(off, size):
-        if failure == "unread_symbols" and (off, size) == symtab:
-            return None
-        if failure == "unread_strings" and (off, size) == strtab:
-            return None
-        return data[off:off + size]
-
-    local_x = SimpleNamespace(address=0x4000, short_name="vtable for X",
-                              raw_name="_ZTV1X", type="DataSymbol")
-    x_symbols = [local_x if kind == "DataSymbol" else SimpleNamespace(
-        address=0x4000, short_name="vtable for Wrong", raw_name="_ZTV1X", type=kind)
-        for kind in aliases] or [local_x]
-    y_symbols = [] if failure == "complete_single" else [
-        SimpleNamespace(address=0x4000, short_name="vtable for Y",
-                        raw_name="_ZTV1Y", type="DataSymbol")]
-    native_symbols = [*x_symbols, *y_symbols]
-
-    def symbols(name):
-        lookups.append(name)
-        return {"_ZTV1X": x_symbols, "_ZTV1Y": y_symbols}.get(name, [])
-
-    def header_read(address, size):
-        header_reads.append((address, size))
-        return bytes(size)
-
-    bv = SimpleNamespace(
-        parent_view=SimpleNamespace(start=0, length=len(data), read=read),
-        address_size=8, functions=[], get_symbols=lambda: native_symbols,
-        image_base=0, original_image_base=0, read=header_read, get_symbol_at=lambda address: None,
-        get_symbols_by_raw_name=symbols, get_data_refs=lambda address: [0x4010, 0x900000])
-    return bv, lookups, header_reads
 
 
 @pytest.mark.parametrize("failure", [
     "symbol_cap", "byte_cap", "unread_symbols", "unread_strings",
     "name_offset", "unterminated", "entry_size", "bad_link", "not_strings",
 ])
-def test_callee_vtable_incomplete_symbol_census_discards_earlier_dynsym(monkeypatch, failure):
-    bridge = _load_bridge(monkeypatch)
-    bv, _, _ = _callee_elf_census_fixture(failure=failure)
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert result["callee_data_ref_count"] == 2
-    assert result["callee_data_refs"] == ["0x4010", "0x900000"]
-    assert result["callee_data_ref_vtables"] == []
 
 
 @pytest.mark.parametrize("import_type", [
     "ImportAddressSymbol", "ImportedDataSymbol", "ImportedFunctionSymbol", "ExternalSymbol",
 ])
-@pytest.mark.parametrize("local_first", [False, True])
-def test_callee_vtable_plural_symbols_keep_local_alias_in_either_order(monkeypatch, import_type, local_first):
-    bridge = _load_bridge(monkeypatch)
-    aliases = ("DataSymbol", import_type) if local_first else (import_type, "DataSymbol")
-    bv, _, _ = _callee_elf_census_fixture(failure="complete_single", aliases=aliases)
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert result["callee_data_ref_vtables"] == [{
-        "address": "0x4010", "class_name": "X", "vtable_address": "0x4000",
-        "address_point": None, "evidence": "elf_symbol_size",
-    }]
-
-
-@pytest.mark.parametrize("local_alias_visible", [False, True])
-def test_callee_vtable_complete_census_refuses_overlapping_classes(monkeypatch, local_alias_visible):
-    bridge = _load_bridge(monkeypatch)
-    bv, _, _ = _callee_elf_census_fixture()
-    if not local_alias_visible:
-        symbols = bv.get_symbols_by_raw_name
-        bv.get_symbols_by_raw_name = lambda name: [] if name == "_ZTV1Y" else symbols(name)
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert result["callee_data_ref_count"] == 2
-    assert result["callee_data_ref_vtables"] == []
-
-
-@pytest.mark.parametrize("known_ref", [False, True])
-def test_callee_vtable_off_extent_symbols_skip_bn_lookup_and_header_reads(monkeypatch, known_ref):
-    bridge = _load_bridge(monkeypatch)
-    bv, lookups, header_reads = _callee_elf_census_fixture(failure="complete_single", irrelevant=5000)
-    if not known_ref:
-        bv.get_data_refs = lambda address: [0x900000]
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert [row["class_name"] for row in result["callee_data_ref_vtables"]] == (["X"] if known_ref else [])
-    assert lookups == (["_ZTV1X"] if known_ref else [])
-    if not known_ref:
-        assert header_reads == []
-
-
-def test_callee_vtable_hint_rejects_hostile_section_count_without_large_reads(monkeypatch):
-    import struct
-    from types import SimpleNamespace
-
-    bridge = _load_bridge(monkeypatch)
-    data = bytearray(64)
-    data[:16] = b"\x7fELF\x02\x01" + bytes(10)
-    struct.pack_into("<Q", data, 40, 64)
-    struct.pack_into("<HH", data, 58, 64, 65535)
-    reads = []
-
-    def read(off, size):
-        reads.append(size)
-        assert size <= 16
-        return data[off:off + size]
-
-    bv = SimpleNamespace(parent_view=SimpleNamespace(start=0, length=1 << 40, read=read),
-                         get_symbols_by_raw_name=lambda name: [],
-                         get_data_refs=lambda address: [0x401018])
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert result["callee_data_refs"] == ["0x401018"]
-    assert result["callee_data_ref_vtables"] == []
-    assert reads == [16, 2, 8, 4]   # ident, e_type, e_shoff, e_shentsize/e_shnum
-
-
-@pytest.mark.parametrize("ptr,endian", [(8, "<"), (8, ">"), (4, "<"), (4, ">")])
-@pytest.mark.parametrize("prefix_words", [0, 3, 65])
-def test_callee_address_point_reads_header_after_virtual_offsets(monkeypatch, ptr, endian, prefix_words):
-    from types import SimpleNamespace
-
-    bridge = _load_bridge(monkeypatch)
-    order = "little" if endian == "<" else "big"
-    words = [0] * prefix_words + [0, 0x9000, 0x5000]
-    data = b"".join(word.to_bytes(ptr, order) for word in words)
-    reads = []
-
-    def read(address, size):
-        reads.append((address, size))
-        return data[:size]
-
-    typeinfo = SimpleNamespace(short_name="_typeinfo_for_X", type="DataSymbol")
-    bv = SimpleNamespace(read=read, get_symbol_at=lambda address: typeinfo if address == 0x9000 else None)
-    point = bridge.read_listing._callee_vtable_address_point(bv, 0x4000, len(data), "X", ptr, endian)
-    assert point == (hex(0x4000 + (prefix_words + 2) * ptr) if prefix_words < 64 else None)
-    assert reads == [(0x4000, min(len(data), 64 * ptr))]
-
-
-def test_callee_address_point_refuses_ambiguous_primary_headers(monkeypatch):
-    from types import SimpleNamespace
-
-    bridge = _load_bridge(monkeypatch)
-    data = b"".join(word.to_bytes(8, "little") for word in [0, 0x9000, 0x5000, 0, 0x9000, 0x5100])
-    typeinfo = SimpleNamespace(short_name="typeinfo for X", type="DataSymbol")
-    bv = SimpleNamespace(read=lambda address, size: data[:size],
-                         get_symbol_at=lambda address: typeinfo if address == 0x9000 else None)
-    assert bridge.read_listing._callee_vtable_address_point(bv, 0x4000, len(data), "X", 8, "<") is None
 
 
 @pytest.mark.parametrize("failure", [
@@ -2231,152 +2004,14 @@ def test_callee_address_point_refuses_ambiguous_primary_headers(monkeypatch):
     "wrong_owner", "bad_bounds", "overflow", "invalid_index", "invalid_index_notype",
     "xindex", "xindex_companion",
 ])
-def test_callee_vtable_unresolved_defined_identity_refuses_all_hints(monkeypatch, failure):
-    bridge = _load_bridge(monkeypatch)
-    bv, _, _ = _callee_elf_census_fixture(failure=failure)
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert result["callee_data_ref_count"] == 2
-    assert result["callee_data_refs"] == ["0x4010", "0x900000"]
-    assert result["callee_data_ref_vtables"] == []
-
-
-@pytest.mark.parametrize("failure", ["undefined", "irrelevant_absolute"])
-def test_callee_vtable_known_nondefinitions_do_not_hide_unique_class(monkeypatch, failure):
-    bridge = _load_bridge(monkeypatch)
-    bv, _, _ = _callee_elf_census_fixture(failure=failure)
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert [row["class_name"] for row in result["callee_data_ref_vtables"]] == ["X"]
-
-
-@pytest.mark.parametrize("same_raw_name", [False, True])
-def test_callee_vtable_duplicate_native_class_names_refuse_both_objects(monkeypatch, same_raw_name):
-    from types import SimpleNamespace
-
-    bridge = _load_bridge(monkeypatch)
-    bv, _, _ = _callee_elf_census_fixture(failure="complete_single", irrelevant=1)
-    original = bv.get_symbols()[0]
-    other = SimpleNamespace(address=0x4100, short_name="vtable for X", type="DataSymbol",
-                            raw_name=original.raw_name if same_raw_name else "_ZTVMiss0")
-    bv.get_symbols = lambda: [original, other]
-    getter = bv.get_symbols_by_raw_name
-    bv.get_symbols_by_raw_name = lambda name: (
-        [original, other] if same_raw_name and name == "_ZTV1X" else
-        [other] if name == "_ZTVMiss0" else getter(name))
-    bv.get_data_refs = lambda address: [0x4010, 0x4110]
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert result["callee_data_ref_count"] == 2
-    assert result["callee_data_refs"] == ["0x4010", "0x4110"]
-    assert result["callee_data_ref_vtables"] == []
-
-
-def test_callee_vtable_nested_elf_head_is_not_a_synthesized_marker(monkeypatch):
-    from types import SimpleNamespace
-
-    bridge = _load_bridge(monkeypatch)
-    bv, _, _ = _callee_elf_census_fixture(failure="complete_single")
-    original = bv.get_symbols()[0]
-    other = SimpleNamespace(address=0x4080, short_name="vtable for X",
-                            raw_name=original.raw_name, type="DataSymbol")
-    bv.get_symbols = lambda: [original, other]
-    candidate = {"address": "0x4010", "class_name": "X",
-                 "vtable_address": "0x4000", "address_point": "0x4080",
-                 "evidence": "elf_symbol_size"}
-    assert bridge.read_listing._callee_vtable_named_refs(
-        bridge.BinaryNinjaBridge().ctx, bv, [candidate],
-        {0x4000: 0x100, 0x4080: 24}) == []
-
-
-@pytest.mark.parametrize("proved_point", [False, True])
-def test_callee_vtable_only_proven_synthesized_marker_keeps_name_hint(monkeypatch, proved_point):
-    from types import SimpleNamespace
-
-    bridge = _load_bridge(monkeypatch)
-    bv, _, _ = _callee_elf_census_fixture(failure="complete_single")
-    original = bv.get_symbols()[0]
-    address_point = SimpleNamespace(address=0x4010, short_name="vtable for X",
-                                    raw_name="_vtable_for_X", type="DataSymbol")
-    bv.get_symbols = lambda: [original, address_point]
-    if proved_point:
-        ti = SimpleNamespace(address=0x6000, short_name="typeinfo for X",
-                             raw_name="_ZTI1X", type="DataSymbol")
-        memory = b"".join(word.to_bytes(8, "little") for word in (0, 0x6000, 0x5000))
-        bv.read = lambda address, size: (
-            memory[address - 0x4000:address - 0x4000 + size]
-            if 0x4000 <= address < 0x4018 else bytes(size))
-        bv.get_symbol_at = lambda address: ti if address == 0x6000 else None
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert [row["class_name"] for row in result["callee_data_ref_vtables"]] == (["X"] if proved_point else [])
 
 
 @pytest.mark.parametrize("surface", ["symbols_missing", "functions_missing", "symbol_budget",
                                     "function_budget", "symbols_unbounded", "functions_unbounded"])
-def test_callee_vtable_missing_or_unbounded_native_census_refuses_hint(monkeypatch, surface):
-    bridge = _load_bridge(monkeypatch)
-    bv, _, _ = _callee_elf_census_fixture(failure="complete_single")
-    if surface == "symbols_missing":
-        del bv.get_symbols
-    elif surface == "functions_missing":
-        del bv.functions
-    elif surface == "symbol_budget":
-        symbols = bv.get_symbols()
-        bv.get_symbols = lambda: symbols * 65537
-    elif surface == "function_budget":
-        bv.functions = [_FakeFunction(0x5000, "X::f()")] * 65537
-    elif surface == "symbols_unbounded":
-        symbols = bv.get_symbols()
-        bv.get_symbols = lambda: iter(symbols)
-    else:
-        bv.functions = iter(())
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert result["callee_data_refs"] == ["0x4010", "0x900000"]
-    assert result["callee_data_ref_vtables"] == []
-
-
-@pytest.mark.parametrize("name", ["Derived{for `Base'}", "non-virtual thunk to X"])
-def test_callee_vtable_artifact_names_are_not_class_navigation_targets(monkeypatch, name):
-    bridge = _load_bridge(monkeypatch)
-    bv, _, _ = _callee_elf_census_fixture(failure="complete_single")
-    bv.get_symbols()[0].short_name = f"vtable for {name}"
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5000)
-    assert result["callee_data_ref_vtables"] == []
-
-
-@pytest.mark.parametrize("alias_only", [False, True])
-def test_callee_vtable_actual_registry_must_resolve_exact_canonical_object(monkeypatch, alias_only):
-    from types import SimpleNamespace
-
-    bridge = _load_bridge(monkeypatch)
-    ctx = bridge.BinaryNinjaBridge().ctx
-    bv, _, _ = _callee_elf_census_fixture(failure="complete_single")
-    original = bv.get_symbols()[0]
-    if alias_only:
-        # Both RTTI spellings describe one head, but the method-bearing spelling
-        # wins canonicalization. X is an alias, not an exact registry key.
-        canonical = SimpleNamespace(address=0x4000, short_name="vtable for app::X",
-                                    raw_name="_vtable_for_app::X", type="DataSymbol")
-        bv.get_symbols = lambda: [original, canonical]
-        bv.functions = [_FakeFunction(0x5000, "app::X::f()")]
-        expected_name, expected_address = "app::X", "0x4000"
-    else:
-        # A synthesized marker is within the proven object, but if it wins the
-        # native registry and cannot normalize, name navigation selects its
-        # address point rather than the captured ELF head.
-        point = SimpleNamespace(address=0x4010, short_name="vtable for X",
-                                raw_name="_vtable_for_X", type="DataSymbol")
-        bv.get_symbols = lambda: [point, original]
-        expected_name, expected_address = "X", "0x4010"
-    from bn_agent_bridge.read_class import _build_class_registry
-    registry = _build_class_registry(ctx, bv)
-    assert registry[expected_name]["vtable"]["address"] == expected_address
-    if alias_only:
-        assert "X" not in registry and "X" in registry[expected_name]["aliases"]
-    result = bridge.read_listing._callee_data_refs(ctx, bv, 0x5000)
-    assert result["callee_data_refs"] == ["0x4010", "0x900000"]
-    assert result["callee_data_ref_vtables"] == []
 
 
 def test_callsite_variadic_note_prints_commands_that_run_for_that_caller_1033():
-    # #1033 item 6: the note said `bn evidence function <caller>`. Each row now
+    # #1033 item 6: each row
     # names its own caller by address, which runs as printed (an overloaded or
     # quoted name would not).
     import importlib
@@ -2590,8 +2225,7 @@ def test_elf_vtable_census_says_why_nothing_is_labelled_1017(monkeypatch, shape,
 
 
 def test_callee_data_refs_label_construction_vtables_1018(monkeypatch):
-    """A `_ZTC` construction vtable has no class-navigation proof, so it is
-    reported beside the navigable rows with its symbol and extent."""
+    """A `_ZTC` construction vtable is reported with its symbol and extent."""
     from types import SimpleNamespace
 
     bridge = _load_bridge(monkeypatch)
@@ -2604,8 +2238,7 @@ def test_callee_data_refs_label_construction_vtables_1018(monkeypatch):
     bv.get_symbols = lambda: [marker]
     bv.functions = []
     bv.get_data_refs = lambda address: [0x4020, 0x900000]
-    result = bridge.read_listing._callee_data_refs(bridge.BinaryNinjaBridge().ctx, bv, 0x5010)
-    assert result["callee_data_ref_vtables"] == []
+    result = bridge.read_listing._callee_data_refs(bv, 0x5010)
     assert result["callee_data_ref_objects"] == [{
         "address": "0x4020", "evidence": "elf_symbol_size", "objects": [{
             "object": "_ZTC1D0_1B", "label": "construction vtable for B-in-D",

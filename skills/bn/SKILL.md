@@ -1,11 +1,11 @@
 ---
 name: bn
-description: "Inspects and annotates binaries through the bn CLI for Binary Ninja: decompilation, disassembly, cross-references, call sites, strings, types, C++ classes, dataflow, verified renames, retypes and comments, and headless bridge sessions. Use when reverse engineering a binary, firmware image or .bndb with Binary Ninja, or when a task mentions bn, Binary Ninja, decompiling or xrefs. The separate bn-kernel skill covers large retained-Python reads when that runtime is available."
+description: "Inspects and annotates binaries through the bn CLI for Binary Ninja: decompilation, disassembly, cross-references, call sites, strings, types, dataflow, verified renames, retypes and comments, and headless bridge sessions. Use when reverse engineering a binary, firmware image or .bndb with Binary Ninja, or when a task mentions bn, Binary Ninja, decompiling or xrefs."
 ---
 
 # bn
 
-Use `bn` for Binary Ninja reads and writes through the bridge. In an OMP session with a retained Python kernel, use `bn-kernel` for large collections that should stay out of the transcript. Ordinary sibling agents may share that eval namespace: use `bn_kernel.scoped()` for function-local bindings, but it does not isolate `os.environ`; use isolated kernels or the CLI when siblings need different cache directories. For one-off reads and lifecycle, use the CLI.
+Use `bn` for Binary Ninja reads and writes through the bridge.
 
 ## Working rules
 
@@ -21,11 +21,9 @@ Use `bn` for Binary Ninja reads and writes through the bridge. In an OMP session
 
 ## Command index
 
-- **Read** — `target info/list`, `function list/search/info/cfg/structured-il`, `decompile`, `il`, `disasm`, `xrefs`, `callsites`, `go functions`, `proto get`, `local list`, `data vars/symbols`, `read`, `types [show]`, `struct show`, `strings`, `imports`, `exports`, `sections`, `tag list/get/types`, `comment list/get`, `bundle function` → `reference/reading.md`
-- **Evidence** — `evidence function/xrefs/table/message/init/calls/orient/surface/virtual-call` → `reference/evidence.md`
+- **Read** — `target info/list`, `function list/search/info/cfg/structured-il`, `decompile`, `il`, `disasm`, `xrefs`, `callsites`, `proto get`, `local list`, `data vars/symbols`, `read`, `types [show]`, `struct show`, `strings`, `imports`, `exports`, `sections`, `comment list/get` → `reference/reading.md`
 - **Dataflow** — `dataflow defuse/callgraph/values` → `reference/dataflow.md`
-- **Classes** — `class list/show` → `reference/classes.md`
-- **Mutate** — `symbol rename`, `proto set`, `local rename/retype`, `comment set/delete`, `struct field set/rename/delete`, `types declare`, `class apply-types`, `data retype`, `function create/delete`, `tag add/remove`, `tag type create/remove`, `go rename`, `batch apply` → `reference/mutating.md`
+- **Mutate** — `symbol rename`, `proto set`, `local rename/retype`, `comment set/delete`, `struct field set/rename/delete`, `types declare`, `data retype`, `function create/delete` → `reference/mutating.md`
 - **Discover** — `capabilities` → `reference/runtime.md`
 - **Session** — `load`, `save`, `close`, `refresh`, `session start/list/stop/restart/status`, `instance list/find/gc`, `target close` → `reference/runtime.md`
 - **Tooling** — `doctor`, `help`, `plugin install`, `plugin uninstall`, `skill install`, `skill uninstall`, `spill gc` → `reference/runtime.md`
@@ -38,6 +36,6 @@ Preview, inspect, apply, read back, then `bn save` before closing.
 - **`--preview` applies the change, captures the diff and reverts it.** The change itself lands only when the command runs again without `--preview`, and survives the session only after `bn save`. A preview that reports retained types did leave them in the view (`reference/mutating.md`).
 - `session stop` and `session restart` refuse while a target is unsaved unless `--discard-unsaved` is passed.
 - A first `proto set` on a function without a user prototype cannot be previewed: Binary Ninja cannot clear the `has_user_type` flag that preview would set. Apply it live only when intended, then read back with `bn proto get`.
-- A failed batch attempts rollback; `rollback_failed` means the view may still be dirty.
-- Mutations print a compact text status line by default; request `--format json --summary` for a machine-readable status or `--verbose` for diffs. See `reference/mutating.md` for status and batch details.
-- `function delete <address>` removes an erroneous function entry and reanalyzes. It has **no clean undo**: `--preview` refuses without changes, and a batch containing `function_delete` must contain exactly that one operation. Its observed containing bodies are not proof that the whole tail merged; inspect the result and decompile again.
+- A failed mutation attempts rollback; `rollback_failed` means the view may still be dirty.
+- Mutations print a compact text status line by default; request `--format json --summary` for a machine-readable status or `--verbose` for diffs. See `reference/mutating.md` for status details.
+- `function delete <address>` removes an erroneous function entry and reanalyzes. It has **no clean undo**: `--preview` refuses without changes. Its observed containing bodies are not proof that the whole tail merged; inspect the result and decompile again.

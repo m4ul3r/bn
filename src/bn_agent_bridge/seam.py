@@ -143,21 +143,12 @@ class _ViewChangeState(_NotificationBase):
 
     def __init__(self):
         self.generation = 0
-        # #1049 review: what a memo of the view's BYTES depends on -- written
-        # data, a rebase, the segment/section map -- moves only this counter
-        # besides `generation`, so a rename does not invalidate a byte scan.
-        self.data_generation = 0
         self.values: dict[str, tuple[Any, Any]] = {}
         self.lock = threading.Lock()
 
     def _changed(self):
         with self.lock:
             self.generation += 1
-
-    def _bytes_changed(self):
-        with self.lock:
-            self.generation += 1
-            self.data_generation += 1
 
     def symbol_added(self, *_args):
         self._changed()
@@ -187,31 +178,31 @@ class _ViewChangeState(_NotificationBase):
         self._changed()
 
     def data_written(self, *_args):
-        self._bytes_changed()
+        self._changed()
 
     def data_inserted(self, *_args):
-        self._bytes_changed()
+        self._changed()
 
     def data_removed(self, *_args):
-        self._bytes_changed()
+        self._changed()
 
     def segment_added(self, *_args):
-        self._bytes_changed()
+        self._changed()
 
     def segment_removed(self, *_args):
-        self._bytes_changed()
+        self._changed()
 
     def segment_updated(self, *_args):
-        self._bytes_changed()
+        self._changed()
 
     def section_added(self, *_args):
-        self._bytes_changed()
+        self._changed()
 
     def section_removed(self, *_args):
-        self._bytes_changed()
+        self._changed()
 
     def section_updated(self, *_args):
-        self._bytes_changed()
+        self._changed()
 
     def type_defined(self, *_args):
         self._changed()
@@ -220,29 +211,7 @@ class _ViewChangeState(_NotificationBase):
         self._changed()
 
     def rebased(self, *_args):
-        self._bytes_changed()
-
-
-def _view_data_memo(bv, slot: str, key: Any, build):
-    """Memoise ``build()`` -- a value derived from *bv*'s BYTES alone, plus a
-    caller-supplied *key* naming every other input -- across symbol, function
-    and type changes, and rebuild it only when the data generation (written
-    or moved bytes, the segment/section map) or *key* changes. Same soundness
-    rule as :func:`_view_memo`: with no notification surface nothing is cached,
-    and a value built while the data moved is not stored."""
-    state = _view_state(bv)
-    if state is None:
-        return build()
-    with state.lock:
-        stamp = (state.data_generation, key)
-        cached = state.values.get(slot)
-    if cached is not None and cached[0] == stamp:
-        return cached[1]
-    value = build()
-    with state.lock:
-        if state.data_generation == stamp[0]:
-            state.values[slot] = (stamp, value)
-    return value
+        self._changed()
 
 
 # Keyed weakly by the view: the state (and every memo it holds) dies with the
@@ -291,17 +260,6 @@ def _view_state(bv) -> _ViewChangeState | None:
         return None
 
 
-def _view_memo(bv, slot: str, build):
-    """Memoise ``build()`` for *bv*'s CURRENT generation, or call it and cache
-    nothing when *bv* has no sound invalidation signal (:func:`_view_state`).
-
-    The memoised value alone; :func:`_view_memo_entry` holds the machinery, the
-    "built by an earlier call" flag the staleness guards need, and the invariant
-    every memo value must satisfy.
-    """
-    return _view_memo_entry(bv, slot, build)[0]
-
-
 def _view_memo_entry(bv, slot: str, build) -> tuple[Any, bool]:
     """``(value, served_from_memo)`` behind :func:`_view_memo`.
 
@@ -346,59 +304,6 @@ def _view_memo_clear(bv, slot: str) -> None:
         return
     with state.lock:
         state.values.pop(slot, None)
-
-
-# #1018.2: the replaceable global allocation functions -- `operator new` and
-# `operator new[]` for a `size_t` of either width, with the nothrow and
-# aligned overloads. A class-specific or placement `operator new` has another
-# mangling and is not read.
-_GLOBAL_OPERATOR_NEW_RE = re.compile(
-    r"^_Zn[wa][mj](?:RKSt9nothrow_t|St11align_val_t(?:RKSt9nothrow_t)?)?$")
-_ALLOCATION_COPY_HOPS = 4
-
-
-def _il_op(instr) -> str:
-    return str(getattr(getattr(instr, "operation", None), "name", "") or "")
-
-
-def _call_target_name(bv, call) -> str | None:
-    dest = getattr(call, "dest", None)
-    if _il_op(dest) not in ("MLIL_CONST_PTR", "MLIL_CONST", "MLIL_IMPORT"):
-        return None
-    sym = bv.get_symbol_at(int(dest.constant))
-    return str(getattr(sym, "raw_name", "") or "") if sym is not None else None
-
-
-def _allocation_feeding_call(bv, func, call_addr: int) -> dict[str, Any] | None:
-    """The constant global ``operator new`` whose result is the first argument
-    of the call at *call_addr* in *func*, through BN's SSA def-use (see
-    ``BridgeContext._allocation_request_at``)."""
-    llil = func.get_llil_at(call_addr)
-    mlil = getattr(llil, "mlil", None) if llil is not None else None
-    call = getattr(mlil, "ssa_form", None) if mlil is not None else None
-    if _il_op(call) not in ("MLIL_CALL_SSA", "MLIL_TAILCALL_SSA"):
-        return None
-    params = list(getattr(call, "params", None) or [])
-    if not params or _il_op(params[0]) != "MLIL_VAR_SSA":
-        return None
-    ssa = call.function
-    var = params[0].src
-    for _ in range(_ALLOCATION_COPY_HOPS + 1):
-        definition = ssa.get_ssa_var_definition(var)
-        op = _il_op(definition)
-        if op == "MLIL_SET_VAR_SSA" and _il_op(definition.src) == "MLIL_VAR_SSA":
-            var = definition.src.src
-            continue
-        if op != "MLIL_CALL_SSA" or var not in list(definition.output or []):
-            return None
-        allocator = _call_target_name(bv, definition)
-        args = list(definition.params or [])
-        if (not allocator or not _GLOBAL_OPERATOR_NEW_RE.match(allocator)
-                or not args or _il_op(args[0]) not in ("MLIL_CONST", "MLIL_CONST_PTR")):
-            return None
-        return {"allocation_request": int(args[0].constant), "allocator": allocator,
-                "allocation_at": hex(int(definition.address))}
-    return None
 
 
 class _NameIndex:
@@ -1743,174 +1648,6 @@ class BridgeContext:
             "context": context,
         }
 
-    def _pointer_table_layout(self, bv, start, *, entries, stride):
-        from . import read_evidence
-        return read_evidence._pointer_table_for_view(
-            self, bv, start, entries=entries, stride_size=stride
-        )
-
-    def _allocation_request_at(self, bv, call_addr):
-        """#1018.2: the allocation whose result a constructor call at *call_addr*
-        receives as its first argument, or None.
-
-        Read from BN's own SSA def-use at that one call: the first argument must
-        be the OUTPUT of a call to a global ``operator new`` / ``new[]``
-        (``_Znwm``/``_Znwj``/``_Znam``/``_Znaj``, nothrow and aligned forms) whose
-        size argument is a constant, reached through nothing but plain copies.
-        What it reports is that allocation -- the bytes this site asked for --
-        and nothing about the class: the object a site constructs may be a base
-        subobject, or an ICF-folded constructor shared with another class.
-        Returns ``{"allocation_request": N, "allocator": <symbol>,
-        "allocation_at": <hex>}``."""
-        getter = getattr(bv, "get_functions_containing", None)
-        if not callable(getter):
-            return None
-        try:
-            functions = list(getter(int(call_addr)) or [])
-        except Exception:
-            return None
-        for func in functions:
-            try:
-                found = _allocation_feeding_call(bv, func, int(call_addr))
-            except Exception:
-                found = None
-            if found is not None:
-                return found
-        return None
-
-    def _read_u32(self, bv, address):
-        try:
-            data = bytes(bv.read(address, 4))
-        except Exception:
-            return None
-        return int.from_bytes(data, self._byteorder(bv), signed=False) if len(data) == 4 else None
-
-    def _typeinfo_name_at(self, bv, address):
-        """Class name for a _ZTI object address from its data symbol's demangled
-        RTTI marker; None if unresolved. Reuses read_class's marker matcher so
-        the space/underscore spelling variants are handled in one place.
-
-        Only a ``typeinfo for X`` symbol answers (#922): a ``vtable for X`` or
-        ``typeinfo name for X`` symbol names the class too, but the word that
-        reaches here is being tested for "is this a typeinfo OBJECT" -- an
-        imported class's ``.got`` neighbour is commonly another class's
-        ``_ZTV`` slot, and accepting it reported that vtable as an RTTI base."""
-        sym = bv.get_symbol_at(address) if hasattr(bv, "get_symbol_at") else None
-        if sym is None:
-            return None
-        from . import read_class
-        kind, cls = read_class._rtti_kind_and_class(sym)
-        return cls if kind == "typeinfo" else None
-
-    def _global_vtable_stores(self, bv, record):
-        """Global data refs to the vtable's proven address point, else its symbol."""
-        vt = record.get("vtable")
-        if not vt:
-            return []
-        addr = int(vt["address"], 16)
-        # Enrichment decodes the layout before instance recovery. A layout that
-        # passed the Itanium header gate has its vptr address point at slot zero,
-        # not at the public object head (#935). Reuse that decision, including
-        # capped/unreadable slot scans; neither an undecoded registry entry nor
-        # no_local_vtable_body proves that two header words may be skipped.
-        if "truncated_reason" in vt and vt["truncated_reason"] != "no_local_vtable_body":
-            addr += 2 * self._pointer_size(bv)
-        out = []
-        getter = getattr(bv, "get_data_refs", None)
-        # ABI entries are not instances, but only a proven object width owns
-        # their interior. Consecutive vptrs (even before the next symbol) cannot
-        # distinguish an untyped VTT from an unnamed neighboring object.
-        abi_ranges = []
-        unknown_abi_extent = False
-        data_var_at = getattr(bv, "get_data_var_at", None)
-        ptr = self._pointer_size(bv)
-        for symbol in bv.get_symbols():
-            raw = str(getattr(symbol, "raw_name", "") or "")
-            short = str(getattr(symbol, "short_name", "") or "")
-            if not (raw.startswith(("_ZTT", "_ZTC"))
-                    or short.startswith(("VTT for ", "construction vtable for "))):
-                continue
-            start = int(symbol.address)
-            var = data_var_at(start) if callable(data_var_at) else None
-            width = int(getattr(getattr(var, "type", None), "width", 0) or 0)
-            end = start + max(width, ptr)
-            if not width:
-                unknown_abi_extent = True
-            abi_ranges.append((start, end))
-        for ref in (getter(addr) if callable(getter) else []):
-            if any(start <= int(ref) < end for start, end in abi_ranges):
-                continue
-            sym = bv.get_symbol_at(int(ref)) if hasattr(bv, "get_symbol_at") else None
-            out.append({
-                "symbol": str(getattr(sym, "short_name", "") or getattr(sym, "name", "")) if sym else None,
-                "address": hex(int(ref)),
-            })
-        if out and unknown_abi_extent:
-            note = ("stored-global references may include entries of untyped VTT or "
-                    "construction-table objects; their extent is unknown, so totals "
-                    "count references, not proven instances")
-            notes = record.setdefault("notes", [])
-            if note not in notes:
-                notes.append(note)
-        return out
-
-    def _ctor_construction_sites(self, bv, record, *, cap=None):
-        """Where this class is constructed: each ctor's inbound call sites, from
-        code xrefs. This is sound (no arg recovery needed). The allocation a
-        shown site constructs into is added by `read_class._instances` through
-        :meth:`_allocation_request_at` (#1018.2); the storage kind (stack,
-        global, a base subobject) is not classified, so kind is "ctor-call".
-
-        ``cap`` is OPTIONAL and no longer used by `_instances` (#822): a reader
-        that caps its own scan cannot report the exact total of what it hid, so
-        the cap now lives at the LISTING site (`read_class._instances`, which
-        slices and discloses `construction_sites_total`/`_truncated`)."""
-        get_refs = getattr(bv, "get_code_refs", None)
-        if not callable(get_refs):
-            return []
-        sites: list[dict[str, Any]] = []
-        seen: set[int] = set()
-        for m in record.get("methods", []):
-            if m.get("kind") != "ctor":
-                continue
-            try:
-                addr = int(m["address"], 16)
-            except (KeyError, ValueError, TypeError):
-                continue
-            for ref in get_refs(addr):
-                ra = int(getattr(ref, "address", 0) or 0)
-                if ra == 0 or ra in seen:
-                    continue
-                seen.add(ra)
-                caller = getattr(ref, "function", None)
-                csym = getattr(caller, "symbol", None) if caller is not None else None
-                cname = (getattr(csym, "short_name", None) or getattr(caller, "name", None)) \
-                    if caller is not None else None
-                sites.append({
-                    "address": hex(ra),
-                    "function": str(cname) if cname else None,
-                    "kind": "ctor-call",
-                })
-                if cap is not None and len(sites) >= cap:
-                    return sites
-        return sites
-
-    def _vtable_layout_for(self, bv, addr):
-        from . import read_class
-        return read_class._vtable_layout(self, bv, addr)
-
-    def _object_size_for(self, bv, record):
-        from . import read_class
-        return read_class._object_size(self, bv, record)
-
-    def _bases_for(self, bv, record):
-        from . import read_class
-        return read_class._bases_for_record(self, bv, record)
-
-    def _instances_for(self, bv, record):
-        from . import read_class
-        return read_class._instances(self, bv, record)
-
     # ---- relocated cycle-breakers (design spec §3.2): both state-free ----
 
     def _find_type(self, bv, type_name: str):
@@ -1975,16 +1712,12 @@ class BridgeContext:
                       "slots belong to the derived class; declare your own VTable struct "
                       "for an exact fit)")
         vt = (own or derived)[0]
-        # #993 item 3: with a table of its own, `class apply-types` does both
-        # steps; it refuses to borrow a derived class's table, so it is not
-        # offered for that case.
-        shortcut = f" `bn class apply-types {name}` does both steps as one mutation." if own else ""
         return (f" No struct named {name} is defined: {listed}; BN names a derived class's "
                 f"vtable type `<Base>::<Class>::VTable`. Declare the instance struct with a typed "
                 f"vptr, e.g. bn types declare 'struct `{name}` {{ struct `{vt}`* vtable; }};'"
                 f"{caveat}, then type each method's `this` with bn local retype <function> "
                 f"this 'struct `{name}`*' so virtual calls render as "
-                f"this->vtable-><method>().{shortcut}")
+                f"this->vtable-><method>().")
 
     @staticmethod
     def _is_anonymous_aggregate(member_type) -> bool:

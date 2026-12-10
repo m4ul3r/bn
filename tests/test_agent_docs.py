@@ -26,8 +26,8 @@ import pytest
 # bridge's modules import real symbols from it -- under a randomized
 # collection order that turned into a suite-wide collection error. These two
 # imports are CLI-side and need no engine.
-from bn.formatters import (FAILED_MUTATION_STATUSES, _go_rename_summary,
-                           _mutation_summary)
+from bn.formatters import (FAILED_MUTATION_STATUSES, _mutation_summary,
+                           _project_link_summary)
 
 REPO = Path(__file__).resolve().parents[1]
 CLAUDE_MD = REPO / "CLAUDE.md"
@@ -274,24 +274,22 @@ def test_mutation_exit_classifications():
     # "the refusal is exit 3 whether it was raised up front or during apply"
     assert _mutation_exit_code(refused_up_front, _mutation_summary) == 3
     assert _mutation_exit_code(failed_at_apply, _mutation_summary) == 3
-    # "an op that counts through its own registered summary (`go rename`) is 0
-    #  only while those counters read" -- the REAL summary, because it DERIVES
+    # "an op that counts through its own registered summary (`project link`) is
+    #  0 only while those counters read" -- the REAL summary, because it DERIVES
     #  `measured` from those reads and a stub asserting `measured: True` makes
     #  the claim unfalsifiable at the point it stops being true.
-    go = {"kind": "go_rename", "preview": False, "success": True,
-          "committed": True, "results": []}
-    assert _mutation_exit_code({**go, "go_renamed_candidates": 7,
-                                "go_committed_count": 7, "go_verified_count": 7,
-                                "go_failed_count": 0}, _go_rename_summary) == 0
+    link = {"status": "verified", "success": True, "committed": True,
+            "linked": 7, "relinked": 0, "rebound": 0, "already_linked": 0,
+            "unresolved": []}
+    assert _mutation_exit_code(link, _project_link_summary) == 0
     # "...one whose counter arrives unreadable is `measured: false` and 4"
-    assert _mutation_exit_code({**go, "go_renamed_candidates": "many"},
-                               _go_rename_summary) == 4
+    assert _mutation_exit_code({**link, "linked": "many"},
+                               _project_link_summary) == 4
     # "So a single refused field is never 2: it still yields a verdict, and that
     #  verdict is 3 or 4." -- the failing half of the same arrangement.
     assert _mutation_exit_code(
-        {**go, "success": False, "committed": False,
-         "go_renamed_candidates": "many",
-         "results": [{"status": "verification_failed"}]}, _go_rename_summary) == 3
+        {**link, "success": False, "committed": False, "linked": "many",
+         "status": "verification_failed"}, _project_link_summary) == 3
     # "a mutation result this CLI cannot classify AT ALL ... so no verdict could
     #  be derived" -- and that really is what 2 is reserved for.
     from bn.transport import BridgeError
@@ -304,11 +302,12 @@ def test_unmeasured_summaries_disclose_the_missing_measurement():
 
     nothing_to_count = _mutation_summary({"success": True, "committed": True,
                                           "results": []})
-    counter_refused = _go_rename_summary(
-        {"kind": "go_rename", "preview": False, "success": True,
-         "committed": True, "go_renamed_candidates": "many", "results": []})
+    counter_refused = _project_link_summary(
+        {"status": "verified", "success": True, "committed": True,
+         "linked": "many", "relinked": 0, "rebound": 0, "already_linked": 0,
+         "unresolved": []})
     for field, summary in (("results[]", nothing_to_count),
-                           ("go_renamed_candidates", counter_refused)):
+                           ("linked", counter_refused)):
         assert summary["measured"] is False
         assert summary["dirty_after"] is True
         assert field in summary["first_error"]
@@ -532,15 +531,16 @@ def _exit_code_for(scenario: str) -> int:
     if scenario == "unreachable-bridge":
         return _exit_code_of_a_run(_RENAME_ARGV, None)
 
-    # The `own-summary` scenarios run the REAL `_go_rename_summary`, not a stub
+    # The `own-summary` scenarios run the REAL `_project_link_summary`, not a stub
     # that hardcodes `measured: True`. A stub made the doc's claim unfalsifiable
     # at exactly the point it stopped being true: the summary DERIVES `measured`
-    # from whether its six counters read, so "an op that counts through its own
+    # from whether its counters read, so "an op that counts through its own
     # summary stays measured" is a claim about that derivation, and a fake that
     # asserts the answer quotes the document back at itself. Both sides of the
     # derivation are scenarios, because the doc now states both.
-    go = {"kind": "go_rename", "preview": False, "success": True,
-          "committed": True, "results": []}
+    link = {"status": "verified", "success": True, "committed": True,
+            "linked": 7, "relinked": 0, "rebound": 0, "already_linked": 0,
+            "unresolved": []}
     shapes = {
         "verified": ({"success": True, "committed": True,
                       "results": [{"status": "verified"}]}, _mutation_summary),
@@ -555,14 +555,12 @@ def _exit_code_for(scenario: str) -> int:
         "unmeasured-preview": ({"success": True, "committed": False,
                                 "preview": True, "results": []},
                                _mutation_summary),
-        "own-summary": ({**go, "go_renamed_candidates": 7, "go_committed_count": 7,
-                         "go_verified_count": 7, "go_failed_count": 0},
-                        _go_rename_summary),
+        "own-summary": (link, _project_link_summary),
         # The same op, the same summary, one counter in a shape no count reads
         # out of: refused and disclosed by name, so a verdict still exists and
         # it is an unmeasured one.
-        "own-summary-refused": ({**go, "go_renamed_candidates": "many"},
-                                _go_rename_summary),
+        "own-summary-refused": ({**link, "linked": "many"},
+                                _project_link_summary),
     }
     result, summary = shapes[scenario]
     return _mutation_exit_code(result, summary)

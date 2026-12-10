@@ -89,8 +89,7 @@ def render_value(value: Any, fmt: str) -> str:
         # carries that key cannot be represented: copying the non-page keys into
         # the trailing record would silently overwrite the caller's own value. An
         # artifact is the caller's data -- write it whole as one record rather
-        # than a stream that lost a field. Mirrors the bridge-side --out writer,
-        # `_shared.py::_write_json_artifact`; the two must stay interchangeable.
+        # than a stream that lost a field.
         if isinstance(value, dict) and "_meta" not in value:
             for page_key in ("items", "functions"):
                 page = value.get(page_key)

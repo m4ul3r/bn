@@ -4,7 +4,7 @@
 
 ## Headline Features
 
-- Query live Binary Ninja state from the shell: targets, functions, callsites, decompile text, IL, disassembly, xrefs, types, strings, imports, and reusable bundles.
+- Query live Binary Ninja state from the shell: targets, functions, callsites, decompile text, IL, disassembly, xrefs, types, strings, and imports.
 - Execute Python inside the Binary Ninja process instead of maintaining a separate headless workflow.
 - Apply mutations with `--preview`, capture decompile diffs, and verify the live post-state before reporting success.
 - Emit structured `json` or `ndjson` output and return token counts so agents can budget context intelligently, with opt-in spilling of oversized results to files (`BN_SPILL_TOKENS`).
@@ -39,7 +39,7 @@ Install the bundled Claude Code/Codex skills:
 bn skill install
 ```
 
-That symlinks the ordinary skills (`bn`, `bn-kernel`) into `~/.claude/skills/` by default. If `~/.codex/` exists, it also installs them into `~/.codex/skills/`. Use `--mode copy` if you want standalone copies instead. Restart your agent to pick up a new or renamed skill.
+That symlinks the ordinary skill (`bn`) into `~/.claude/skills/` by default. If `~/.codex/` exists, it also installs them into `~/.codex/skills/`. Use `--mode copy` if you want standalone copies instead. Restart your agent to pick up a new or renamed skill.
 
 Project workflows are separate and opt-in, even with a Commercial/Ultimate license. The default install excludes `bn-projects`; installation adds optional guidance, not a license check or new Binary Ninja capabilities. Install only that skill explicitly with:
 
@@ -150,7 +150,7 @@ Need `bn refresh` first — these depend on the analysis pass:
   While a `bn refresh` is already analysing that target, the refusal reports the elapsed time and, when available, BN's current `count` and `total`, then says to retry when it finishes rather than start another refresh. Those counters may reset or change during one analysis: they are not overall completion or a time-remaining estimate.
 - `bn function list` / `bn function search` return a **partial** set — only entry-point and symbol functions exist before analysis; the count grows once the analysis pass recovers the rest.
 - `bn decompile` / `bn il` / `bn disasm` / `bn xrefs` across the binary are partial for the same reason (functions BN hasn't discovered yet aren't there to read).
-- Every mutation, `bn go rename` included, **refuses** with `invalid_request` (exit 3) until you refresh: mutations reanalyze under the write lock, and `go rename` would only see the few functions a quick view defines.
+- Every mutation **refuses** with `invalid_request` (exit 3) until you refresh: mutations reanalyze under the write lock.
 
 Run `bn refresh` once to promote a quick view to full analysis:
 
@@ -312,8 +312,6 @@ sha256: deadbeef...
 summary: kind=object count=3
 ```
 
-The only exception is `bn bundle function`, which writes the bundle artifact from inside the bridge and prints the envelope back to the CLI.
-
 `bn function list` and `bn function search` return the full matching set for the selected target or address range, and by default that full set goes to stdout — `bn` writes nothing to disk unless you ask it to. Spilling is opt-in: set `BN_SPILL_TOKENS=<positive N>` to divert any result over N estimated tokens to an artifact, in which case stdout carries the compact envelope above (with `spilled: true`) and stderr a short warning naming the path. Any other value — unset, empty, `0`, negative, non-numeric — means no spill, so a typo cannot silently re-arm disk output; `--out <path>` writes the body wherever you name regardless. With spilling off, a payload over 10 000 estimated tokens still draws one stderr `note:` naming that command's own slicing flag (`--limit`/`--offset` for lists, `--lines` for `decompile`/`il`/`disasm`), because what truncates a long payload then is the consuming agent's harness rather than `bn`.
 
 The note is skipped when stdout is redirected to a regular file (`> out.json`) or `/dev/null`: nothing there lands in an agent's context. A pipe keeps it, because an agent harness captures stdout through a pipe too and `bn` cannot tell that pipe from `| jq`.
@@ -405,15 +403,9 @@ Updates and reviews require the exact latest revision and append immutable snaps
 
 Declarative checks cover persisted file hashes/ranges, saved loaded function analysis, and project-library bindings. Large traces/logs can be imported as project-file attachments. Scope files are automatically fingerprinted; semantic checks additionally bind database/tool versions and require a loaded clean database. Findings and attachments never execute code. Discovery separates current accepted knowledge from proposals, disputed/rejected/superseded claims, and material needing review. Records survive project close/reopen under the reserved `/.bn-findings/` namespace, with integrity checks and no separately authoritative index. Agent identities are declared, not authenticated.
 
-## Bundles And Python
+## Python
 
 `bn decompile` is the HLIL-text convenience lane. It is useful for quick function reading, but typed layouts remain authoritative in `bn types show` and `bn struct show`.
-
-Export a reusable function bundle:
-
-```bash
-bn bundle function end_track_attachment_follow_state --out /tmp/end_track_attachment_follow_state.json
-```
 
 Run Python inside the Binary Ninja process for one-off inspection and BN-native scripting:
 
@@ -473,7 +465,7 @@ bn struct field set Player 0x308 movement_flag_selector uint32_t --preview
 
 Supported preview mode applies the change, refreshes analysis, captures affected decompile diffs, and then reverts the mutation. `function delete` is deliberately not previewable: `--preview` refuses before writes, without changes.
 
-Non-preview writes only report success after reading the live BN session back and verifying that the requested post-state actually landed. If verification fails, the CLI returns a nonzero exit code and attempts to revert reversible mutations or batches. Function deletion has no clean undo and cannot promise restoration.
+Non-preview writes only report success after reading the live BN session back and verifying that the requested post-state actually landed. If verification fails, the CLI returns a nonzero exit code and attempts to revert reversible mutations. Function deletion has no clean undo and cannot promise restoration.
 
 After any live type or prototype mutation, do an explicit readback:
 
@@ -506,45 +498,13 @@ Any status above other than `verified`/`noop` puts a mutation at exit code `3`. 
 
 If a declaration parses no named types to persist (including function/extern-variable-only source), `types declare` refuses it as `invalid_request` with exit `3`; the parser-outcome reason appears in `first_error` and the default status output. A genuine idempotent named declaration remains `noop` only when its named types resolve in the live database.
 
-`bn local list` and `bn function info` return stable `local_id` values for parameters and locals. Prefer those IDs for `bn local rename`, `bn local retype`, and batch manifests; legacy name-based targeting still works for compatibility.
+`bn local list` and `bn function info` return stable `local_id` values for parameters and locals. Prefer those IDs for `bn local rename` and `bn local retype`; legacy name-based targeting still works for compatibility.
 
 ### Function-entry repair (Refs #966)
 
 Use `bn function delete <address>` to remove an erroneous function entry, for example `bn function delete 0x402000` for a shared-tail entry at `0x402000` named by a split-body warning. Inspect the head and tail disassembly first. The command uses `remove_user_function`, journals the mutation, and waits for reanalysis, but has **no clean undo**; recreating the entry cannot restore all prior analysis or annotations. `--preview` refuses without changes. Save a durable baseline before applying if recovery is needed.
 
 The mutation result's `observed` fields are `function_removed`, `function_at_entry`, `bodies_containing_deleted_entry` (rows of `{address, name}`), `reanalysis_completed`, and `clean_undo_available: false`. Verification requires the entry to be absent and reanalysis complete. A containing body is only an observed containment outcome, not proof that deletion merged the entire tail. Decompile and inspect the reported bodies afterward. A `can_return` mutation API is deferred because its user-override, preview, and rollback contract remains unsettled; effective-value readback alone cannot restore prior override provenance.
-
-## Batch Manifests
-
-`bn batch apply` accepts a JSON manifest:
-
-```json
-{
-  "target": "SnailMail_unwrapped.exe.bndb",
-  "preview": true,
-  "ops": [
-    {
-      "op": "rename_symbol",
-      "kind": "function",
-      "identifier": "sub_401000",
-      "new_name": "player_update"
-    },
-    {
-      "op": "set_prototype",
-      "identifier": "player_update",
-      "prototype": "int __cdecl player_update(Player* self)"
-    }
-  ]
-}
-```
-
-Apply it with:
-
-```bash
-bn batch apply manifest.json
-```
-
-Batch apply verifies the live session by default. If any reversible op fails to apply or fails post-state verification, rollback of the batch is attempted. A `function_delete` batch is the exception: it must contain exactly one operation and no siblings, for example `{"ops":[{"op":"function_delete","address":"0x402000"}]}`. Mixed batches and multiple deletes are refused before writes. A singleton delete's preview is also refused before writes, because deletion has no clean undo.
 
 ## Security / Trust Boundary
 

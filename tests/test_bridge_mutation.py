@@ -5640,7 +5640,7 @@ def test_fake_undo_restores_function_doc_tags_and_tag_types_782():
     fn.add_tag("Bug", "existing function tag", None)
     fn.add_tag("Bug", "existing address tag", addr, arch=bv.arch)
     bv.add_tag(_DOC_FN_START + 8, "Bug", "existing data tag")
-    before = fn.tag_comment_snapshot()
+    before = fn.comment_snapshot()
 
     state = bv.begin_undo_actions()
     fn.comment = "replacement doc"
@@ -5655,7 +5655,7 @@ def test_fake_undo_restores_function_doc_tags_and_tag_types_782():
     assert fn.comment == "previous doc"
     assert _fn_tags(fn) == [("Bug", "existing function tag")]
     assert [(t.type.name, t.data) for t in fn.get_tags_at(addr)] == [("Bug", "existing address tag")]
-    assert fn.tag_comment_snapshot() == before        # exact prior state, not just "not empty"
+    assert fn.comment_snapshot() == before        # exact prior state, not just "not empty"
     assert sorted(bv.tag_types) == ["Bug"]
     assert [(hex(a), t.data) for a, t in bv.get_tags()] == [(hex(_DOC_FN_START + 8), "existing data tag")]
 

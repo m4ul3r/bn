@@ -7,10 +7,6 @@ in place of ``self``. ``BinaryNinjaBridge`` keeps a thin delegating shim for
 every name the test suite / op binders reference (``_function_create``,
 ``_get_comment``, ``_list_comments``, ``_normalize_py_result``, ``_py_exec``).
 
-``_bundle_function`` deliberately STAYS on ``BinaryNinjaBridge``: it calls the
-bridge-core ``_target_info`` (which reads bridge view-state), so it cannot be a
-free function over ``ctx`` without re-coupling.
-
 Outbound calls resolve through:
   * ``ctx`` -- resolution helpers relocated to the seam (``_resolve_view``,
     ``_find_function``);
@@ -826,8 +822,8 @@ def _function_create(ctx, selector: str | None, address, preview: bool, *,
     around the phases that mutate or snapshot BN state. The post-create
     ``update_analysis_and_wait()`` deliberately runs OUTSIDE it, under the gate
     alone, so concurrent reads stay live instead of starving for a multi-minute
-    reanalysis -- parity with load_binary (#99), refresh (#321), go_rename (#365)
-    and the #628 mutation engine. The revert's own reanalysis
+    reanalysis -- parity with load_binary (#99), refresh (#321) and the #628
+    mutation engine. The revert's own reanalysis
     (``_remove_created_function``) stays exclusive on purpose: a reader must never
     observe a half-reverted view. ``exclusive=None`` means "no exclusive scope" (a
     no-op), so direct engine calls and tests keep working.
@@ -854,9 +850,9 @@ def _function_create(ctx, selector: str | None, address, preview: bool, *,
         # to run that analysis once) instead. Also protects --preview, whose whole
         # promise is a bounded, revertible probe. #628 only shortens the exclusive
         # window the reanalysis runs in; this refusal is unchanged -- except that
-        # it is the batch op's `OperationFailure("invalid_request")` now (M-24's
+        # it is the engine op's `OperationFailure("invalid_request")` now (M-24's
         # twin, #927 review): a bare RuntimeError put the standalone command at
-        # exit 2 for the refusal `batch apply` reports at exit 3.
+        # exit 2 for the refusal the engine reports at exit 3.
         if bv in _quick_loaded_views:
             raise OperationFailure(
                 "invalid_request",
@@ -873,10 +869,8 @@ def _function_create(ctx, selector: str | None, address, preview: bool, *,
         # so it is refused unless `allow_overlap` asks for the split, and
         # disclosed in the row when it does.
         #
-        # BOTH create paths need this. `bn function create` runs here;
-        # `batch apply` runs `mutation_engine._op_function_create`. Patching
-        # only the one I found first left the command under test unchanged,
-        # which the live run caught.
+        # BOTH create paths need this: `bn function create` runs here, and the
+        # engine runs `mutation_engine._op_function_create`.
         overlapped = _containing_function_rows(bv, addr, requested=requested)
         existing = bv.get_function_at(addr)
         if existing is not None:

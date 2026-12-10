@@ -256,8 +256,6 @@ class _FakeFunction:
         self.arch = arch
         self.total_bytes = total_bytes
         self.view = None
-        self._function_tags: list[_FakeTag] = []
-        self._address_tags: dict[int, list[_FakeTag]] = {}
         # BN's real whole-function documentation property (Function.comment),
         # DISTINCT from an address comment. `comment --function` targets this.
         self.comment = ""
@@ -426,72 +424,20 @@ class _FakeFunction:
             # is not journaled and stays (verified live, #927 round 3).
             self.name, self.raw_name = name, raw_name
 
-    def tag_comment_snapshot(self):
-        """The tag/comment half of the undo journal: this function's doc comment
-        (`Function.comment`) plus BOTH of its tag collections (function tags and
-        address tags).
+    def comment_snapshot(self):
+        """The doc-comment half of the undo journal (`Function.comment`).
 
-        Verified live on BN 5.4: a transaction that writes a doc comment, adds a
-        function/address tag and REMOVES a pre-existing tag comes back, after
-        `revert_undo_actions`, with the prior comment and the prior tags --
-        removals included. A --preview of `comment set --function` / `tag add`
-        therefore really restores this state (#782).
+        Verified live on BN 5.4: a transaction that writes a doc comment comes
+        back, after `revert_undo_actions`, with the prior comment, so a --preview
+        of `comment set --function` really restores it (#782).
         """
-        return (
-            self.comment,
-            list(self._function_tags),
-            {addr: list(bucket) for addr, bucket in self._address_tags.items()},
-        )
+        return self.comment
 
-    def tag_comment_restore(self, snapshot):
-        self.comment, fn_tags, address_tags = snapshot
-        self._function_tags = list(fn_tags)
-        self._address_tags = {addr: list(bucket) for addr, bucket in address_tags.items()}
+    def comment_restore(self, snapshot):
+        self.comment = snapshot
 
     def reanalyze(self, *args, **kwargs):
         self.reanalyzed = True
-
-    def add_tag(self, tag_type, data, addr=None, auto=False, arch=None):
-        tt = self.view.get_tag_type(str(tag_type))
-        # The VIEW's id source, not a module-level one (#786): a function tag and
-        # a data tag on the same view are one id space, as they are in real BN,
-        # while ids stay independent of every other view in the run.
-        tag = _FakeTag(tt, str(data), self.view._tag_ids.next())
-        if addr is None:
-            self._function_tags.append(tag)
-        else:
-            self._address_tags.setdefault(int(addr), []).append(tag)
-        return tag
-
-    def get_function_tags(self, auto=None, tag_type=None):
-        tags = list(self._function_tags)
-        if tag_type is not None:
-            tags = [t for t in tags if t.type.name == tag_type]
-        return tags
-
-    def get_tags_at(self, addr, arch=None, auto=None):
-        return list(self._address_tags.get(int(addr), []))
-
-    @property
-    def tags(self):
-        # Mirrors real BN Function.tags: a TagList of (arch, addr, Tag) for every
-        # address tag on the function (NOT function tags) -- verified against a
-        # live BN install (function.py TagList / get_tags_at), which is the
-        # supported way to sweep all of a function's address tags without
-        # already knowing which addresses carry one.
-        out = []
-        for addr, bucket in self._address_tags.items():
-            for tag in bucket:
-                out.append((self.arch, addr, tag))
-        return out
-
-    def remove_user_function_tag(self, tag):
-        self._function_tags = [t for t in self._function_tags if t.id != tag.id]
-
-    def remove_user_address_tag(self, addr, tag, arch=None):
-        bucket = self._address_tags.get(int(addr), [])
-        self._address_tags[int(addr)] = [t for t in bucket if t.id != tag.id]
-
 
 class _FakeBasicBlock:
     def __init__(self, start: int, end: int):
@@ -679,42 +625,6 @@ class _FakeReloc:
         self.symbol = symbol
 
 
-class _TagIdCounter:
-    """Deterministic tag-id source. Emits valid UUID strings (real BN tag ids are
-    UUIDs, and `_op_tag_remove` now rejects a non-UUID `--id`) that are still
-    stable/predictable -- e.g. n=1 -> '0000fa5e-0000-0000-0000-000000000001'.
-    The 'fa5e' marker keeps them recognizable as fakes and clear of the all-zeros
-    UUID a test may use for the well-formed-but-nonexistent case.
-
-    ONE counter PER VIEW (#786), never a module-level one: an absolute id is then
-    a function of the view the test built and nothing else, so it cannot drift with
-    how many tags earlier tests in the session created nor with which xdist worker
-    ran this one -- the two ways a suite-order-dependent id shows up as a flake.
-    """
-    def __init__(self):
-        self._n = 0
-
-    def next(self) -> str:
-        self._n += 1
-        return f"0000fa5e-0000-0000-0000-{self._n:012d}"
-
-
-class _FakeTagType:
-    def __init__(self, name: str, icon: str):
-        self.name = name
-        self.icon = icon
-        self.id = f"tt-{name}"
-        self.type = "UserTagType"
-        self.visible = True
-
-
-class _FakeTag:
-    def __init__(self, tag_type: "_FakeTagType", data: str, tag_id: str):
-        self.type = tag_type
-        self.data = data
-        self.id = tag_id
-
-
 class _FakeCFGLine:
     """One rendered DisassemblyTextLine: a real address plus a token list."""
 
@@ -791,12 +701,6 @@ class _FakeBV:
         self._memory = dict(memory or {})
         self._code_refs = dict(code_refs or {})
         self._data_refs = dict(data_refs or {})
-        # tag state: {name: _FakeTagType}, data/address tags {addr: [_FakeTag]}
-        self._tag_types: dict[str, _FakeTagType] = {}
-        self._data_tags: dict[int, list[_FakeTag]] = {}
-        # This view's own tag-id source (#786); `_FakeFunction.add_tag` draws from
-        # it too, so absolute ids depend on this view alone.
-        self._tag_ids = _TagIdCounter()
         # {address: _FakeDataVariable} -- mirrors bv.data_vars' mapping shape.
         self.data_vars = dict(data_vars or {})
 
@@ -1024,45 +928,6 @@ class _FakeBV:
                 return blob[start:start + length]
         return b""
 
-    @property
-    def tag_types(self):
-        return dict(self._tag_types)
-
-    def get_tag_type(self, name):
-        return self._tag_types.get(str(name))
-
-    def create_tag_type(self, name, icon):
-        existing = self._tag_types.get(str(name))
-        if existing is not None:  # BN: creating an existing name is a no-op
-            return existing
-        tt = _FakeTagType(str(name), str(icon))
-        self._tag_types[str(name)] = tt
-        return tt
-
-    def remove_tag_type(self, name):
-        self._tag_types.pop(str(name), None)
-
-    def add_tag(self, addr, tag_type_name, data, user=True):
-        tt = self._tag_types[str(tag_type_name)]  # KeyError if unknown -> handler validates first
-        tag = _FakeTag(tt, str(data), self._tag_ids.next())
-        self._data_tags.setdefault(int(addr), []).append(tag)
-        return tag
-
-    def get_tags_at(self, addr, auto=None):
-        return list(self._data_tags.get(int(addr), []))
-
-    def get_tags(self, auto=None):
-        out = []
-        for addr in sorted(self._data_tags):
-            for tag in self._data_tags[addr]:
-                out.append((addr, tag))
-        return out
-
-    def remove_user_data_tag(self, addr, tag):
-        bucket = self._data_tags.get(int(addr), [])
-        self._data_tags[int(addr)] = [t for t in bucket if t.id != tag.id]
-
-
 class _FakeType:
     def __init__(self, decl: str, *, width: int = 0, members=None, type_class: str = "StructureTypeClass",
                  signed=None):
@@ -1097,10 +962,8 @@ class _FakeMutationBV(_FakeBV):
     live), so a reverted transaction drops comments written through
     `set_comment_at`; a commit keeps them (#624).
 
-    So do the function doc comment (`Function.comment`), every function's tag
-    collections, the view-level data tags and the tag types -- all verified live
-    on BN 5.4: a reverted transaction restores the prior comment, the prior
-    tags (including ones it removed) and the prior tag types (#782).
+    So does the function doc comment (`Function.comment`), verified live on
+    BN 5.4 (#782).
 
     User symbols (`define_user_symbol`, the data-rename write) are journaled the
     same way, so a reverted data rename leaves no symbol behind.
@@ -1111,9 +974,9 @@ class _FakeMutationBV(_FakeBV):
         self.events: list[tuple[str, str] | str] = []
         self.user_symbols: dict[int, object] = {}
         # (state, function provenance snapshots, address-comment snapshot,
-        #  function tag/comment snapshots, tag-type snapshot, view data-tag
-        #  snapshot, user-symbol snapshot) per open transaction, newest last.
-        self._undo_journal: list[tuple[str, list, dict, list, dict, dict, dict]] = []
+        #  function doc-comment snapshots, user-symbol snapshot) per open
+        #  transaction, newest last.
+        self._undo_journal: list[tuple[str, list, dict, list, dict]] = []
         self._undo_states = 0
 
     def define_user_symbol(self, symbol):
@@ -1135,12 +998,8 @@ class _FakeMutationBV(_FakeBV):
               if hasattr(fn, "provenance_snapshot")],
              # Shallow is enough: the values are comment strings.
              dict(self._comments),
-             [(fn, fn.tag_comment_snapshot()) for fn in self.functions
-              if hasattr(fn, "tag_comment_snapshot")],
-             dict(self._tag_types),
-             # Tag objects are immutable here, so the lists can be re-snapshotted
-             # rather than deep-copied.
-             {addr: list(bucket) for addr, bucket in self._data_tags.items()},
+             [(fn, fn.comment_snapshot()) for fn in self.functions
+              if hasattr(fn, "comment_snapshot")],
              dict(self.user_symbols))
         )
         return state
@@ -1164,15 +1023,13 @@ class _FakeMutationBV(_FakeBV):
         entry = self._pop_journal(state)
         if entry is None:
             return
-        _, fn_snapshots, comments, tag_snapshots, tag_types, data_tags, user_symbols = entry
+        _, fn_snapshots, comments, doc_snapshots, user_symbols = entry
         self.user_symbols = dict(user_symbols)
         self._comments = dict(comments)
         for fn, snapshot in fn_snapshots:
             fn.provenance_restore(snapshot)
-        for fn, snapshot in tag_snapshots:
-            fn.tag_comment_restore(snapshot)
-        self._tag_types = dict(tag_types)
-        self._data_tags = {addr: list(bucket) for addr, bucket in data_tags.items()}
+        for fn, snapshot in doc_snapshots:
+            fn.comment_restore(snapshot)
 
     def commit_undo_actions(self, state):
         self.events.append(("commit", state))
@@ -1261,10 +1118,6 @@ _BATCH_OP_PARITY = {
     "types_declare":       {"required": ("declaration",),                                    "one_of": (),                           "enum": {},                                     "cli": "bn types declare"},
     "function_create":     {"required": ("address",),                                        "one_of": (),                           "enum": {},                                     "cli": "bn function create"},
     "function_delete":     {"required": ("address",),                                        "one_of": (),                           "enum": {},                                     "cli": "bn function delete"},
-    "tag_add":             {"required": ("type",),                                           "one_of": (("function", "address"),),   "enum": {},                                     "cli": "bn tag add"},
-    "tag_remove":          {"required": (),                                                  "one_of": (("tag_id", "address", "function"),), "enum": {},                             "cli": "bn tag remove"},
-    "tag_type_create":     {"required": ("name", "icon"),                                    "one_of": (),                           "enum": {},                                     "cli": "bn tag type create"},
-    "tag_type_remove":     {"required": ("name",),                                           "one_of": (),                           "enum": {},                                     "cli": "bn tag type remove"},
 }
 
 
@@ -1293,29 +1146,6 @@ class _FakeCommentMutationBV(_FakeMutationBV):
     `set_comment_at` and `address_comments` with the one `_comments` dict, and
     `_FakeMutationBV` journals it, so a revert really clears the comment (#624).
     Kept as a named type because tests construct it directly."""
-
-
-class _FakeTagMutationBV(_FakeMutationBV):
-    """Records begin/revert/commit and stores tags so a tag mutation can be
-    applied then reverted by a batch (mirrors _FakeCommentMutationBV). The
-    inherited journal carries the tag collections and the tag types, so a revert
-    really drops a tag the transaction added and puts back one it removed
-    (#782)."""
-
-    def __init__(self):
-        super().__init__()
-        self._tag_types = {}
-        self._data_tags = {}
-
-    # tag-type + data-tag methods are identical to _FakeBV's; reuse them.
-    tag_types = _FakeBV.tag_types
-    get_tag_type = _FakeBV.get_tag_type
-    create_tag_type = _FakeBV.create_tag_type
-    remove_tag_type = _FakeBV.remove_tag_type
-    add_tag = _FakeBV.add_tag
-    get_tags_at = _FakeBV.get_tags_at
-    get_tags = _FakeBV.get_tags
-    remove_user_data_tag = _FakeBV.remove_user_data_tag
 
 
 def _install_fake_pseudo_c(monkeypatch, bridge, func, batches):

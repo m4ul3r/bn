@@ -50,7 +50,7 @@ dev = [
 # `source-exclude`, not even its own documented `__pycache__`/`*.pyc`/`*.pyo`
 # defaults -- to `tool.uv.build-backend.data` trees. Because `skills/` ships as
 # install-prefix data, any local bytecode under it landed in the wheel as
-# `bn-<version>.data/data/bn-kernel/__pycache__/...`. 0.11.29 is the first
+# `bn-<version>.data/data/<skill>/__pycache__/...`. 0.11.29 is the first
 # release that filters the data tree; the range spans both known-good minors so
 # a 0.11.x or 0.12.x uv can use its bundled backend instead of downloading one.
 requires = ["uv_build>=0.11.29,<0.13"]

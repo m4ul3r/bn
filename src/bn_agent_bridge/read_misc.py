@@ -1297,10 +1297,9 @@ _DATA_VARS_DEFAULT_LIMIT = 400
 # default bounds a direct bridge caller too (#682 item 1).
 _DATA_SYMBOLS_DEFAULT_LIMIT = 100
 # ...and the explicit way past it. A TOKEN, deliberately not a number: a
-# caller-visible `limit=0` already means "the schema, not the rows" across
-# this repo's collection helpers (skills/bn-kernel/SKILL.md), which the client
-# layers turn into a one-row wire probe precisely because every op refuses a
-# zero limit. Spelling "everything" as the same value that means "as close to
+# caller-visible `limit=0` already means "the schema, not the rows" to
+# collection helpers, which turn it into a one-row wire probe precisely
+# because every op refuses a zero limit. Spelling "everything" as the same value that means "as close to
 # nothing as a page can get" is a trap, and no numeric limit below 1 is free
 # of it. A word also cannot be produced by int() coercion, so no malformed
 # limit falls into the unbounded read.
@@ -1334,11 +1333,6 @@ def _is_pointer_type(type_, type_text: str) -> bool:
     typedef is denied, the var is listed with its address, name, type text
     and width, and it simply carries no decoded ``pointer``: the intended
     conservative behaviour, not an accident of the check.
-
-    Note this is NOT the composition ``read_evidence`` uses: there the
-    rendered text is the default and ``type_class`` may only ADD a pointer
-    verdict, so a typedef'd pointer can never be denied by the enum. Here the
-    enum wins outright, which is what makes the array denial possible.
     """
     try:
         pointer_class = bn.TypeClass.PointerTypeClass

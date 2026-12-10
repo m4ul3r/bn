@@ -21,7 +21,6 @@ from _bridge_fakes import *  # noqa: F401,F403
 
 read_decompile = importlib.import_module("bn_agent_bridge.read_decompile")
 call_arity = importlib.import_module("bn_agent_bridge.call_arity")
-read_evidence = importlib.import_module("bn_agent_bridge.read_evidence")
 
 
 def test_thunk_veneer_warning_names_target_and_is_quiet_for_non_thunks(monkeypatch):
@@ -32,19 +31,19 @@ def test_thunk_veneer_warning_names_target_and_is_quiet_for_non_thunks(monkeypat
     # flat on `target`. The flat shape used here previously made the
     # named-target branch dead against real data (see the round-4 tests below
     # that drive this through the real, un-mocked producer).
-    monkeypatch.setattr(read_evidence, "_function_thunk_summary",
+    monkeypatch.setattr(read_decompile, "_function_thunk_summary",
                         lambda ctx, bv, func: {"is_candidate": True,
                                                "target": {"function": {"name": "memcpy", "address": "0x1000",
                                                                         "exact_start": True}}})
     w = read_decompile._thunk_veneer_warning(None, None, None)["detail"]
     assert "thunk/veneer -> memcpy @ 0x1000" in w and "self-recursive" in w
 
-    monkeypatch.setattr(read_evidence, "_function_thunk_summary",
+    monkeypatch.setattr(read_decompile, "_function_thunk_summary",
                         lambda ctx, bv, func: {"is_candidate": True, "target": None})
     w2 = read_decompile._thunk_veneer_warning(None, None, None)["detail"]
     assert "thunk/veneer" in w2 and "trampoline" in w2
 
-    monkeypatch.setattr(read_evidence, "_function_thunk_summary",
+    monkeypatch.setattr(read_decompile, "_function_thunk_summary",
                         lambda ctx, bv, func: {"is_candidate": False})
     assert read_decompile._thunk_veneer_warning(None, None, None) is None
 
@@ -55,7 +54,7 @@ def test_thunk_veneer_warning_mid_function_target_not_confirmed_704(monkeypatch)
     thunk/veneer verdict is not confirmed, while still naming the resolved
     containing function (closes round-3 follow-up 3(b))."""
     monkeypatch.setattr(
-        read_evidence, "_function_thunk_summary",
+        read_decompile, "_function_thunk_summary",
         lambda ctx, bv, func: {
             "is_candidate": True,
             "reason": "small function with llil_jump to another address",
@@ -132,7 +131,7 @@ def test_thunk_veneer_warning_target_less_wording_states_only_what_is_known_704(
     instead name the actual reason the candidate was flagged and say plainly
     that the branch target was not resolved."""
     monkeypatch.setattr(
-        read_evidence, "_function_thunk_summary",
+        read_decompile, "_function_thunk_summary",
         lambda ctx, bv, func: {
             "is_candidate": True,
             "reason": "small function rendered as a pseudo-C tailcall",
@@ -144,7 +143,7 @@ def test_thunk_veneer_warning_target_less_wording_states_only_what_is_known_704(
     assert "the apparent self-call is the resolved target" not in w
 
     monkeypatch.setattr(
-        read_evidence, "_function_thunk_summary",
+        read_decompile, "_function_thunk_summary",
         lambda ctx, bv, func: {
             "is_candidate": True,
             "reason": "function starts in a PLT/import trampoline section",

@@ -7,8 +7,8 @@ read one rule here -- the bridge when it records, the CLI when it replays --
 so this module is symlinked into ``src/bn_agent_bridge/`` like ``paths.py``.
 
 Not every ``BN_*`` key is a bridge setting. The CLI has its own: routing
-(``BN_INSTANCE``, ``BN_TARGET``), request budgets, output spilling, the local
-batch-apply limits. The bridge never reads them, so recording them would
+(``BN_INSTANCE``, ``BN_TARGET``), request budgets, output spilling. The
+bridge never reads them, so recording them would
 only put the shell that happened to start the bridge into every later
 restart's ``env:`` line -- and replaying ``BN_INSTANCE`` into a bridge is a
 statement about a CLI that does not exist. They are neither recorded nor
@@ -32,8 +32,6 @@ CLI_ONLY_KEYS = frozenset({
     "BN_SPAWN_TIMEOUT",            # how long the CLI waits for a spawn to register
     "BN_SPILL_TOKENS",             # output spillover threshold
     "BN_SPILL_RETENTION_DAYS",     # spill directory pruning
-    "BN_BATCH_APPLY_MAX_OPS",      # local batch-apply limits; the bridge's wire
-    "BN_BATCH_APPLY_MAX_BYTES",    #   ceiling is a constant it does not read from env
     "BN_PLUGIN_DIR",               # `bn plugin install` / doctor destination
 })
 

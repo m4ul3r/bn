@@ -32,12 +32,8 @@ from . import project_findings
 from . import project_ops
 from . import project_rootfs
 from . import read_decompile
-from . import read_class
-from . import read_evidence
-from . import read_go
 from . import read_listing
 from . import read_misc
-from . import read_tags
 from . import read_types
 from . import read_xrefs
 from . import vars as vars_mod
@@ -46,16 +42,13 @@ from ._shared import (
     IMPORT_SYMBOL_TYPE_NAMES,
     OperationFailure,
     _annotate_row_fields,
-    _artifact_summary,
     _json_response,
     _normalize_prototype,
-    _parse_address,
     _residue_error_disclosure,
     _run_on_main_thread,
     _serialize_error,
     _validate_bool,
     _validate_count,
-    _write_json_artifact,
     is_auto_function_name,
     is_imported_function,
     is_main_thread,
@@ -93,11 +86,7 @@ SOURCE_DIR = str(Path(__file__).resolve().parent)
 
 # Upper bound on a single newline-terminated JSON request. Anything larger is
 # rejected with a clean error instead of being buffered without limit.
-# Defined in `wire_limits` (symlinked from `bn/`, like `paths`/`version`) so
-# the `batch apply` preflight that warns BEFORE sending and the handler that
-# refuses on arrival read ONE number rather than two copies of it (#769): a
-# client guessing low would refuse requests the bridge would have accepted.
-from .wire_limits import MAX_REQUEST_BYTES  # noqa: F401 - re-exported
+MAX_REQUEST_BYTES = 32 * 1024 * 1024
 
 # Idle reaper: cap the watcher poll interval so a long BN_IDLE_TIMEOUT doesn't
 # leave a stale process lingering far past its deadline, while a short timeout
@@ -220,9 +209,6 @@ def _check_peer_credentials(connection) -> str | None:
             "rejecting (same-user local access only; set BN_SOCKET_ALLOW_ANY_UID=1 to override)"
         )
     return None
-
-
-GO_RENAME_CHUNK_SIZE = 256
 
 
 def _format_unknown_target_error(selector: Any, targets: list[dict[str, Any]]) -> str:
@@ -369,7 +355,7 @@ def _busy_message(holder: dict[str, Any] | None, op: str | None, need: str) -> s
 # The request the current thread is serving, as far as the write gate is
 # concerned: set by `dispatch` for the whole request, read when that request
 # reaches the gate -- directly (lock="write" ops) or from inside a self-locking
-# handler (refresh, mutations, function create, go rename).
+# handler (refresh, mutations, function create).
 _gate_request = threading.local()
 
 
@@ -1774,7 +1760,7 @@ class TargetManager:
         (a GUI user's `bn save` should not have to spell out the tab they are
         looking at). For an op that overwrites or destroys state that
         convenience is a footgun for every raw protocol client -- a bare
-        ``save_database`` / ``batch_apply`` / ``py_exec`` on a multi-tab GUI
+        ``save_database`` / ``py_exec`` on a multi-tab GUI
         bridge silently acted on whichever tab had focus, and the wire value
         ``""`` meant 'the focused tab' here while meaning 'error' on close
         (#688). Hosted once, driven by ``destructive=True`` in the op registry.
@@ -1793,7 +1779,7 @@ class TargetManager:
 
         Nothing implicit is ever forwarded unbound (#736 review round 2): an
         explicit-but-empty selector is refused here rather than left to each
-        handler (``py_exec`` and ``go_rename`` have no such check, so theirs
+        handler (``py_exec`` has no such check, so it
         fell through to the focused tab), and an empty snapshot is refused
         here rather than trusted to raise later (a concurrent load between the
         count and the handler's resolve made that assumption false).
@@ -2048,40 +2034,6 @@ class ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
 _is_auto_function_name = is_auto_function_name
 
 
-def _is_go_rename_auto_name(name: str, address: int) -> bool:
-    """Whether a Go recovered name may replace the current BN name."""
-    return name == f"sub_{address:x}" or name.startswith("nullsub_")
-
-
-def _disclose_go_rename_skips(
-    result: dict[str, Any],
-    *,
-    skipped_already_named: int = 0,
-    skipped_interior_pc: int = 0,
-) -> dict[str, Any]:
-    """Attach the two #818-review skip buckets `go rename` used to drop silently.
-
-    `skipped_user_named` (a function at the pcln address the user named) was the
-    only skip reason this op ever disclosed, so the two other ways a DEFINED row
-    can fail to become a candidate left the envelope asserting `defined_count: N`
-    beside `go_renamed_candidates: 0` with nothing accounting for N:
-
-    * ``skipped_interior_pc`` -- no BN function STARTS at the pcln address; it
-      resolves only by CONTAINMENT (#818), and the recovered name belongs to the
-      start the view does not have, so it is never applied;
-    * ``skipped_already_named`` -- the function at that start already carries the
-      recovered name (the idempotent re-run, which used to be invisible).
-
-    Present only when non-zero, the listing envelope's own convention, so the
-    common envelope keeps the key set every consumer already parses.
-    """
-    if skipped_already_named:
-        result["skipped_already_named"] = skipped_already_named
-    if skipped_interior_pc:
-        result["skipped_interior_pc"] = skipped_interior_pc
-    return result
-
-
 _IMPORT_SYMBOL_TYPE_NAMES = IMPORT_SYMBOL_TYPE_NAMES
 _is_imported_function = is_imported_function
 
@@ -2111,8 +2063,7 @@ def _function_name_summary(bv) -> dict[str, int]:
     functions = list(getattr(bv, "functions", []) or [])
     # #757/#793 review: BN can hold two records for one start address, and one
     # address is one function -- `function list` collapses them. Counting the RAW
-    # records here made `target info` (and the `target` block inside `evidence
-    # orient`) state a different total from `function list --count` for the same
+    # records here made `target info` state a different total from `function list --count` for the same
     # view, so the same collapse runs here and the count it dropped is disclosed.
     #
     # BOTH counts, not just the collapse: `duplicate_starts_unresolved` is the
@@ -2776,25 +2727,12 @@ class BinaryNinjaBridge:
             # `no_wait` exactly like a lock="write" op does (#976).
             with _gate_request_context(op, payload.get("id"), payload.get("no_wait") is True), lock:
                 if spec is not None and spec.destructive:
-                    # The selector the HANDLER will resolve, which is not
-                    # always the request's top-level one (batch_apply prefers
-                    # its manifest's). Judging a different selector both
-                    # refused a legal manifest-only target and let a request
-                    # pass on its top-level selector then act on the
-                    # manifest's "active" (#736 review, P1).
-                    selector = (
-                        spec.selector(params, target) if spec.selector is not None
-                        else target
-                    )
-                    pinned = self.targets.pin_destructive_target(str(op), selector)
+                    pinned = self.targets.pin_destructive_target(str(op), target)
                     if pinned is not None:
-                        # Forward the stable id the count was taken on, in BOTH
-                        # places the handler may read it from, so the later
-                        # (and for lock="none", unlocked) resolve cannot land
-                        # on a view that replaced the one this gate allowed.
+                        # Forward the stable id the count was taken on, so the
+                        # later (and for lock="none", unlocked) resolve cannot
+                        # land on a view that replaced the one this gate allowed.
                         target = pinned
-                        if spec.selector is not None:
-                            params = {**params, "target": pinned}
                 result = self._dispatch_on_main(op, params, target)
             return _json_response(ok=True, result=result)
         except Exception as exc:
@@ -2966,9 +2904,9 @@ class BinaryNinjaBridge:
         spec = REGISTRY.spec(op)
         if spec is None:
             raise ValueError(f"Unknown operation: {op}")
-        # One choke point for the in-band row-field hint: every collection read,
-        # over either backend, gains `row_fields` without its handler (or the CLI
-        # and kernel downstream) re-declaring anything.
+        # One choke point for the in-band row-field hint: every collection read
+        # gains `row_fields` without its handler (or the CLI downstream)
+        # re-declaring anything.
         return _annotate_row_fields(spec.binder(self, params, target))
 
     def _doctor(self):
@@ -4466,12 +4404,9 @@ class BinaryNinjaBridge:
             # (DT_NEEDED, plus DT_SONAME / DT_RPATH / DT_RUNPATH), which used
             # to live only in `imports --summary`.
             **read_misc._dynamic_link_info(bv),
-            # #793: the SAME annotation block `evidence orient` publishes, from
-            # the same builder, so the two surfaces cannot disagree about whether
-            # this view already carries inherited state. Orient answered this
-            # while `target info` -- the command every agent reaches for first --
-            # had no annotation key at all, so a cached .bndb read as a pristine
-            # view until a separate `bn comment list` pass contradicted it.
+            # #793: whether this view already carries inherited state, so a
+            # cached .bndb does not read as a pristine view until a separate
+            # `bn comment list` pass contradicts it.
             "existing_annotations": read_listing._existing_annotations(
                 self.ctx, bv, filename=filename,
                 source_verified=_source_verdict(bv),
@@ -4835,58 +4770,6 @@ class BinaryNinjaBridge:
     def _pvs_determined(self, *a, **k):
         return il_format._pvs_determined(*a, **k)
 
-    def _call_destination_value(self, *a, **k):
-        return read_evidence._call_destination_value(self.ctx, *a, **k)
-
-    def _target_entry_for_call(self, *a, **k):
-        return read_evidence._target_entry_for_call(self.ctx, *a, **k)
-
-    def _il_argument_texts(self, *a, **k):
-        return read_evidence._il_argument_texts(self.ctx, *a, **k)
-
-    @staticmethod
-    def _safe_int(*a, **k):
-        return read_evidence._safe_int(*a, **k)
-
-    def _resolve_argument_value(self, *a, **k):
-        return read_evidence._resolve_argument_value(self.ctx, *a, **k)
-
-    def _call_arguments(self, *a, **k):
-        return read_evidence._call_arguments(self.ctx, *a, **k)
-
-    def _function_call_evidence(self, *a, **k):
-        return read_evidence._function_call_evidence(self.ctx, *a, **k)
-
-    def _function_thunk_summary(self, *a, **k):
-        return read_evidence._function_thunk_summary(self.ctx, *a, **k)
-
-    def _function_evidence(self, *a, **k):
-        return read_evidence._function_evidence(self.ctx, *a, **k)
-
-    def _pointer_table_for_view(self, *a, **k):
-        return read_evidence._pointer_table_for_view(self.ctx, *a, **k)
-
-    def _pointer_table(self, *a, **k):
-        return read_evidence._pointer_table(self.ctx, *a, **k)
-
-    def _call_descriptor_evidence(self, *a, **k):
-        return read_evidence._call_descriptor_evidence(self.ctx, *a, **k)
-
-    def _resolve_virtual_call(self, *a, **k):
-        return read_evidence._resolve_virtual_call(self.ctx, *a, **k)
-
-    def _hidden_surface(self, *a, **k):
-        return read_evidence._hidden_surface(self.ctx, *a, **k)
-
-    def _message_lens(self, *a, **k):
-        return read_evidence._message_lens(self.ctx, *a, **k)
-
-    def _class_list(self, *a, **k):
-        return read_class._class_list(self.ctx, *a, **k)
-
-    def _class_show(self, *a, **k):
-        return read_class._class_show(self.ctx, *a, **k)
-
     def _iter_il_instructions(self, *a, **k):
         return il_format._iter_il_instructions(*a, **k)
 
@@ -4936,9 +4819,6 @@ class BinaryNinjaBridge:
     def _strings(self, *a, **k):
         return read_misc._strings(self.ctx, *a, **k)
 
-    def _init_arrays(self, *a, **k):
-        return read_evidence._init_arrays(self.ctx, *a, **k)
-
     def _needed_libraries(self, *a, **k):
         return read_misc._needed_libraries(*a, **k)
 
@@ -4953,279 +4833,6 @@ class BinaryNinjaBridge:
 
     def _sections(self, *a, **k):
         return read_misc._sections(self.ctx, *a, **k)
-
-    def _go_functions(self, *a, **k):
-        return read_go._go_functions(self.ctx, *a, **k)
-
-    def _go_rename(self, selector, *, preview: bool = False):
-        """Apply recovered Go function names from `.gopclntab` (#217). Composes the
-        go_functions recovery with the batch-rename pipeline, renaming ONLY
-        auto-named (``sub_``/``nullsub_``) functions BN already has at the
-        pcln-derived address -- so a user's manual names are never clobbered and a
-        PIE/rebase mismatch (no BN function at the address) is skipped, not
-        mis-renamed.
-
-        This intentionally bypasses the generic mutation engine for the
-        homogeneous Go auto-name case. The generic path snapshots, diffs, and
-        verifies thousands of one-function mutations under one exclusive lock,
-        then `_go_rename` discards most of that heavy output. Direct chunked
-        renaming keeps the exact auto-name guard, verifies by readback, rolls
-        back preview/failure/cancel paths, and releases the target write lock
-        between chunks so same-instance reads can answer (#365).
-
-        The anti-wedge benefit is strongest at low read concurrency: a single
-        concurrent reader interleaves in the gap between chunks (~one chunk of
-        write latency, not the whole rename). Under heavy read fan-out the
-        writer-priority lock still convoys -- each chunk re-drains the readers
-        and re-blocks the next wave -- so a busy instance serializes rather than
-        truly parallelizing. It never wedges or corrupts: rename, reads, and a
-        client-timeout cancellation (full rollback) all complete.
-        """
-        with self._write_gate, mutation_engine._import_outcome(
-            self.ctx, selector, preview, exclusive=self._target_lock.write, direct=True
-        ) as finish:
-            with self._target_lock.read():
-                bv = self._resolve_view(selector)
-                # #952: this op bypasses the generic engine, so it must apply the
-                # engine's quick-view policy itself -- before the walk and before
-                # any write. A quick view defines a sliver of the pcln entries, and
-                # renaming that sliver reported a measured zero-candidate success
-                # over a target whose functions were simply never discovered.
-                mutation_engine.refuse_quick_view(
-                    bv,
-                    requested={"op": "go_rename", "preview": preview},
-                    why=("Go rename only renames functions analysis has defined, so "
-                         "it would skip almost every recovered pcln entry."),
-                )
-                recovered = read_go._go_functions(self.ctx, selector)
-                items = recovered.get("items") or []
-                candidates: list[dict[str, Any]] = []
-                skipped_user_named = 0
-                # #818 review: the DEFECT this closes was an envelope stating two
-                # different totals for one question. `go functions` counts `defined`
-                # by CONTAINMENT (#818), so on a view whose pcln addresses are
-                # interior PCs of some body it reports `defined_count: 1848` -- and
-                # this loop re-resolved with START-only `get_function_at`, matched
-                # nothing, and returned `go_renamed_candidates: 0` with no bucket
-                # accounting for the 1848. Every defined row now lands in exactly
-                # one of the four buckets below (candidate / user-named / already
-                # carries the Go name / no BN function STARTS there), so
-                # `defined_count` reconciles with the sum on the rename side.
-                #
-                # A containment-only row is DISCLOSED, never renamed: the recovered
-                # name belongs to the function that starts at the pcln entryoff, and
-                # the containing function starts somewhere else, so applying it
-                # would mislabel a body under a name that is not its own. That is
-                # also why the auto-name guard cannot rescue it -- the guard compares
-                # the current name against `sub_<addr>` for THIS address.
-                skipped_already_named = 0
-                skipped_interior_pc = 0
-                for it in items:
-                    if not it.get("defined"):
-                        continue
-                    try:
-                        addr = int(it["address"], 16)
-                    except (KeyError, ValueError, TypeError):
-                        continue
-                    # The walk guarantees a non-empty name for every item it emits
-                    # (an unnamed entry is counted as `skipped` there), which is
-                    # what keeps the four buckets a partition of `defined_count`.
-                    new_name = str(it.get("name") or "")
-                    if not new_name:
-                        continue
-                    fn, start_matched = read_go.resolve_pcln_function(bv, addr)
-                    if fn is None or not start_matched:
-                        skipped_interior_pc += 1
-                        continue
-                    current = str(getattr(fn, "name", "") or "")
-                    if current == new_name:
-                        skipped_already_named += 1
-                        continue
-                    if not _is_go_rename_auto_name(current, addr):
-                        skipped_user_named += 1
-                        continue
-                    candidates.append({
-                        "address": addr,
-                        "before_name": current,
-                        "new_name": new_name,
-                    })
-
-            if not candidates:
-                result = {"kind": "go_rename", "success": True, "committed": False,
-                          "preview": preview, "results": [],
-                          "go_renamed_candidates": 0, "skipped_user_named": skipped_user_named,
-                          "go_verified_count": 0, "go_committed_count": 0,
-                          "go_failed_count": 0,
-                          "defined_count": recovered.get("defined_count", 0)}
-                return finish(_disclose_go_rename_skips(
-                    result,
-                    skipped_already_named=skipped_already_named,
-                    skipped_interior_pc=skipped_interior_pc,
-                ))
-
-            return finish(self._apply_go_renames_chunked(
-                bv,
-                candidates,
-                preview=preview,
-                skipped_user_named=skipped_user_named,
-                skipped_already_named=skipped_already_named,
-                skipped_interior_pc=skipped_interior_pc,
-                defined_count=recovered.get("defined_count", 0),
-            ))
-
-    def _go_rename_failure_row(
-        self,
-        candidate: dict[str, Any],
-        status: str,
-        message: str,
-    ) -> dict[str, Any]:
-        return {
-            "op": "rename_symbol",
-            "address": hex(int(candidate["address"])),
-            "new_name": candidate.get("new_name"),
-            "status": status,
-            "message": message,
-        }
-
-    def _rollback_go_renames(self, bv, applied: list[dict[str, Any]]) -> bool:
-        ok = True
-        get_fn = getattr(bv, "get_function_at", None)
-        if not callable(get_fn):
-            return False
-        for start in range(len(applied), 0, -GO_RENAME_CHUNK_SIZE):
-            chunk = applied[max(0, start - GO_RENAME_CHUNK_SIZE):start]
-            with self._target_lock.write():
-                for candidate in reversed(chunk):
-                    addr = int(candidate["address"])
-                    fn = get_fn(addr)
-                    if fn is None:
-                        ok = False
-                        continue
-                    current = str(getattr(fn, "name", "") or "")
-                    if current != candidate["before_name"]:
-                        fn.name = candidate["before_name"]
-                        current = str(getattr(fn, "name", "") or "")
-                    if current != candidate["before_name"]:
-                        ok = False
-        return ok
-
-    def _go_rename_cancelled(self, bv, applied: list[dict[str, Any]]) -> None:
-        rolled_back = self._rollback_go_renames(bv, applied)
-        if applied and not rolled_back:
-            self.targets.mark_dirty(bv)
-        suffix = "" if rolled_back else " (rollback failed; the view may be partially renamed)"
-        raise RuntimeError(f"request cancelled during go rename{suffix}")
-
-    def _apply_go_renames_chunked(
-        self,
-        bv,
-        candidates: list[dict[str, Any]],
-        *,
-        preview: bool,
-        skipped_user_named: int,
-        defined_count: int,
-        skipped_already_named: int = 0,
-        skipped_interior_pc: int = 0,
-    ) -> dict[str, Any]:
-        get_fn = getattr(bv, "get_function_at", None)
-        if not callable(get_fn):
-            return _disclose_go_rename_skips(
-                {"kind": "go_rename", "success": False, "committed": False,
-                 "preview": preview, "rolled_back": True,
-                 "results": [{"op": "rename_symbol", "status": "unsupported",
-                              "message": "BinaryView does not support get_function_at"}],
-                 "go_renamed_candidates": len(candidates),
-                 "go_verified_count": 0, "go_failed_count": 1,
-                 "go_committed_count": 0,
-                 "skipped_user_named": skipped_user_named,
-                 "defined_count": defined_count},
-                skipped_already_named=skipped_already_named,
-                skipped_interior_pc=skipped_interior_pc,
-            )
-
-        applied: list[dict[str, Any]] = []
-        failed_rows: list[dict[str, Any]] = []
-        verified_count = 0
-        skipped_during_apply = 0
-
-        for start in range(0, len(candidates), GO_RENAME_CHUNK_SIZE):
-            if _request_cancelled():
-                self._go_rename_cancelled(bv, applied)
-            chunk = candidates[start:start + GO_RENAME_CHUNK_SIZE]
-            with self._target_lock.write():
-                for candidate in chunk:
-                    addr = int(candidate["address"])
-                    fn = get_fn(addr)
-                    if fn is None:
-                        failed_rows.append(self._go_rename_failure_row(
-                            candidate, "verification_failed", "Function missing before rename",
-                        ))
-                        break
-                    current = str(getattr(fn, "name", "") or "")
-                    if current == candidate["new_name"]:
-                        continue
-                    if current != candidate["before_name"]:
-                        if _is_go_rename_auto_name(current, addr):
-                            candidate = dict(candidate)
-                            candidate["before_name"] = current
-                        else:
-                            skipped_during_apply += 1
-                            continue
-                    applied.append(candidate)
-                    try:
-                        fn.name = candidate["new_name"]
-                    except Exception as exc:  # noqa: BLE001 - preserve all-or-nothing rename
-                        failed_rows.append(self._go_rename_failure_row(
-                            candidate, "verification_failed",
-                            f"Live rename failed: {_serialize_error(exc)}",
-                        ))
-                        break
-                    observed = str(getattr(fn, "name", "") or "")
-                    if observed != candidate["new_name"]:
-                        failed_rows.append(self._go_rename_failure_row(
-                            candidate, "verification_failed", "Live rename readback disagreed",
-                        ))
-                        break
-                    verified_count += 1
-            if failed_rows:
-                break
-
-        rolled_back = True
-        if preview or failed_rows:
-            rolled_back = self._rollback_go_renames(bv, applied)
-        committed = bool((not preview) and not failed_rows)
-        success = bool(not failed_rows and (not preview or rolled_back))
-        if (committed and verified_count) or (applied and not rolled_back):
-            self.targets.mark_dirty(bv)
-
-        skipped_total = skipped_user_named + skipped_during_apply
-        result = {
-            "kind": "go_rename",
-            "success": success,
-            "committed": committed,
-            "preview": preview,
-            "results": failed_rows,
-            "go_renamed_candidates": len(candidates),
-            "go_verified_count": verified_count,
-            "go_failed_count": len(failed_rows),
-            "go_committed_count": verified_count if committed else 0,
-            "skipped_user_named": skipped_total,
-            "defined_count": defined_count,
-            "chunk_size": GO_RENAME_CHUNK_SIZE,
-        }
-        if preview or failed_rows:
-            result["rolled_back"] = rolled_back
-        if skipped_during_apply:
-            result["skipped_changed_during_apply"] = skipped_during_apply
-        if failed_rows and not rolled_back:
-            result["message"] = "Rollback failed; the view may be partially renamed"
-        elif preview and not rolled_back:
-            result["message"] = "Preview rollback failed; the view may be partially renamed"
-        return _disclose_go_rename_skips(
-            result,
-            skipped_already_named=skipped_already_named,
-            skipped_interior_pc=skipped_interior_pc,
-        )
 
     def _ascii_render(self, *a, **k):
         return read_misc._ascii_render(*a, **k)
@@ -5261,204 +4868,6 @@ class BinaryNinjaBridge:
 
     def _list_comments(self, *a, **k):
         return create_comments._list_comments(self.ctx, *a, **k)
-
-    def _list_tag_types(self, *a, **k):
-        return read_tags._list_tag_types(self.ctx, *a, **k)
-
-    def _get_tags(self, *a, **k):
-        return read_tags._get_tags(self.ctx, *a, **k)
-
-    def _list_tags(self, *a, **k):
-        return read_tags._list_tags(self.ctx, *a, **k)
-
-    def _bundle_function(self, selector: str | None, identifier, out_path: str | None,
-                         *, include_annotations: bool = False):
-        bv = self._resolve_view(selector)
-        func = self._find_function(bv, identifier)
-        comments = self._comment_map(bv, func)
-        decompile = self._decompile_text(bv, func)
-        if not include_annotations:
-            # #752: the bundle renders its own text, so it must apply the same
-            # #740 redaction the `decompile` op applies by default -- otherwise
-            # this artifact ships annotation bodies in full while the
-            # identically-rendered `decompile` output strips them, and a reader
-            # who checked `decompile` would conclude the artifact is clean.
-            #
-            # The `comments` map below is deliberately NOT gated: a labelled
-            # annotation section is the bundle's documented payload, unlike
-            # bodies silently inlined into the code a reader is about to read.
-            # For the same reason the op's `annotation_summary` is not copied
-            # here -- `redacted: true` beside a populated `comments` map would
-            # be a false claim about the artifact.
-            decompile, _summary = read_decompile._redact_function_annotations(
-                self.ctx, bv, func, comments, decompile
-            )
-        bundle_warnings = self._render_warnings(decompile)
-        stub = self._analysis_stub_warning(func, decompile)
-        if stub:
-            bundle_warnings.append(stub)
-        bundle = {
-            "target": self._target_info(selector),
-            "function": {
-                "name": func.name,
-                "address": hex(func.start),
-                "raw_name": getattr(func, "raw_name", func.name),
-                "type": str(func.type),
-            },
-            "decompile": decompile,
-            "warnings": bundle_warnings,
-            "il": {
-                "hlil": self._function_text(bv, func, view="hlil"),
-                "mlil": self._function_text(bv, func, view="mlil"),
-            },
-            "disassembly": self._disasm_text(bv, func),
-            "locals": self._list_locals(func),
-            "comments": dict(sorted(comments.items())),
-            "xrefs": self._xrefs_to_address(bv, func.start),
-        }
-        artifact = _write_json_artifact(out_path, bundle)
-        return artifact or bundle
-
-    def _disclose_sample_sections(self, selector: str | None, sample) -> None:
-        """Tag an orient strings sample with the sections it was drawn from (#646),
-        in the order the sample lists them (preferred tier first, M-12), so a
-        useless sample is at least attributable. Names come from the SAME
-        section table the ranking used (`read_misc._string_tier_at`), so where
-        sections overlap this cannot name one the ranking did not; a row no
-        section claims (every row of a raw image) is left unnamed. Best-effort."""
-        if not isinstance(sample, dict):
-            return
-        try:
-            bv = self._resolve_view(selector)
-            ranges = read_misc._string_section_ranges(bv)
-            names: dict[str, None] = {}
-            for item in sample.get("items") or []:
-                addr = item.get("address")
-                if not isinstance(addr, str):
-                    continue
-                _tier, name = read_misc._string_tier_at(ranges, int(addr, 16))
-                if name != read_misc._STRING_NO_SECTION:
-                    names.setdefault(name, None)
-            sample["sample_sections"] = list(names)
-        except Exception:
-            return
-
-    def _orient_digest(self, selector: str | None, *, strings_limit: int = 20):
-        """One internally-consistent orientation/triage digest (#169 Layer 2):
-        target + analysis state, imports summary, a bounded strings sample,
-        function count, and sections -- composed under a single read lock so no
-        writer interleaves between the sub-reads (the guarantee a shell loop of
-        the same commands can't give). Surfaces ``analyzed`` up front and degrades
-        the strings sample honestly on a --quick view rather than erroring the
-        whole digest."""
-        target = self._target_info(selector)
-        analyzed = bool(target.get("analyzed", True))
-        imports_summary = read_misc._imports(self.ctx, selector, summary=True)
-        # Orient samples higher-signal strings (min-length 6) than `bn strings`
-        # (BN default ~4), so its `total` is smaller; surfaced as
-        # `strings_min_length` so the discrepancy is disclosed, not a mystery (#357).
-        strings_min_length = 6
-        if analyzed:
-            try:
-                # #646/M-12: an unfiltered `offset=0, limit=N` over an address-ordered
-                # scan is the HEAD of the address space, and on an ELF the lowest
-                # string addresses are the ELF header, `.interp` / `.dynsym` /
-                # `.dynstr` and then `.text` -- so the digest's highest-signal field
-                # deterministically carried the loader path, `__gmon_start__`, and on
-                # every AArch64 ELF twenty rows of instruction bytes that decode as
-                # printable ASCII. min_length=6 cannot help. Restrict the sample to
-                # sections that can hold DOMAIN literals, ranked `.rodata`-like first
-                # -- the `bn strings --section .rodata` follow-up every agent paid
-                # for by hand.
-                strings_sample = read_misc._strings(
-                    self.ctx, selector, query=None, offset=0,
-                    limit=strings_limit, min_length=strings_min_length,
-                    domain_sections_only=True,
-                )
-                if not (strings_sample.get("items") if isinstance(strings_sample, dict) else None):
-                    # Degrade, don't error: a view whose only strings ARE metadata
-                    # still gets a sample rather than a misleading empty one -- and
-                    # says so, so the reader does not take code bytes for literals.
-                    strings_sample = read_misc._strings(
-                        self.ctx, selector, query=None, offset=0,
-                        limit=strings_limit, min_length=strings_min_length,
-                    )
-                    if isinstance(strings_sample, dict):
-                        strings_sample["sample_fallback"] = (
-                            "no strings in data sections; sampled every section")
-                self._disclose_sample_sections(selector, strings_sample)
-            except RuntimeError as exc:
-                strings_sample = {"unavailable": str(exc)}
-        else:
-            strings_sample = {
-                "unavailable": "target loaded with --quick (no analysis); run "
-                               "`bn refresh` for strings"
-            }
-        func_count = read_listing._list_functions(self.ctx, selector, count_only=True)
-        sections = read_misc._sections(self.ctx, selector)
-        # #561: disclose annotations ALREADY present in the view. On a cached/shared
-        # BNDB, inherited comments/names bias analysis and let an agent over-credit
-        # itself; surface bounded counts + a provenance hint so the inherited baseline
-        # is visible up front instead of requiring a separate `bn comment list` pass.
-        # #793: the block is built by `read_listing._existing_annotations` -- the ONE
-        # builder, shared with `target info`, which is why the two surfaces can no
-        # longer disagree. `_target_info` (called at the top of this digest) has
-        # already built it, so reuse that rather than pay the function/symbol
-        # walk a second time; the fallback keeps the field a dict for a double that
-        # answers `_target_info` without the key.
-        #
-        # #883 item 2: reuse it by TAKING it, not by leaving a second copy in
-        # place. `_target_info` publishes the block at its own top level and the
-        # digest republished the byte-identical dict again under `target` --
-        # 2629 + 2629 of an 11399-byte payload (46%) on the view this was
-        # measured on, and the same shape at 63% on a denser one. Built once
-        # (#793) and now emitted once: at the digest's top level, which is where
-        # trunk carried it, where `_render_orient_text` reads it, and where the
-        # bn-kernel `assert_unannotated` contract looks for it. Nothing reads the
-        # nested path; `target info` still publishes it, because there the block
-        # is that op's own answer rather than this digest's.
-        filename = str(target.get("filename", "") or "")
-        existing_annotations = target.pop("existing_annotations", None)
-        if not isinstance(existing_annotations, dict):
-            # A `_target_info` answered without the block (a double, or a bridge
-            # predating #793): build it here through the same builder, resolving
-            # the view through this bridge's own shim -- the path the digest has
-            # always used, and the one the unit doubles patch -- then degrade to
-            # the marker exactly as before if even that fails.
-            try:
-                bv = self._resolve_view(selector)
-                existing_annotations = read_listing._existing_annotations(
-                    self.ctx, bv, filename=filename,
-                    source_verified=_source_verdict(bv),
-                )
-            except Exception as exc:
-                existing_annotations = read_listing._annotations_unavailable(
-                    exc, filename=filename
-                )
-        digest = {
-            "kind": "orient_digest",
-            "target": target,
-            "analyzed": analyzed,
-            "analysis_state": target.get("analysis_state"),
-            "imports_summary": imports_summary,
-            "strings_sample": strings_sample,
-            "strings_min_length": strings_min_length,
-            "function_count": func_count.get("total", func_count.get("count")),
-            "sections": sections,
-            "existing_annotations": existing_annotations,
-        }
-        # #757: `function_count` above is the LISTING's post-collapse total, so
-        # the two keys that explain it have to travel with it. Taking the number
-        # and leaving them behind is what made this card show a silently reduced
-        # count -- the same JSON-only shape the disclosure exists to remove, on
-        # the other command an agent runs on first contact. Copied at the digest's
-        # own level (the nested `target` block carries its own pair for the view,
-        # which this count is not taken from), and only when published.
-        return read_listing._disclose_collapsed_starts(
-            digest,
-            func_count.get("duplicate_starts_collapsed", 0),
-            func_count.get("duplicate_starts_unresolved", 0),
-        )
 
     def _normalize_py_result(self, *a, **k):
         return create_comments._normalize_py_result(self.ctx, *a, **k)
@@ -5562,18 +4971,6 @@ class BinaryNinjaBridge:
     def _verify_declared_types(self, *a, **k):
         return mutation_engine._verify_declared_types(self.ctx, *a, **k)
 
-    def _verify_tag_add(self, *a, **k):
-        return mutation_engine._verify_tag_add(self.ctx, *a, **k)
-
-    def _verify_tag_remove(self, *a, **k):
-        return mutation_engine._verify_tag_remove(self.ctx, *a, **k)
-
-    def _verify_tag_type_create(self, *a, **k):
-        return mutation_engine._verify_tag_type_create(self.ctx, *a, **k)
-
-    def _verify_tag_type_remove(self, *a, **k):
-        return mutation_engine._verify_tag_type_remove(self.ctx, *a, **k)
-
     def _apply_operation(self, *a, **k):
         return mutation_engine._apply_operation(self.ctx, *a, **k)
 
@@ -5592,14 +4989,13 @@ class BinaryNinjaBridge:
     def _run_local_restores(self, *a, **k):
         return mutation_engine._run_local_restores(self.ctx, *a, **k)
 
-    def _mutation(self, *a, gate_held: bool = False, **k):
+    def _mutation(self, *a, **k):
         # #628: mutation ops are @op lock="none" -- they reanalyze inside their
         # own body, so holding the exclusive target lock for the whole op starved
         # every concurrent read for the length of update_analysis_and_wait(). Lock
-        # split instead (mirroring load_binary #99 / refresh #321 / go_rename
-        # #365):
+        # split instead (mirroring load_binary #99 / refresh #321):
         #   * this write GATE serializes writers for the WHOLE call, so no second
-        #     writer (mutation, py_exec, close, save, refresh, go_rename) can
+        #     writer (mutation, py_exec, close, save, refresh) can
         #     interleave with this one;
         #   * the exclusive TARGET lock is threaded into the engine, which holds it
         #     only around the phases that mutate or snapshot BN state (resolve,
@@ -5608,10 +5004,7 @@ class BinaryNinjaBridge:
         #     alone so concurrent reads stay live.
         # Revert/settle stays exclusive on purpose: a reader must never observe a
         # half-reverted view. The #479 quick-load refusal is unchanged.
-        # `gate_held`: the caller already holds the write gate (which is not
-        # reentrant) because it planned the batch under it -- `class apply-types`
-        # reads the class card and applies the ops it built as one writer.
-        with contextlib.nullcontext() if gate_held else self._write_gate:
+        with self._write_gate:
             try:
                 result = mutation_engine._mutation(
                     self.ctx, *a, exclusive=self._target_lock.write, **k
@@ -5695,20 +5088,6 @@ class BinaryNinjaBridge:
                     pass
             return result
 
-    def _class_apply_types(self, selector, name: str, *, preview: bool = False):
-        """#993 item 3: plan the class's typing ops (read_class's card, under the
-        read lock) and apply them as ONE mutation, holding the write gate across
-        both so no other writer can change the class between plan and apply."""
-        with self._write_gate, mutation_engine._import_outcome(
-            self.ctx, selector, preview, exclusive=self._target_lock.write, direct=True
-        ) as finish:
-            with self._target_lock.read():
-                operations, plan = mutation_engine._class_apply_types_plan(self.ctx, selector, name)
-            if not operations:
-                return finish(mutation_engine._class_apply_types_noop(plan, preview=preview))
-            result = self._mutation(selector, preview, operations, gate_held=True)
-            return mutation_engine._with_class_apply_types_plan(finish(result), plan)
-
     def _op_rename_symbol(self, *a, **k):
         return mutation_engine._op_rename_symbol(self.ctx, *a, **k)
 
@@ -5753,18 +5132,6 @@ class BinaryNinjaBridge:
 
     def _op_types_declare(self, *a, **k):
         return mutation_engine._op_types_declare(self.ctx, *a, **k)
-
-    def _op_tag_add(self, *a, **k):
-        return mutation_engine._op_tag_add(self.ctx, *a, **k)
-
-    def _op_tag_remove(self, *a, **k):
-        return mutation_engine._op_tag_remove(self.ctx, *a, **k)
-
-    def _op_tag_type_create(self, *a, **k):
-        return mutation_engine._op_tag_type_create(self.ctx, *a, **k)
-
-    def _op_tag_type_remove(self, *a, **k):
-        return mutation_engine._op_tag_type_remove(self.ctx, *a, **k)
 
 _bridge: BinaryNinjaBridge | None = None
 # Mutable view-tracking globals now live in bridge_state.py so read-op modules
@@ -6224,44 +5591,6 @@ def _bind_structured_il(bridge, params, target):
     )
 
 
-@op("class_list", lock="read")
-def _bind_class_list(bridge, params, target):
-    prefixes = params.get("vendor_prefixes") or []
-    if not isinstance(prefixes, list) or not all(isinstance(p, str) for p in prefixes):
-        raise ValueError("class_list: vendor_prefixes must be a list of namespace names")
-    budget = params.get("vtable_budget")
-    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, (int, float))):
-        raise ValueError("class_list: vtable_budget must be a number of seconds")
-    return bridge._class_list(
-        target,
-        query=params.get("query"),
-        include_all=_validate_bool(params.get("include_all"), label="include_all", default=False),
-        no_stl=_validate_bool(params.get("no_stl"), label="no_stl", default=False),
-        no_vendor=_validate_bool(params.get("no_vendor"), label="no_vendor", default=False),
-        vendor_prefixes=prefixes,
-        local_only=_validate_bool(params.get("local_only"), label="local_only", default=False),
-        vtable_budget=budget,
-        offset=int(params.get("offset", 0)),
-        limit=int(params["limit"]) if params.get("limit") is not None else None,
-        count_only=_validate_bool(params.get("count_only"), label="count_only", default=False),
-    )
-
-
-@op("class_show", lock="read")
-def _bind_class_show(bridge, params, target):
-    return bridge._class_show(target, str(params["name"]))
-
-
-# lock="none": it takes the write gate itself and the read lock only while it
-# plans, then applies through the ordinary mutation engine (#993 item 3).
-@op("class_apply_types", lock="none")
-def _bind_class_apply_types(bridge, params, target):
-    return bridge._class_apply_types(
-        target, str(params["name"]),
-        preview=_validate_bool(params.get("preview"), label="preview", default=False),
-    )
-
-
 @op("defuse", lock="read")
 def _bind_defuse(bridge, params, target):
     return bridge._defuse(target, params["identifier"], str(params["var"]))
@@ -6323,48 +5652,6 @@ def _bind_disasm(bridge, params, target):
     )
 
 
-@op("function_evidence", lock="read")
-def _bind_function_evidence(bridge, params, target):
-    aw = params.get("address_window")
-    window = None
-    if aw is not None:
-        # "A:B" -> (int, int); accept hex or decimal, half-open [A, B).
-        parts = str(aw).split(":", 1)
-        if len(parts) != 2:
-            raise OperationFailure("invalid_request",
-                                   f"--address-window must be A:B, got {aw!r}")
-        window = (_parse_address(parts[0]), _parse_address(parts[1]))
-        if window[1] <= window[0]:
-            raise OperationFailure("invalid_request",
-                                   f"--address-window end must exceed start: {aw!r}")
-    callees = _validate_callee_selectors(params.get("callee"), label="callee")
-    exclude_callees = _validate_callee_selectors(params.get("exclude_callee"),
-                                                 label="exclude_callee")
-    return bridge._function_evidence(
-        target,
-        params["identifier"],
-        context=int(params.get("context", 2)),
-        offset=int(params.get("offset", 0)),
-        limit=int(params["limit"]) if params.get("limit") is not None else None,
-        address_window=window,
-        callees=callees,
-        exclude_callees=exclude_callees,
-    )
-
-
-def _validate_callee_selectors(value, *, label: str) -> list[str] | None:
-    """#1037: `evidence function --callee/--exclude-callee`: absent or null means
-    no filter; otherwise a list of non-empty selector strings."""
-    if value is None:
-        return None
-    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
-        raise OperationFailure(
-            "invalid_request",
-            f"{label} must be a list of non-empty function names or addresses, got {value!r}",
-        )
-    return list(value)
-
-
 @op("xrefs", lock="read")
 def _bind_xrefs(bridge, params, target):
     return bridge._xrefs(
@@ -6390,72 +5677,6 @@ def _bind_field_xrefs(bridge, params, target):
         str(params["field"]),
         offset=int(params.get("offset", 0)),
         limit=int(params["limit"]) if params.get("limit") is not None else None,
-    )
-
-
-@op("pointer_table", lock="read")
-def _bind_pointer_table(bridge, params, target):
-    return bridge._pointer_table(
-        target,
-        params["address"],
-        entries=int(params.get("entries", 16)),
-        stride=params.get("stride"),
-        width=params.get("width"),
-        decode=params.get("decode", "absolute"),
-        base=params.get("base"),
-        record_size=params.get("record_size"),
-        ptr_fields=params.get("ptr_fields"),
-        fields=params.get("fields"),
-    )
-
-
-@op("call_descriptors", lock="read")
-def _bind_call_descriptors(bridge, params, target):
-    return bridge._call_descriptor_evidence(
-        target,
-        params["identifier"],
-        arg_index=int(params.get("arg_index", 0)),
-        field_specs=params.get("fields"),
-    )
-
-
-@op("resolve_virtual_call", lock="read")
-def _bind_resolve_virtual_call(bridge, params, target):
-    return bridge._resolve_virtual_call(
-        target,
-        params["at"],
-        providers=params.get("providers"),
-    )
-
-
-@op("hidden_surface", lock="read")
-def _bind_hidden_surface(bridge, params, target):
-    return bridge._hidden_surface(
-        target,
-        table_min_run=int(params.get("table_min_run", 3)),
-        max_tables=int(params.get("max_tables", 64)),
-        max_candidates=int(params.get("max_candidates", 128)),
-        max_scan_bytes=int(params.get("max_scan_bytes", 16_000_000)),
-        hide_vtables=_validate_bool(params.get("hide_vtables"), label="hide_vtables",
-                                    default=False),
-    )
-
-
-@op("message_lens", lock="read")
-def _bind_message_lens(bridge, params, target):
-    return bridge._message_lens(
-        target,
-        str(params["query"]),
-        limit=int(params.get("limit", 20)),
-        table_entries=int(params.get("table_entries", 6)),
-    )
-
-
-@op("init_arrays", lock="read")
-def _bind_init_arrays(bridge, params, target):
-    return bridge._init_arrays(
-        target,
-        limit=int(params.get("limit", 64)),
     )
 
 
@@ -6541,40 +5762,21 @@ def _bind_sections(bridge, params, target):
     )
 
 
-@op("go_functions", lock="read")
-def _bind_go_functions(bridge, params, target):
-    return bridge._go_functions(
-        target,
-        offset=int(params.get("offset", 0)),
-        limit=int(params["limit"]) if params.get("limit") is not None else None,
-        count_only=_validate_bool(params.get("count_only"), label="count_only", default=False),
-        summary=_validate_bool(params.get("summary"), label="summary", default=False),
-    )
-
-
-@op("go_rename", lock="none", destructive=True)
-def _bind_go_rename(bridge, params, target):
-    return bridge._go_rename(
-        target,
-        preview=_validate_bool(params.get("preview"), label="preview", default=False),
-    )
-
-
 @op("read", lock="read")
 def _bind_read(bridge, params, target):
     return bridge._read(target, params["address"], int(params["length"]))
 
 
 # #628: function_create and every single-mutation binder below (rename/proto/
-# comment/local/struct/type/tag, plus batch_apply) reanalyze inside their own
+# comment/local/struct/type) reanalyze inside their own
 # body -- bridge._function_create / bridge._mutation call
 # bv.update_analysis_and_wait() -- so they are lock="none" and self-manage
 # locking (see BinaryNinjaBridge._mutation): the write gate serializes writers
 # for the WHOLE op, while the exclusive target lock covers only the
 # BN-mutating/snapshotting phases. Holding the exclusive lock through that
 # reanalysis starved every concurrent read (doctor / target info / function
-# list) for minutes on a large target -- the same residual pattern #99 (load),
-# #321 (refresh) and #365 (go_rename) already fixed. The true short writers
+# list) for minutes on a large target -- the same residual pattern #99 (load)
+# and #321 (refresh) already fixed. The true short writers
 # (py_exec, close_binary, save_database) stay lock="write".
 @op("function_create", lock="none")
 def _bind_function_create(bridge, params, target):
@@ -6591,28 +5793,6 @@ def _bind_function_delete(bridge, params, target):
     return bridge._mutation(
         target, _validate_bool(params.get("preview"), label="preview", default=False),
         [{"op": "function_delete", "address": params["address"]}],
-    )
-
-
-@op("bundle_function", lock="read")
-def _bind_bundle_function(bridge, params, target):
-    return bridge._bundle_function(
-        target,
-        params["identifier"],
-        params.get("out_path"),
-        include_annotations=_validate_bool(
-            params.get("include_annotations"),
-            label="include_annotations",
-            default=False,
-        ),
-    )
-
-
-@op("orient_digest", lock="read")
-def _bind_orient_digest(bridge, params, target):
-    return bridge._orient_digest(
-        target,
-        strings_limit=int(params["strings_limit"]) if params.get("strings_limit") is not None else 20,
     )
 
 
@@ -6640,8 +5820,7 @@ def _bind_py_exec_untargeted(bridge, params, target):
 # `{**params, "op": "<the_op>"}` -- the literal op is spread LAST so a
 # caller-supplied `params["op"]` can never override the endpoint's own
 # operation (e.g. a `set_comment` request with `params={"op":"delete_comment"}`
-# must still run set_comment). Only `batch_apply` legitimately trusts
-# manifest-supplied ops; these fixed-op endpoints must not.
+# must still run set_comment).
 @op("rename_symbol", lock="none")
 def _bind_rename_symbol(bridge, params, target):
     return bridge._mutation(target, _validate_bool(params.get("preview"), label="preview", default=False), [{**params, "op": "rename_symbol"}])
@@ -6666,50 +5845,6 @@ def _bind_list_comments(bridge, params, target):
         limit=int(params["limit"]) if params.get("limit") is not None else None,
         scope=params.get("scope") or "all",
     )
-
-
-@op("list_tag_types", lock="read")
-def _bind_list_tag_types(bridge, params, target):
-    return bridge._list_tag_types(target)
-
-
-@op("get_tags", lock="read")
-def _bind_get_tags(bridge, params, target):
-    return bridge._get_tags(target, params.get("address"), params.get("function"))
-
-
-@op("list_tags", lock="read")
-def _bind_list_tags(bridge, params, target):
-    return bridge._list_tags(
-        target,
-        function=params.get("function"),
-        address=params.get("address"),
-        type=params.get("type"),
-        data_only=bool(params.get("data_only")),
-        query=params.get("query"),
-        offset=int(params.get("offset", 0)),
-        limit=int(params["limit"]) if params.get("limit") is not None else None,
-    )
-
-
-@op("tag_add", lock="none")
-def _bind_tag_add(bridge, params, target):
-    return bridge._mutation(target, _validate_bool(params.get("preview"), label="preview", default=False), [{**params, "op": "tag_add"}])
-
-
-@op("tag_remove", lock="none")
-def _bind_tag_remove(bridge, params, target):
-    return bridge._mutation(target, _validate_bool(params.get("preview"), label="preview", default=False), [{**params, "op": "tag_remove"}])
-
-
-@op("tag_type_create", lock="none")
-def _bind_tag_type_create(bridge, params, target):
-    return bridge._mutation(target, _validate_bool(params.get("preview"), label="preview", default=False), [{**params, "op": "tag_type_create"}])
-
-
-@op("tag_type_remove", lock="none")
-def _bind_tag_type_remove(bridge, params, target):
-    return bridge._mutation(target, _validate_bool(params.get("preview"), label="preview", default=False), [{**params, "op": "tag_type_remove"}])
 
 
 @op("set_comment", lock="none")
@@ -6762,38 +5897,6 @@ def _bind_struct_field_delete(bridge, params, target):
 @op("types_declare", lock="none")
 def _bind_types_declare(bridge, params, target):
     return bridge._mutation(target, _validate_bool(params.get("preview"), label="preview", default=False), [{**params, "op": "types_declare"}])
-
-
-def _batch_apply_selector(params: dict[str, Any], target: str | None) -> Any:
-    """The selector `batch_apply` resolves: the manifest's, else the request's.
-
-    Keep None as None so the single-open-target default still applies;
-    str(None) would become the bogus selector "None". Presence, not
-    truthiness (#690 r4): an explicit-but-empty manifest target must error,
-    never collapse into the focused-tab convenience. Read by the binder AND
-    by the destructive gate in dispatch(), which is the point -- two readers
-    of this precedence disagreed (#736 review, P1).
-    """
-    manifest_target = params.get("target")
-    return manifest_target if manifest_target is not None else target
-
-
-@op("batch_apply", lock="none", destructive=True, selector=_batch_apply_selector)
-def _bind_batch_apply(bridge, params, target):
-    manifest = dict(params)
-    preview = _validate_bool(manifest.get("preview"), label="preview", default=False)
-    chosen = _batch_apply_selector(manifest, target)
-    if chosen is not None:
-        if not isinstance(chosen, str):
-            raise ValueError("batch_apply: target must be a string selector")
-        if not chosen.strip():
-            raise ValueError(
-                "batch_apply: target is empty; set a selector from "
-                "list_targets or drop the key to use the single open target"
-            )
-    target = chosen
-    operations = list(manifest.get("ops") or [])
-    return bridge._mutation(target, preview, operations)
 
 
 # Derived from the op registry -- single source of truth, replacing the former
