@@ -492,12 +492,12 @@ def _discloses(fn: Callable[..., str] | None = None, *,
     declared keys means there is no key list to drift from the code (#619).
 
     ``prefix=True`` marks a renderer whose output is concatenated AHEAD of
-    another render -- the CLI builds `disasm` as note + steer + body -- so its
+    another render -- the CLI builds `disasm` as note + body -- so its
     note must END with a newline or it glues onto the next renderer's first
     line. Such a renderer being no boundary at all is the worse failure, and it
-    was live: ``_resolution_note`` and ``_disasm_linear_steer_note`` read
-    through the choke point, but every CLI caller invokes them BARE, so the skew
-    they recorded landed in the default (absent) recorder and was dropped -- the
+    was live: ``_resolution_note`` read through the choke point, but every CLI
+    caller invokes it BARE, so the skew it recorded landed in the default
+    (absent) recorder and was dropped -- the
     containing-function note this module calls load-bearing vanished in silence
     on six text subcommands (#619)."""
     def decorate(inner: Callable[..., str]) -> Callable[..., str]:
@@ -789,9 +789,11 @@ def _resolution_note(value: Any) -> str:
             f"// bn: decimal input resolved to {requested}, the exact start of "
             f"{name}\n"
         )
+    from_address = _text_value(value, "from_address")
+    shown = f"listing from {from_address}" if from_address else "showing the containing function"
     return (
         f"// bn: {requested}{spelling} is inside {name} "
-        f"@ {address} ({resolved_from.get('offset')}); showing the containing function\n"
+        f"@ {address} ({resolved_from.get('offset')}); {shown}\n"
     )
 
 
@@ -807,34 +809,6 @@ def _is_exact_start(resolved_from: dict[str, Any]) -> bool:
         return int(offset.replace("+", "").replace("-", "") or "1", 16) == 0
     except ValueError:
         return False
-
-
-# A BOUNDARY for the same reason as `_resolution_note`: `disasm` builds its text
-# as note + steer + body, and nothing wraps the steer (#619).
-@_discloses(prefix=True)
-def _disasm_linear_steer_note(value: Any, *, sliced: bool) -> str:
-    """A disasm-only note when a mid-function address was sliced (#371.3).
-
-    `disasm <mid-addr> --count N` (or `--lines`) slices from the function
-    PROLOGUE, not the requested address, so an agent inspecting a call site via
-    an xref address silently gets the prologue. Point at `--linear`, which
-    decodes N instructions from the exact address regardless of function
-    membership. Fires only when a slice is active AND the address resolved
-    mid-function -- an exact start or a whole-function dump has no trap. A
-    bare-decimal EXACT start also carries `resolved_from` (offset +0x0) purely to
-    disclose the spelling, and there the slice already begins at the requested
-    address, so the steer would be false advice.
-    """
-    if not sliced or not isinstance(value, dict):
-        return ""
-    resolved_from = _field_dict(value, "resolved_from")
-    if not resolved_from or _is_exact_start(resolved_from):
-        return ""
-    addr = resolved_from.get("requested_address", "?")
-    return (
-        f"// bn: --count/--lines slices from the function start, not {addr}; "
-        f"to disassemble from {addr} itself use `disasm {addr} --linear N`\n"
-    )
 
 
 @_discloses

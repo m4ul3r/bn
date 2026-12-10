@@ -10,7 +10,6 @@ from ..formatters import (
     disclosure_boundary,
     _render_cfg_text,
     _render_callsites_text,
-    _disasm_linear_steer_note,
     _render_disasm_linear_text,
     _render_field_xrefs_text,
     _render_function_count_text,
@@ -642,9 +641,11 @@ def _render_disasm_text(value: Any) -> str:
     return f"// lines {start}-{end} of {total}\n{text}"
 
 
-@command("disasm", help="Disassemble a function (slice with --lines or --count)", target=True,
+@command("disasm", help="Disassemble a function, or from an address inside one (slice with --lines or --count)",
+         target=True,
          args=[
-             arg("identifier", help="Function name or entry address (hex 0x.. or decimal)"),
+             arg("identifier", help="Function name or address (hex 0x.. or decimal); an address inside "
+                                    "a function starts the listing at the instruction containing it"),
              # #382: BN defaults a whole ARM binary to one mode (often thumb2), so
              # --linear at an ARM-mode region decodes as Thumb (or vice versa).
              # Force the decode mode for --linear; the address's own function arch
@@ -659,16 +660,17 @@ def _render_disasm_text(value: Any) -> str:
                       "recovered instruction boundary, snap to the nearest valid start "
                       "at/below it (default: warn only)"),
          ],
-         # --lines and --count are two spellings of the same row slice:
-         # --count N selects the first N function-listing rows (#291.2).
+         # --lines and --count are two spellings of the same row slice, counted
+         # from the requested address (or the function start) (#291.2).
          # Mutually exclusive -- combining a window and a count is ambiguous.
          mutex_groups=[
              mutex(False,
                    arg("--lines", type=_parse_line_range, default=None, metavar="START:END",
-                       help="Show only lines START through END (1-indexed, inclusive)"),
+                       help="Show only rows START through END (1-indexed, inclusive, counted "
+                            "from the requested address)"),
                    arg("--count", "--limit", type=_positive_int, default=None, metavar="N",
                        dest="count",
-                       help="Show only the first N function-listing rows "
+                       help="Show only the first N rows from the requested address "
                             "(--limit is an accepted alias)"),
                    # --linear is a different MODE, not a slice of a function: it
                    # linearly disassembles N units from any mapped address,
@@ -718,15 +720,12 @@ def _disasm(args: argparse.Namespace) -> int:
                 "strict_range": count is None,
             }
         )
-    sliced = lines_range is not None
     return _call(
         args,
         "disasm",
         params,
         require_target=True,
-        text_renderer=lambda value: _resolution_note(value)
-        + _disasm_linear_steer_note(value, sliced=sliced)
-        + _render_disasm_text(value),
+        text_renderer=lambda value: _resolution_note(value) + _render_disasm_text(value),
         stem="disasm",
     )
 

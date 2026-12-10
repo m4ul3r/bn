@@ -2560,6 +2560,23 @@ def _cfg(ctx, selector: str | None, identifier, *, view: str = "asm"):
     return result
 
 
+def _listing_index_at(lines: list[str], identifier, func) -> int:
+    """Row of the instruction containing an interior address in a sorted
+    `addr  bytes  text` listing; 0 for a name or the function's own start."""
+    try:
+        addr = _parse_address(identifier)
+    except ValueError:
+        return 0
+    if addr is None or int(addr) == int(func.start):
+        return 0
+    index = 0
+    for i, line in enumerate(lines):
+        if int(line.split(None, 1)[0], 16) > addr:
+            break
+        index = i
+    return index
+
+
 def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
             snap_to_instruction=False, line_start=None, line_end=None,
             strict_range=False):
@@ -2589,8 +2606,12 @@ def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
     full_text = il_format._disasm_text(bv, func)
     all_lines = full_text.splitlines()
     total_lines = len(all_lines)
-    returned_text = full_text
-    selected_range = None
+    # An address inside the function means "start here": the listing begins at
+    # the instruction containing it, and --lines/--count count from there.
+    first = _listing_index_at(all_lines, identifier, func)
+    window = all_lines[first:]
+    returned_text = "\n".join(window)
+    selected_range = {"start": first + 1, "end": total_lines} if first else None
     if line_start is not None or line_end is not None:
         try:
             start = int(line_start)
@@ -2604,16 +2625,17 @@ def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
                 "invalid_range",
                 f"disasm lines must satisfy 1 <= START <= END, got {start}:{end}",
             )
-        if start > total_lines or (strict_range and end > total_lines):
+        if start > len(window) or (strict_range and end > len(window)):
+            where = f"rows from {window[0].split(None, 1)[0]}" if first else "listing"
             raise OperationFailure(
                 "invalid_range",
                 f"disasm line range {start}:{end} is outside the "
-                f"1:{total_lines} listing; these are 1-indexed line numbers, "
+                f"1:{len(window)} {where}; these are 1-indexed line numbers, "
                 "not addresses",
             )
-        end = min(end, total_lines)
-        returned_text = "\n".join(all_lines[start - 1:end])
-        selected_range = {"start": start, "end": end}
+        end = min(end, len(window))
+        returned_text = "\n".join(window[start - 1:end])
+        selected_range = {"start": first + start, "end": first + end}
 
     result = {
         "function": {"name": func.name, "address": hex(func.start)},
@@ -2622,6 +2644,8 @@ def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
         "returned_lines": len(returned_text.splitlines()) if returned_text else 0,
         "line_range": selected_range,
     }
+    if first:
+        result["from_address"] = window[0].split(None, 1)[0]
     # #966: a listing that stops where BN split the body read as a function that
     # simply ended. Say where execution actually continues -- and from WHICH
     # instruction: the block that runs into the other entry is often mid-listing

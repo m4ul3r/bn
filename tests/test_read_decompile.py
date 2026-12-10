@@ -272,6 +272,34 @@ def test_function_disasm_thumb_it_physical_rows_and_slice_741(monkeypatch):
     assert sliced["returned_lines"] == 2
 
 
+def test_disasm_at_an_interior_address_lists_from_that_instruction(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, function, rows = _thumb_it_disasm_bv_741()
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    whole = instance._disasm(None, "0x1006")
+    assert [line.split()[0] for line in whole["text"].splitlines()] == ["0x1006", "0x1008"]
+    assert whole["from_address"] == "0x1006"
+    assert whole["line_range"] == {"start": 3, "end": 4}
+    assert whole["total_lines"] == 4
+
+    # Mid-instruction: starts at the instruction containing the address, and
+    # --count/--lines count from there.
+    counted = instance._disasm(None, "0x1004", line_start=1, line_end=2)
+    assert [line.split()[0] for line in counted["text"].splitlines()] == ["0x1002", "0x1006"]
+    assert counted["from_address"] == "0x1002"
+    assert counted["line_range"] == {"start": 2, "end": 3}
+
+    with pytest.raises(bridge.OperationFailure, match="1:2 rows from 0x1006"):
+        instance._disasm(None, "0x1006", line_start=1, line_end=3, strict_range=True)
+
+    # The function's own start still means the whole function.
+    start = instance._disasm(None, "0x1000", line_start=1, line_end=1)
+    assert "from_address" not in start
+    assert start["line_range"] == {"start": 1, "end": 1}
+
+
 def test_structured_disasm_thumb_it_keeps_predicated_rows_741(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     bv, function, rows = _thumb_it_disasm_bv_741()

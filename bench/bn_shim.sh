@@ -19,7 +19,9 @@ if [ "$n" -ge "$(cat "$D/budget")" ]; then
   echo "bn: call budget exhausted for this task; write your report now with what you have." >&2
   exit 2
 fi
-case " $(cat "$D/block") " in
-  *" $cmd "*) echo "bn: '$cmd' is not available in this build." >&2; exit 2 ;;
-esac
+if [ -n "$cmd" ]; then
+  case " $(cat "$D/block") " in
+    *" $cmd "*) echo "bn: '$cmd' is not available in this build." >&2; exit 2 ;;
+  esac
+fi
 exec "$(cat "$D/real_bn")" "$@"
