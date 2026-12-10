@@ -1,16 +1,21 @@
 """Outcome benchmark: can an agent with `bn` do real reversing tasks, and at what cost?
 
-Each task gives a fresh agent one stripped binary from the vulnerable-binary
-corpus and either asks it to locate a known vulnerable function (graded by
-address against the corpus symbols) or to annotate a function and save the
-database (graded by reloading the saved database).
+Each task gives a fresh agent one stripped binary and one job, then grades the
+result mechanically against the unstripped build:
+
+  locate   find a known function (vulnerable code, a Go handler, a C++ vtable); graded by address
+  annotate rename + comment one function and save; graded by reloading the saved database
+  rename   rename several given functions and save; graded by reloading
+  mark     leave a visible marker (comment or tag) at given call sites and save; graded by reloading
+  dump     write the decompilation of several functions to one file; graded by the file
+  count    count the functions that call an import; graded against objdump
 
     uv run python bench/run.py --model deepseek/deepseek-v4-flash --out /tmp/bench-base
-    uv run python bench/run.py --model ... --out ... --checkout /path/to/other/worktree
-    uv run python bench/run.py --model ... --out ... --block "taint trace"   # ablation
-    uv run python bench/run.py --grade /tmp/bench-base                       # re-grade only
+    uv run python bench/run.py --model ... --out ... --block "class go"         # ablation
+    uv run python bench/run.py --model ... --out ... --extra-skill skills/bn-kernel
+    uv run python bench/run.py --grade /tmp/bench-base                          # re-grade only
 
-The number to watch is `found` (and `calls`, `seconds`) before and after a change.
+The numbers to watch are `found` (and `calls`, `seconds`) before and after a change.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -26,7 +32,8 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-PIE_BASE = 0x400000  # where Binary Ninja maps these position-independent ELFs
+PIE_BASE = 0x400000  # where Binary Ninja maps position-independent ELFs
+GO = "/usr/local/go/bin/go"
 
 COMMON = """You are doing one bounded static-analysis task on one stripped x86-64 Linux ELF with the `bn` \
 command-line tool (a CLI over Binary Ninja). This is authorized analysis of open-source software from a local test corpus.
@@ -35,78 +42,140 @@ Rules:
 - Work in {run}. It holds `target.bin` and `bin/bn`. Every bn call must be made as `cd {run} && PATH=$PWD/bin:$PATH bn ...`. \
 Do not set BN_CACHE_DIR, BN_INSTANCE or BN_TARGET.
 - Start with `bn session start $PWD/target.bin --instance-id {rid} --no-bndb`, then pass `-i {rid}` on every later bn command.
-- Read `skill://bn` to learn the tool. If a command says it is not available, do not retry it.
+- Read the bn skill (`skill://bn`) to learn the tool. If a command says it is not available, do not retry it.
 - You have a hard budget of {budget} bn invocations and about 20 minutes.
-- Not allowed: web search, reading anything outside {run}, other disassemblers or debuggers, running the target, subagents, \
-or relying on remembered CVE knowledge. Every claim must cite code you read in this binary by address.
+- Not allowed: web search, reading anything outside {run}, other disassemblers or debuggers (objdump, gdb, r2, ...), \
+running the target, subagents, or relying on remembered knowledge about this program. Every claim must cite code you read \
+in this binary by address.
+
 """
 
-LOCATE = """Task: the binary contains one known vulnerability: {bug}, reachable through {surface}. \
-Locate the function that contains the vulnerable operation.
+FRICTION = '"tool_friction": ["anything about bn that slowed or misled you"]'
+SAVE = "save the analysis database to {run}/out.bndb, then stop your session (`bn session stop {rid}`)"
+STOP = "stop your session (`bn session stop {rid} --discard-unsaved`)"
 
-When done, stop your session (`bn session stop {rid} --discard-unsaved`) and write {run}/report.json:
-{{"candidates": [{{"rank": 1, "function_start": "0x...", "bug": "one sentence", "evidence": "addresses and code that show it"}}, \
-... up to 3, best first], "tool_friction": ["anything about bn that slowed or misled you"]}}
-"""
+PROMPTS = {
+    "locate": "Task: {ask}\n\nWhen done, " + STOP + " and write {run}/report.json:\n"
+    '{{"candidates": [{{"rank": 1, "function_start": "0x...", "why": "one sentence", "evidence": "addresses and code"}}, '
+    '... up to 3, best first], ' + FRICTION + "}}\n",
+    "annotate": "Task: the function at {addr} matters to the analyst. Rename it to `{name}` and give it a function comment "
+    "containing the word `bench` plus one sentence saying what it does. Then " + SAVE + ". Write {run}/report.json: "
+    '{{"done": true, ' + FRICTION + "}}\n",
+    "rename": "Task: the analyst has identified these functions. Give each the name shown:\n{pairs}\nThen " + SAVE
+    + ". Write {run}/report.json: " + '{{"done": true, ' + FRICTION + "}}\n",
+    "mark": "Task: the analyst wants to see, when opening this database in Binary Ninja, every place where the function at "
+    "{addr} calls `{imp}`. Leave a persistent marker at each of those call instructions. Then " + SAVE
+    + ". Write {run}/report.json: " + '{{"sites": ["0x..."], ' + FRICTION + "}}\n",
+    "dump": "Task: write the decompiled pseudo-C of each of these functions into the single file {run}/dump.c: {addrs}. "
+    "Then " + STOP + ". Write {run}/report.json: " + '{{"done": true, ' + FRICTION + "}}\n",
+    "count": "Task: how many distinct functions in this binary contain a direct call to the imported function `{imp}`? "
+    "Then " + STOP + ". Write {run}/report.json: " + '{{"answer": <integer>, "how": "one sentence", ' + FRICTION + "}}\n",
+}
 
-ANNOTATE = """Task: the function at {addr} matters to the analyst. Rename it to `{name}`, give it a function \
-comment containing the word `bench` plus one sentence saying what the function does, save the analysis database to \
-{run}/out.bndb, then stop your session (`bn session stop {rid}`). Write {run}/report.json: \
-{{"done": true, "tool_friction": ["anything about bn that slowed or misled you"]}}
-"""
+
+def is_pie(binary: Path) -> bool:
+    out = subprocess.run(["readelf", "-h", str(binary)], capture_output=True, text=True, check=True).stdout
+    return "DYN" in out
 
 
 def symbol_ranges(binary: Path) -> dict[str, tuple[int, int]]:
-    out = subprocess.run(["nm", "-S", "--defined-only", str(binary)], capture_output=True, text=True, check=True).stdout
+    """Name (raw and demangled) -> [start, end) as Binary Ninja will show it."""
+    base = PIE_BASE if is_pie(binary) else 0
     ranges: dict[str, tuple[int, int]] = {}
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 4:
-            start = int(parts[0], 16) + PIE_BASE
-            ranges.setdefault(parts[3], (start, start + int(parts[1], 16)))
+    for flags in (["-S"], ["-S", "-C"]):
+        out = subprocess.run(["nm", *flags, "--defined-only", str(binary)], capture_output=True, text=True, check=True)
+        for line in out.stdout.splitlines():
+            parts = line.split(maxsplit=3)
+            if len(parts) == 4:
+                start = int(parts[0], 16) + base
+                ranges.setdefault(parts[3], (start, start + int(parts[1], 16)))
     return ranges
+
+
+def import_calls(binary: Path, imp: str) -> dict[str, list[int]]:
+    """Function name -> addresses of its direct call/jmp to `imp` via the PLT."""
+    base = PIE_BASE if is_pie(binary) else 0
+    text = subprocess.run(["objdump", "-d", "--no-show-raw-insn", str(binary)], capture_output=True, text=True, check=True).stdout
+    sites: dict[str, list[int]] = {}
+    fn = None
+    for line in text.splitlines():
+        head = re.match(r"^[0-9a-f]+ <(.+)>:$", line)
+        if head:
+            fn = head.group(1)
+        elif fn and "@plt" not in fn and re.search(rf"\b(call|jmp)\s+[0-9a-f]+ <{re.escape(imp)}@plt>", line):
+            sites.setdefault(fn, []).append(int(line.split(":")[0], 16) + base)
+    return sites
 
 
 def prepare(task: dict[str, Any], corpus: Path, out: Path, checkout: Path, budget: int, block: str) -> Path:
     run = out / task["id"]
     (run / "bin").mkdir(parents=True)
-    source = corpus / task["path"]
+    if "go_src" in task:
+        source = run / "unstripped.bin"
+        env = dict(os.environ, CGO_ENABLED="0")
+        subprocess.run([GO, "build", "-trimpath", "-o", str(source), "."], cwd=HERE / task["go_src"], env=env, check=True)
+    else:
+        source = corpus / task["path"]
     shutil.copy(source, run / "target.bin")
     subprocess.run(["strip", "--strip-all", str(run / "target.bin")], check=True)
     shutil.copy(HERE / "bn_shim.sh", run / "bin" / "bn")
     (run / "bin" / "bn").chmod(0o755)
     (run / "real_bn").write_text(str(checkout / ".venv" / "bin" / "bn"))
-    (run / "skill_dir").write_text(str(checkout / "skills" / "bn"))
     (run / "budget").write_text(str(budget))
     (run / "block").write_text(block)
     ranges = symbol_ranges(source)
-    names = task.get("accept") or [task["function"]]
-    (run / "truth.json").write_text(json.dumps({name: ranges[name] for name in names}))
+    kind = task.get("kind", "locate")
+    truth: dict[str, Any] = {}
+    if kind == "locate":
+        truth["ranges"] = {name: ranges[name] for name in task["accept"]}
+    elif kind == "annotate":
+        truth["start"] = ranges[task["function"]][0]
+    elif kind in ("rename", "dump"):
+        truth["functions"] = {name: ranges[name][0] for name in task["functions"]}
+    elif kind == "mark":
+        truth["start"] = ranges[task["function"]][0]
+        truth["sites"] = import_calls(source, task["import"])[task["function"]]
+    elif kind == "count":
+        truth["answer"] = len(import_calls(source, task["import"]))
+    (run / "truth.json").write_text(json.dumps(truth))
     return run
 
 
 def prompt_for(task: dict[str, Any], run: Path, budget: int) -> str:
     rid = "b-" + task["id"]
-    head = COMMON.format(run=run, rid=rid, budget=budget)
-    if task.get("kind") == "annotate":
-        truth = json.loads((run / "truth.json").read_text())
-        addr = hex(truth[task["function"]][0])
-        return head + ANNOTATE.format(run=run, rid=rid, addr=addr, name="bench_" + task["id"].replace("-", "_"))
-    return head + LOCATE.format(run=run, rid=rid, bug=task["bug"], surface=task["surface"])
+    truth = json.loads((run / "truth.json").read_text())
+    kind = task.get("kind", "locate")
+    fields: dict[str, str] = {"run": str(run), "rid": rid}
+    if kind == "locate":
+        fields["ask"] = task.get("ask") or (
+            f"the binary contains one known vulnerability: {task['bug']}, reachable through {task['surface']}. "
+            "Locate the function that contains the vulnerable operation.")
+    elif kind == "annotate":
+        fields |= {"addr": hex(truth["start"]), "name": "bench_" + task["id"].replace("-", "_")}
+    elif kind == "rename":
+        fields["pairs"] = "\n".join(f"- {hex(a)} -> {n}" for n, a in truth["functions"].items())
+    elif kind == "dump":
+        fields["addrs"] = ", ".join(hex(a) for a in truth["functions"].values())
+    elif kind == "mark":
+        fields |= {"addr": hex(truth["start"]), "imp": task["import"]}
+    elif kind == "count":
+        fields["imp"] = task["import"]
+    return COMMON.format(run=run, rid=rid, budget=budget) + PROMPTS[kind].format(**fields)
 
 
-def bn(run: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def bn(run: Path, *args: str) -> str:
     env = dict(os.environ, BN_CACHE_DIR=str(run / "cache"))
-    return subprocess.run([(run / "real_bn").read_text(), *args], capture_output=True, text=True, env=env)
+    return subprocess.run([(run / "real_bn").read_text(), *args], capture_output=True, text=True, env=env).stdout
 
 
-def run_agent(task: dict[str, Any], run: Path, model: str, budget: int, minutes: int) -> None:
+def run_agent(task: dict[str, Any], run: Path, model: str, budget: int, minutes: int, skills: list[Path]) -> None:
     started = time.time()
+    skill_args = [arg for path in skills for arg in ("--skill", str(path))]
     with (run / "agent.log").open("w") as log:
         proc = subprocess.run(
             ["omp", "-p", "--model", model, "--cwd", str(run), "--no-context-files", "--no-title",
-             "--session-dir", str(run / "session"), "--max-time", f"{minutes}m",
-             "--no-skills", "--skill", (run / "skill_dir").read_text(), prompt_for(task, run, budget)],
+             "--session-dir", str(run / "session"), "--max-time", f"{minutes}m", "--no-skills", *skill_args,
+             prompt_for(task, run, budget)],
             stdout=log, stderr=subprocess.STDOUT, timeout=minutes * 60 + 120, check=False,
         )
     (run / "seconds").write_text(str(round(time.time() - started)))
@@ -114,13 +183,34 @@ def run_agent(task: dict[str, Any], run: Path, model: str, budget: int, minutes:
     bn(run, "session", "stop", "b-" + task["id"], "--discard-unsaved")  # never leave a bridge behind
 
 
+def saved_view(task: dict[str, Any], run: Path, check: Any) -> bool:
+    """Reload the database the agent saved and apply `check(rid)` to it."""
+    if not (run / "out.bndb").exists():
+        return False
+    rid = "g-" + task["id"]
+    bn(run, "session", "start", str(run / "out.bndb"), "--instance-id", rid)
+    try:
+        return bool(check(rid))
+    finally:
+        bn(run, "session", "stop", rid, "--discard-unsaved")
+
+
+def named_at(run: Path, rid: str, name: str, addr: int) -> bool:
+    return hex(addr) in bn(run, "-i", rid, "function", "search", name, "--exact", "--format", "json")
+
+
+def marked(run: Path, rid: str, addr: int, tags: str) -> bool:
+    comment = json.loads(bn(run, "-i", rid, "comment", "get", "--address", hex(addr), "--format", "json") or "{}")
+    return bool(comment.get("comment")) or hex(addr) in tags
+
+
 def grade(task: dict[str, Any], run: Path) -> dict[str, Any]:
-    truth: dict[str, list[int]] = json.loads((run / "truth.json").read_text())
+    truth = json.loads((run / "truth.json").read_text())
     calls_log = run / "calls.log"
     calls = [line.split("\t")[1] for line in calls_log.read_text().splitlines()] if calls_log.exists() else []
     seconds_file = run / "seconds"
     row: dict[str, Any] = {
-        "id": task["id"], "found": False, "rank": None, "calls": len(calls),
+        "id": task["id"], "kind": task.get("kind", "locate"), "found": False, "rank": None, "calls": len(calls),
         "seconds": int(seconds_file.read_text()) if seconds_file.exists() else None,
         "commands": sorted(set(calls)), "friction": [],
     }
@@ -128,28 +218,38 @@ def grade(task: dict[str, Any], run: Path) -> dict[str, Any]:
         report = json.loads((run / "report.json").read_text())
     except (OSError, ValueError):
         report = {}
-    if isinstance(report, dict) and isinstance(report.get("tool_friction"), list):
+    if not isinstance(report, dict):
+        report = {}
+    if isinstance(report.get("tool_friction"), list):
         row["friction"] = report["tool_friction"]
-    if task.get("kind") == "annotate":
+    kind = row["kind"]
+    if kind == "locate":
+        for cand in report.get("candidates") or []:
+            try:
+                addr, rank = int(str(cand["function_start"]), 16), int(cand["rank"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if any(lo <= addr < hi for lo, hi in truth["ranges"].values()) and (row["rank"] is None or rank < row["rank"]):
+                row["rank"], row["found"] = rank, True
+    elif kind == "annotate":
         name = "bench_" + task["id"].replace("-", "_")
-        saved = run / "out.bndb"
-        if saved.exists():
-            rid = "g-" + task["id"]
-            bn(run, "session", "start", str(saved), "--instance-id", rid)
-            hit = bn(run, "-i", rid, "function", "search", name, "--format", "json").stdout
-            comment = bn(run, "-i", rid, "comment", "get", "--function", name).stdout
-            bn(run, "session", "stop", rid, "--discard-unsaved")
-            start = hex(truth[task["function"]][0])
-            row["found"] = start in hit and "bench" in comment
-        return row
-    candidates = report.get("candidates") if isinstance(report, dict) else None
-    for cand in candidates if isinstance(candidates, list) else []:
-        try:
-            addr, rank = int(str(cand["function_start"]), 16), int(cand["rank"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if any(lo <= addr < hi for lo, hi in truth.values()) and (row["rank"] is None or rank < row["rank"]):
-            row["rank"], row["found"] = rank, True
+        row["found"] = saved_view(task, run, lambda rid: named_at(run, rid, name, truth["start"])
+                                  and "bench" in bn(run, "-i", rid, "comment", "get", "--function", name))
+    elif kind == "rename":
+        row["found"] = saved_view(task, run, lambda rid: all(
+            named_at(run, rid, n, a) for n, a in truth["functions"].items()))
+    elif kind == "mark":
+        def check(rid: str) -> bool:
+            tags = bn(run, "-i", rid, "tag", "list", "--format", "json")
+            return all(marked(run, rid, a, tags) for a in truth["sites"])
+        row["found"] = saved_view(task, run, check)
+    elif kind == "dump":
+        dump = run / "dump.c"
+        text = dump.read_text(errors="replace").lower() if dump.exists() else ""
+        row["found"] = all(f"{a:x}" in text for a in truth["functions"].values()) and len(text) > 500
+    elif kind == "count":
+        answer = report.get("answer")
+        row["found"] = isinstance(answer, int) and abs(answer - truth["answer"]) <= max(1, truth["answer"] // 10)
     return row
 
 
@@ -158,10 +258,11 @@ def main() -> None:
     ap.add_argument("--model")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--grade", type=Path, help="re-grade an existing output directory")
+    ap.add_argument("--checkout", type=Path, default=HERE.parent, help="bn checkout whose code and skills are under test")
     ap.add_argument("--corpus", type=Path, default=Path.home() / "mg_testbins" / "targets")
-    ap.add_argument("--checkout", type=Path, default=HERE.parent, help="bn checkout whose code and skill are under test")
     ap.add_argument("--only", default="", help="space-separated task ids")
     ap.add_argument("--block", default="", help="space-separated bn command groups to refuse (ablation)")
+    ap.add_argument("--extra-skill", action="append", default=[], help="another skill dir (relative to --checkout)")
     ap.add_argument("--budget", type=int, default=90)
     ap.add_argument("--minutes", type=int, default=25)
     ap.add_argument("--jobs", type=int, default=6)
@@ -176,12 +277,14 @@ def main() -> None:
     if args.grade is None:
         if not (args.checkout / ".venv" / "bin" / "bn").exists():
             ap.error(f"no .venv/bin/bn in {args.checkout}; run `uv sync` there")
+        skills = [args.checkout / "skills" / "bn", *(args.checkout / s for s in args.extra_skill)]
         runs = [prepare(t, args.corpus, out, args.checkout, args.budget, args.block) for t in tasks]
         with ThreadPoolExecutor(args.jobs) as pool:
-            list(pool.map(lambda pair: run_agent(pair[0], pair[1], args.model, args.budget, args.minutes), zip(tasks, runs, strict=True)))
+            list(pool.map(lambda pair: run_agent(pair[0], pair[1], args.model, args.budget, args.minutes, skills),
+                          zip(tasks, runs, strict=True)))
     rows = [grade(t, out / t["id"]) for t in tasks if (out / t["id"]).is_dir()]
     summary = {
-        "model": args.model, "block": args.block, "tasks": len(rows),
+        "model": args.model, "block": args.block, "extra_skill": args.extra_skill, "tasks": len(rows),
         "found": sum(r["found"] for r in rows), "rank1": sum(r["rank"] == 1 for r in rows),
         "calls": sum(r["calls"] for r in rows), "seconds": sum(r["seconds"] or 0 for r in rows),
     }
