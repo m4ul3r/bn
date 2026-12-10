@@ -279,7 +279,6 @@ def test_disasm_json_lines_are_sliced_by_bridge(fake_transport, capsys):
     assert rc == 0
     assert calls[-1]["params"]["line_start"] == 2
     assert calls[-1]["params"]["line_end"] == 2
-    assert calls[-1]["params"]["strict_range"] is True
     assert json.loads(capsys.readouterr().out)["text"] == "line two"
 
 

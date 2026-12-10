@@ -1179,13 +1179,20 @@ def _get_comment(ctx, selector: str | None, address, function):
     # typo case (mirrors the xrefs refs gate).
     if not comment:
         _require_mapped_address(bv, comment_address)
-    return {
+    result = {
         "address": hex(comment_address),
         "comment": comment or "",
         "has_comment": bool(comment),
         "written_this_session": bool(comment) and _written_this_session(
             ledger, "address", comment_address, comment),
     }
+    # At a function's entry, its documentation comment is part of what an agent
+    # means by "the comment here".
+    fn = bv.get_function_at(comment_address)
+    function_doc = str(getattr(fn, "comment", "") or "") if fn is not None else ""
+    if function_doc:
+        result["function_doc"] = function_doc
+    return result
 
 
 _COMMENT_SCOPES = ("all", "address", "function")

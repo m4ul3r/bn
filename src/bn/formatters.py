@@ -1220,6 +1220,9 @@ def _render_comment_text(value: Any) -> str:
         # Single-comment form (`comment get <addr>`): the payload IS the comment,
         # a document rather than a row, so its own newlines are the content and
         # stay raw -- same as the decompile/IL/type-layout text renderers (#771).
+        doc = _text_value(value, "function_doc")
+        if doc:
+            return f"[doc] {_escape_control_chars(doc)}" + (f"\n{comment}" if comment else "")
         return comment if comment else _empty_result("comment")
     return _render_fallback_text(value)
 

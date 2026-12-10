@@ -717,7 +717,6 @@ def _disasm(args: argparse.Namespace) -> int:
             {
                 "line_start": lines_range[0],
                 "line_end": lines_range[1],
-                "strict_range": count is None,
             }
         )
     return _call(

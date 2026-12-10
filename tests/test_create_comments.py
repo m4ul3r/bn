@@ -264,6 +264,26 @@ def test_get_comment_mapped_address_without_comment_stays_clean(monkeypatch):
     assert result["comment"] == ""
 
 
+def test_get_comment_at_a_function_entry_includes_its_doc_comment(monkeypatch):
+    # An agent that set a function comment and reads back "the comment at the
+    # entry" must see it, not "(no comment)".
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x1000, "parse_header")
+    fn.basic_blocks = [_FakeBasicBlock(0x1000, 0x1010)]
+    fn.comment = "reads the length-prefixed header"
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    result = instance._get_comment("active", "0x1000", None)
+    assert result["function_doc"] == "reads the length-prefixed header"
+    assert result["has_comment"] is False
+    assert "function_doc" not in instance._get_comment("active", "0x1004", None)
+
+    from bn.formatters import _render_comment_text
+    assert _render_comment_text(result) == "[doc] reads the length-prefixed header"
+
+
 def test_get_comment_function_aggregates_body_comments(monkeypatch):
     """`comment get --function` must aggregate ALL comments within the function's
     address range (matching `comment list`'s attribution), not just the

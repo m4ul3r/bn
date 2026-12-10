@@ -30,7 +30,7 @@ bn read [--address ADDRESS_FLAG] [--length LENGTH] [--encoding {hex,escaped,byte
 bn types [--query QUERY] [--count] +paged +all  # List or search types
 bn types show type_name +est  # Show one type
 bn struct show struct_name +est  # Show one struct layout
-bn strings [--query QUERY] [--mangled] [--regex] [--min-length MIN_LENGTH] [--max-length MAX_LENGTH] [--section SECTION] [--no-crt] [--probable-format-strings] [--count] [--with-xrefs] [--include-noise] +paged +est +all  # List or search strings
+bn strings [--query QUERY_FLAG] [--mangled] [--regex] [--min-length MIN_LENGTH] [--max-length MAX_LENGTH] [--section SECTION] [--no-crt] [--probable-format-strings] [--count] [--with-xrefs] [--include-noise] [query] +paged +est +all  # List or search strings
 bn imports [--summary] [--count] [--query QUERY] [--regex] [--include-got] [--with-callers] +paged +est +all  # List imports
 bn exports [--count] [--mangled] +paged +all  # List global/weak definitions from any symbol table, not loader-visible exports
 bn sections [--query QUERY] [--count] +paged +est +all  # List binary sections with address ranges and permissions

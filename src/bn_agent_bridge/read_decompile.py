@@ -2578,8 +2578,7 @@ def _listing_index_at(lines: list[str], identifier, func) -> int:
 
 
 def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
-            snap_to_instruction=False, line_start=None, line_end=None,
-            strict_range=False):
+            snap_to_instruction=False, line_start=None, line_end=None):
     bv = ctx._resolve_view(selector)
     if linear is not None:
         if line_start is not None or line_end is not None:
@@ -2625,7 +2624,7 @@ def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
                 "invalid_range",
                 f"disasm lines must satisfy 1 <= START <= END, got {start}:{end}",
             )
-        if start > len(window) or (strict_range and end > len(window)):
+        if start > len(window):
             where = f"rows from {window[0].split(None, 1)[0]}" if first else "listing"
             raise OperationFailure(
                 "invalid_range",
