@@ -278,28 +278,17 @@ def _printed_command(hint: str) -> list[str]:
     return shlex.split(hint.rsplit(": bn ", 1)[1])
 
 
-def test_a_value_after_regex_names_the_switch_and_prints_the_fix_1042(capsys, fake_transport):
-    """#1042 item 4: `strings --regex 'a|b|c'` rejected the PATTERN, which read
-    as a bad regex. The hint names the switch and prints the corrected command,
-    which is then run exactly as printed."""
-    hint = _parser_hint(capsys, ["-t", "demo", "strings", "--regex", "a|b c", "--with-xrefs"])
-    assert hint.startswith("--regex is a switch and takes no value")
-
-    argv = _printed_command(hint)
-    assert argv == ["-t", "demo", "strings", "--query", "a|b c", "--regex", "--with-xrefs"]
+def test_regex_followed_by_its_pattern_searches_it_1042(fake_transport):
+    """#1042 item 4: agents write `strings --regex 'a|b c'`. The pattern fills
+    the positional query, so the command runs as written."""
     calls = fake_transport({
         "list_targets": {"ok": True, "result": [{"target_id": "1:1:1", "selector": "demo"}]},
         "strings": {"ok": True, "result": {
             "kind": "strings", "items": [], "total": 0, "offset": 0, "limit": 100,
             "returned": 0, "has_more": False}}})
-    assert bn.cli.main(argv) == 0
+    assert bn.cli.main(["-t", "demo", "strings", "--regex", "a|b c", "--with-xrefs"]) == 0
     params = calls[-1]["params"]
     assert params["query"] == "a|b c" and params["regex"] is True and params["with_xrefs"] is True
-
-    # Another switch with a stray value is named too, but nothing is guessed
-    # about where the value belongs.
-    other = _parser_hint(capsys, ["strings", "--with-xrefs", "stray"])
-    assert other == "--with-xrefs is a switch and takes no value; 'stray' is left over"
 
 
 def test_estimate_output_on_a_dual_role_node_prints_the_alias_form_1037(capsys):

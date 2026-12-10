@@ -5648,7 +5648,6 @@ def _bind_disasm(bridge, params, target):
         snap_to_instruction=params.get("snap_to_instruction", False),
         line_start=params.get("line_start"),
         line_end=params.get("line_end"),
-        strict_range=params.get("strict_range", False),
     )
 
 

@@ -287,24 +287,25 @@ def test_local_list_frame_renders_one_row_per_slot_with_markers(fake_transport, 
     assert rows["-40"][3] == "-"
 
 
-def test_disasm_count_on_mid_function_address_steers_to_linear(fake_transport, capsys):
-    # #371.3: `disasm <mid-addr> --count N` slices from the function prologue, not
-    # the requested address -- an agent inspecting a call site via an xref address
-    # gets the prologue. Steer them to --linear, which decodes from the exact
-    # address regardless of function membership.
+def test_disasm_mid_function_address_notes_where_the_listing_starts(fake_transport, capsys):
+    # #371.3: an agent inspecting a call site passes the xref address; the
+    # listing starts at that instruction and the note says so.
     fake_transport({"disasm": {"ok": True, "result": {
         "function": {"name": "parse_packet", "address": "0x401000"},
-        "text": "0x401000  push rbp\n0x401001  mov rbp, rsp\n0x401004  sub rsp, 0x20",
+        "text": "0x401010  call sub_callee",
         "resolved_from": {"requested_address": "0x401010", "offset": "+0x10"},
+        "from_address": "0x401010",
+        "line_range": {"start": 5, "end": 5},
+        "total_lines": 9,
     }}})
 
     rc = bn.cli.main(["disasm", "0x401010", "--target", "active", "--count", "1"])
 
     assert rc == 0
     out, _ = capsys.readouterr()
-    assert "0x401010 is inside parse_packet @ 0x401000 (+0x10)" in out
-    assert "disasm 0x401010 --linear" in out
-    assert "push rbp" in out  # the (prologue) slice still renders
+    assert "0x401010 is inside parse_packet @ 0x401000 (+0x10); listing from 0x401010" in out
+    assert "--linear" not in out
+    assert "call sub_callee" in out
 
 
 def test_disasm_mid_function_address_without_slice_no_linear_steer(fake_transport, capsys):
@@ -2391,15 +2392,15 @@ def test_exact_hex_and_name_stay_unannotated_end_to_end(monkeypatch, capsys, arg
     assert "is inside" not in out and "decimal" not in out
 
 
-def test_disasm_count_at_a_decimal_exact_start_does_not_steer_to_linear(monkeypatch, capsys):
-    # `--count` slices from the function start; at offset +0x0 that IS the
-    # requested address, so the `--linear` steer would be false advice.
+def test_disasm_count_at_a_decimal_address_counts_from_that_address(monkeypatch, capsys):
+    # At the exact start (decimal spelling) `--count` lists from the start; at
+    # an interior address it lists from the instruction containing it.
     _real_bridge_cli(monkeypatch)
     assert bn.cli.main(
         ["disasm", "4198400", "--target", "active", "--count", "1"]
     ) == 0
     out = capsys.readouterr().out
-    assert "--linear" not in out
+    assert "listing from" not in out
     # The decimal spelling is still disclosed.
     assert "decimal input resolved to 0x401000" in out
 
@@ -2407,7 +2408,10 @@ def test_disasm_count_at_a_decimal_exact_start_does_not_steer_to_linear(monkeypa
         ["disasm", "4198416", "--target", "active", "--count", "1"]
     ) == 0
     interior = capsys.readouterr().out
-    assert "--linear" in interior
+    rows = [line for line in interior.splitlines() if line.startswith("0x")]
+    assert len(rows) == 1
+    assert 0x401000 < int(rows[0].split()[0], 16) <= 0x401010
+    assert f"listing from {rows[0].split()[0]}" in interior
 
 
 def test_decompile_text_warns_when_quick_loaded(fake_transport, capsys):

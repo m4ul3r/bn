@@ -279,7 +279,6 @@ def test_disasm_json_lines_are_sliced_by_bridge(fake_transport, capsys):
     assert rc == 0
     assert calls[-1]["params"]["line_start"] == 2
     assert calls[-1]["params"]["line_end"] == 2
-    assert calls[-1]["params"]["strict_range"] is True
     assert json.loads(capsys.readouterr().out)["text"] == "line two"
 
 
@@ -2185,8 +2184,8 @@ def _cli_invoked_formatters():
     `@_discloses` decorator. Both of those are properties of the thing under
     guard, and both have already dropped live renderers out of the population:
     round 8's arity rule dropped six, and the `_render*` NAME prefix beside it
-    dropped `_resolution_note` and `_disasm_linear_steer_note` -- two renderers
-    the CLI concatenates ahead of six subcommands' output -- whose top-level
+    dropped `_resolution_note` -- a renderer the CLI concatenates ahead of
+    six subcommands' output -- whose top-level
     reads were then certified as part of the unreachable-nested bucket.
 
     Any REFERENCE counts, not just a `*_renderer=` keyword. Scoping the walk to
@@ -2254,7 +2253,7 @@ def test_every_renderer_the_cli_installs_is_in_the_population():
     # Anti-vacuity: a broken walk returning nothing would satisfy the subset
     # check below without examining anything. These names are the ones the
     # spelling rules this test exists to replace would each have missed: a note
-    # (no `_render` prefix), a steer (same, plus a REQUIRED keyword-only flag),
+    # (no `_render` prefix),
     # a text slicer, a bucket splitter the CLI calls directly rather than
     # installing under a `*_renderer=` keyword, two transforms that live in the
     # CLI ENTRY module rather than under `commands/`, and -- the one no AST
@@ -2262,7 +2261,7 @@ def test_every_renderer_the_cli_installs_is_in_the_population():
     # `bn.cli` re-exports for monkeypatching and never references by name.
     # Only the identity sweep sees that one, and it absorbed a malformed
     # `defined_types` silently for the whole time it was invisible.
-    assert {"_resolution_note", "_disasm_linear_steer_note", "_slice_text_lines",
+    assert {"_resolution_note", "_slice_text_lines",
             "_xref_buckets", "_render_defuse_text", "_mutation_summary",
             "_add_mutation_ok", "_format_operation_result"} <= installed, sorted(installed)
     probed = {label.split("(")[0] for label, _ in _probe_renderers()}
@@ -2452,8 +2451,8 @@ def _probe_renderers():
     symbol the CLI installs as a text renderer (`_cli_installed_renderers`,
     read out of the command modules rather than out of this one). The name
     prefix alone is a property of the thing under guard, and it dropped
-    `_resolution_note` and `_disasm_linear_steer_note` -- both concatenated
-    ahead of six live subcommands -- out of the population entirely.
+    `_resolution_note` -- concatenated ahead of six live subcommands -- out of
+    the population entirely.
 
     Exclusions are named with their reason in `_PROBE_EXCLUSIONS` and asserted
     by `test_every_renderer_the_cli_installs_is_in_the_population`; a silent
@@ -2496,9 +2495,9 @@ def _probe_renderers():
                       if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
         if len([p for p in positional if p.default is p.empty]) != 1:
             continue                       # not a payload renderer; see docstring
-        # A REQUIRED keyword-only bool is a flag too: `_disasm_linear_steer_note`
-        # gates its whole body on `sliced`, and calling it without one is a
-        # TypeError, so a rule that only saw defaulted flags could not run it.
+        # A REQUIRED keyword-only bool is a flag too: calling a renderer without
+        # one is a TypeError, so a rule that only saw defaulted flags could not
+        # run it.
         flags = [p.name for p in params
                  if (p.default is not p.empty and isinstance(p.default, bool))
                  or (p.kind is p.KEYWORD_ONLY and p.default is p.empty
@@ -4605,25 +4604,18 @@ def test_resolution_note_hex_interior_address_is_unchanged():
     assert "decimal" not in note
 
 
-def test_disasm_linear_steer_note_suppressed_for_an_exact_decimal_start():
-    # The steer exists because `--count` slices from the PROLOGUE, not the
-    # requested interior address. At offset +0x0 they are the same address, so
-    # the advice is false and sends the agent to `--linear` for no reason.
-    from bn.formatters import _disasm_linear_steer_note
+def test_resolution_note_says_where_a_disasm_listing_starts():
+    # disasm at an interior address lists from that instruction, so the note
+    # must not claim the whole containing function is shown.
+    from bn.formatters import _resolution_note
     value = {
         "function": {"name": "parse_packet", "address": "0x401000"},
-        "resolved_from": {
-            "requested_address": "0x401000",
-            "offset": "+0x0",
-            "input_format": "decimal",
-        },
+        "resolved_from": {"requested_address": "0x401011", "offset": "+0x11"},
+        "from_address": "0x401010",
     }
-    assert _disasm_linear_steer_note(value, sliced=True) == ""
-    interior = {
-        "function": {"name": "parse_packet", "address": "0x401000"},
-        "resolved_from": {"requested_address": "0x401010", "offset": "+0x10"},
-    }
-    assert "--linear" in _disasm_linear_steer_note(interior, sliced=True)
+    note = _resolution_note(value)
+    assert "0x401011 is inside parse_packet @ 0x401000 (+0x11); listing from 0x401010" in note
+    assert "containing function" not in note
 
 
 def test_mutation_summaries_preserve_failure_explanations():

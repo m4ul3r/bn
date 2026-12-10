@@ -75,12 +75,15 @@ def _strings_count_text(value: Any) -> str:
 @command("strings", help="List or search strings", target=True, paged=True,
          fanout=True,
          args=[
-             arg("--query"),
+             arg("query", nargs="?",
+                 help="Substring to search for (or a regex with --regex); omit to list all"),
+             arg("--query", dest="query_flag", default=None,
+                 help="Alias for the positional query (matches `function search --query`)"),
              mangled_arg("Name `--with-xrefs` functions by their raw (mangled) C++ "
                          "symbol names instead of demangled display names; JSON "
                          "always carries both"),
              arg("--regex", action="store_true", default=False,
-                 help="Interpret --query as a case-insensitive regular expression"),
+                 help="Interpret the query as a case-insensitive regular expression"),
              arg("--min-length", type=_non_negative_int, default=None,
                  help="Exclude strings shorter than N characters (decoded code points, "
                       "not storage bytes: a UTF-16/UTF-32 string counts its characters)"),
@@ -110,6 +113,7 @@ def _strings_count_text(value: Any) -> str:
          ],
          estimable=True)
 def _strings(args: argparse.Namespace) -> int:
+    args.query = _pick(args.query, args.query_flag, "strings query", required=False)
     common = {
         "query": args.query,
         "min_length": args.min_length,

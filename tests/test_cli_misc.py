@@ -144,6 +144,22 @@ def test_strings_hints_regex_on_zero_matches_with_metachars(fake_transport, caps
     assert "--regex" in err
 
 
+def test_strings_takes_the_query_positionally_like_function_search(monkeypatch, capsys):
+    queries = []
+
+    def fake_send_request(op, *, params=None, **kwargs):
+        queries.append(params["query"])
+        return {"ok": True, "result": []}
+
+    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
+
+    assert bn.cli.main(["strings", "usage", "--target", "active"]) == 0
+    assert bn.cli.main(["strings", "--query", "usage", "--target", "active"]) == 0
+    assert queries == ["usage", "usage"]
+    assert bn.cli.main(["strings", "usage", "--query", "other", "--target", "active"]) == 2
+    assert "given twice" in capsys.readouterr().err
+
+
 def test_serialize_error_distinguishes_user_and_internal_failures(tmp_path):
     # Acceptance criterion 4 of #719: a genuine bridge-internal failure must keep
     # reporting as an internal error, not be laundered into a user-facing one.
