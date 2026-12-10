@@ -29,13 +29,6 @@ def test_default_slice_note_threshold_is_10k():
     assert DEFAULT_SLICE_NOTE_TOKENS == 10_000
 
 
-def test_default_spill_retention_is_14_days_591():
-    """runtime.md states this window to agents; the two must not drift."""
-    from bn.output import DEFAULT_SPILL_RETENTION_DAYS
-
-    assert DEFAULT_SPILL_RETENTION_DAYS == 14
-
-
 def test_summary_reports_array_count_for_paged_envelope():
     # A paged-list envelope must summarize the array's element count + logical
     # total, not the count of envelope KEYS (which read as count=6 on any spill).

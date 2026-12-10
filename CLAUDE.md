@@ -80,7 +80,6 @@ The bridge runs either as a **GUI plugin** (auto-starts when BN loads) or as a *
 - `rootfs_layout.py` — pure filesystem discovery for firmware root filesystems and their dynamic-loader lookup paths; symlinked into `src/bn_agent_bridge/`.
 - `bridge_env.py` — which `BN_*` settings travel with a bridge across `session restart` (#1076): the bridge records `recorded_environment(os.environ)` as `env` in its registry entry and the CLI respawns with `restart_environment(recorded, os.environ)` (caller's explicit keys win, `BN_CACHE_DIR` is always the caller's). The record is validated as a whole before the old bridge is stopped (`validated_record`: `str -> str`, `BN_` names, no NUL; anything else is treated as no record). A credential's value is never recorded (`BN_LICENSE`, names containing `TOKEN`/`SECRET`/`PASSWORD`/`CREDENTIAL`; `BN_LICENSE_FILE` is a path and is): the registry's `env_withheld` lists such names so a restart can report `not recorded`. `CLI_ONLY_KEYS` is the denylist of keys only the CLI process reads (`BN_INSTANCE`, `BN_TARGET`, request/spawn budgets, spill knobs, `BN_PLUGIN_DIR`); they are neither recorded nor replayed. A denylist, not an allowlist, because Binary Ninja's own `BN_*` variables are read by the bridge process without this code naming them. Symlinked into `src/bn_agent_bridge/`.
 - `headless.py` — `bn-agent` entry point.
-- `skill_synopsis.py` — generates the command synopsis block of each `skills/bn/reference/*.md` from the `@command` registry and the skill's Command index: the index decides which reference lists a command, the argparse tree decides how it is spelled. After changing a command, a flag, a help string or the index, run `uv run python -m bn.skill_synopsis` (`--check` only reports); `tests/test_skill_synopsis.py` fails on a stale block and holds every skill document to a byte budget.
 
 `src/bn_agent_bridge/paths.py`, `version.py`, `proc_identity.py`, `socket_evidence.py`, `target_hint.py`, `mutation_statuses.py`, `rootfs_layout.py`, and `bridge_env.py` are symlinks to `src/bn/`, so the bridge and CLI share the filesystem layout, version, process identity, socket evidence, target hint grammar, mutation failure-status vocabulary, firmware rootfs layout analysis, and the bridge-environment record. `bn.formatters.FAILED_MUTATION_STATUSES` re-exports the shared status set (#777).
 
@@ -91,6 +90,10 @@ The bridge runs either as a **GUI plugin** (auto-starts when BN loads) or as a *
 3. Add tests in `tests/` (mirror the source layout).
 
 `build_parser()` in `cli.py` walks `_COMMANDS` to construct the full argparse tree — no manual parser wiring needed.
+
+### The bn skill and the benchmark
+
+`skills/bn/SKILL.md` is what agents read: in benchmark runs they almost never open a reference file and run `bn <command> --help` for flags, so the skill stays short and shows only the commands that carry a task; the CLI's own help and refusal messages carry the rest. Change the skill, or any agent-facing output, with a before/after run of `bench/run.py` (an outcome benchmark over open-source binaries; its docstring has the usage) rather than by adding text. `tests/test_skill_docs.py` checks that every command a skill document shows parses, and holds each `skills/bn` document to a byte budget.
 
 ### Bridge (`src/bn_agent_bridge/`)
 

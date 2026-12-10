@@ -1366,8 +1366,9 @@ def _render_save_text(value: Any) -> str:
         else:
             plain = f"writes {default}"
         line += (
-            f"\nnote: an export, not this target's own database: a plain `bn save` "
-            f"{plain}; `session restart` reopens {restart} ({restart_what})"
+            f"\nnote: a complete copy of this analysis with every change so far; the target's "
+            f"own database is separate: a plain `bn save` {plain}, and `session restart` reopens "
+            f"{restart} ({restart_what})"
         )
     collision = _field_dict(value, "collides_with_open_target")
     if collision:
@@ -5212,10 +5213,9 @@ def _add_mutation_ok(value: Any) -> Any:
 
 # The unmeasured explanation, in ONE place, with the cause as a hole.
 #
-# The text renderer has to name the CAUSE too -- `skills/bn/reference/mutating.md`
-# quotes its warning line verbatim as documented sample output -- and the
-# summary carries no separate key for it, because the key set IS the documented
-# #685 contract. So the cause travels in `first_error` and the renderer reads it
+# The text renderer has to name the CAUSE too, and the summary carries no
+# separate key for it, because the key set IS the #685 contract. So the cause
+# travels in `first_error` and the renderer reads it
 # back out by splitting on this same template: the format and the parse come
 # from one string, and moving the template moves both.
 # `test_the_unmeasured_cause_round_trips_for_every_cause` asserts that.
@@ -5277,9 +5277,8 @@ def _build_mutation_summary(
     counts from `results[]`, while an op such as `project link` reports through
     its own counters. Everything that must not drift between them lives here -- the key
     set, the `ok`/`success` mirroring (#447), the `first_error` fallbacks, the
-    `dirty_after` rule and the conditional residue key (#630). This table is
-    documented in `skills/bn/reference/mutating.md`: a key change is a contract
-    change.
+    `dirty_after` rule and the conditional residue key (#630). A key change is a
+    contract change.
     """
     # `unusable` is the one answer this module gives to "can success be claimed
     # off a payload we could not read". `_add_mutation_ok` already withholds
@@ -5320,8 +5319,8 @@ def _build_mutation_summary(
             "prototype has_user_type override could not be cleared"
         )
     # A revert that did NOT complete leaves an unknown subset of the applied
-    # changes LIVE. `skills/bn/reference/mutating.md` states that rule of the
-    # ONE compact-status schema, so it belongs HERE and not in one caller: a
+    # changes LIVE. That rule belongs to the ONE compact-status schema, so it
+    # belongs HERE and not in one caller: a
     # generic PREVIEW whose
     # non-journaled restore fails reaches exactly this state -- and reported a
     # confident plan for it while its own message said the view may be left

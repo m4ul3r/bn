@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import cli
-from ..cli import _call, _effective_limit, _mutate, _non_negative_int, _parse_line_range, _pick, _positive_int, _refuse_count_only_slices, arg, command, demangle_compat_arg, mangled_arg, mutex, mutation_output_args, preview_arg, read_text_input
+from ..cli import _call, _effective_limit, _mutate, _non_negative_int, _parse_line_range, _pick, _positive_int, _refuse_count_only_slices, arg, command, demangle_compat_arg, mangled_arg, mutex, mutation_output_args, preview_arg, query_args, read_text_input
 from ..formatters import (
     disclosure_boundary,
     _render_cfg_text,
@@ -138,11 +138,8 @@ def _function_list(args: argparse.Namespace) -> int:
                      "use function list to enumerate, filter, or count",
          see_also=("function list",),
          args=[
-             arg("query", nargs="?",
-                 help="Substring or regex to match function names (the demangled "
-                      "display name; --mangled matches raw symbol names)"),
-             arg("--query", dest="query_flag", default=None,
-                 help="Alias for the positional query (matches `strings --query` / `types --query`)"),
+             *query_args("Substring or regex to match function names (the demangled "
+                         "display name; --mangled matches raw symbol names)"),
              arg("--count", action="store_true", default=False,
                  help="Show match count instead of listing"),
              arg("--sort", choices=["address", "size", "name"], default=None,

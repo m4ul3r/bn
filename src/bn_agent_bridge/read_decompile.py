@@ -2387,9 +2387,9 @@ def _list_locals_for_function(ctx, selector: str | None, identifier):
             "address": hex(func.start),
             "raw_name": getattr(func, "raw_name", func.name),
         },
-        # #651: `items` is documented as ALWAYS the data container, and `local list`
-        # was the one exception -- documented once in #248, then lost in the
-        # SKILL.md -> reference/ split. `jq '.items[]'` on a function with 40
+        # #651: `items` is ALWAYS the data container, and `local list` was the one
+        # exception -- documented once in #248, then lost. `jq '.items[]'` on a
+        # function with 40
         # recovered locals silently reported nothing (a wrong key yields null, never
         # an error). Emit `items` so the documented rule is true, and keep `locals`
         # as a retained alias so existing scripts/skills keep working. Both are the

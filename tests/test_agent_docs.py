@@ -255,6 +255,28 @@ def test_unmeasured_summaries_disclose_the_missing_measurement():
         assert summary["first_error"] in _render_mutation_summary_text(summary)
 
 
+_COORDINATED = re.compile(r"^[\s,;*_`]*(?:and|or|nor)?[\s,;*_`]*$", re.I)
+
+
+def bound_absence_claims(sentence: str, token: re.Pattern[str],
+                         absence: re.Pattern[str]) -> set[str]:
+    """The names `sentence` denies, bound to the phrase that denies them."""
+    names = [(match.start(), match.end(), match[match.lastindex or 0])
+             for match in token.finditer(sentence)]
+    denied: set[str] = set()
+    for claim in absence.finditer(sentence):
+        denied.update(group for group in claim.groups() if group)
+        edge = claim.start()
+        for start, end, name in reversed(names):
+            if end > edge:
+                continue
+            if not _COORDINATED.fullmatch(sentence[end:edge]):
+                break
+            denied.add(name)
+            edge = start
+    return denied
+
+
 def test_every_test_module_an_agent_doc_names_exists():
     """A doc that cites a guard by filename is telling an agent where the rule
     lives; a filename that resolves to nothing sends them hunting.
@@ -270,17 +292,13 @@ def test_every_test_module_an_agent_doc_names_exists():
     # negation off the document rather than hardcoding the two names, so a third
     # retirement needs no edit here.
     #
-    # The negation binds to the NAME it denies, through the one implementation
-    # of that rule (shared with the flag guards in
-    # tests/test_skill_reference_drift.py -- round 23 found this same defect in
-    # both, because the repair had been applied to one file and not its
-    # sibling). Read per DOCUMENT one retirement sentence excused every citation
-    # in the file; read per SENTENCE, a single sentence carrying both a
-    # retirement and a POSITIVE citation of an invented module was skipped
-    # whole -- "enforced by `tests/test_invented_guard.py` because
-    # `tests/test_cli.py` does not exist" stayed green. Bound to the name, the
-    # subordinator ends the denied run and the invented module is still a claim.
-    from test_skill_reference_drift import bound_absence_claims
+    # The negation binds to the NAME it denies. Read per DOCUMENT one
+    # retirement sentence excused every citation in the file; read per
+    # SENTENCE, a single sentence carrying both a retirement and a POSITIVE
+    # citation of an invented module was skipped whole -- "enforced by
+    # `tests/test_invented_guard.py` because `tests/test_cli.py` does not
+    # exist" stayed green. Bound to the name, the subordinator ends the denied
+    # run and the invented module is still a claim.
 
     cited = set()
     for doc in AGENT_FACING_DOCS:

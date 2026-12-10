@@ -1609,9 +1609,9 @@ def test_all_targets_flag_only_on_fanout_commands():
 
 
 def test_local_list_json_carries_items_651(fake_transport, capsys):
-    """#651: `local list` returned its array under `locals` only, while the
-    reference documents `items` as ALWAYS the container -- the exception was
-    documented in #248 and then lost in the SKILL.md -> reference/ split. A wrong
+    """#651: `local list` returned its array under `locals` only, while `items`
+    is ALWAYS the container -- the exception was documented in #248 and then
+    lost. A wrong
     key yields null, never an error, so `jq '.items[]'` on a function with 40
     recovered locals silently read as "no recovered variables"."""
     fake_transport({

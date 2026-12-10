@@ -4253,8 +4253,8 @@ def test_session_stop_explicit_instance_flag_still_resolves_sticky_slot(monkeypa
 
 
 def test_session_stop_bn_instance_env_overrides_sticky_pin(monkeypatch, capsys):
-    # #588 finding 2: BN_INSTANCE is documented as "same effect as always
-    # passing -i" (runtime.md:41) and must still resolve a bare `session
+    # #588 finding 2: BN_INSTANCE has the "same effect as always passing -i"
+    # and must still resolve a bare `session
     # stop` even though a DIFFERENT instance is sticky-pinned.
     calls = []
     def fake_send_request(op, *, params=None, target=None, timeout=30.0,
@@ -5507,8 +5507,7 @@ def test_an_empty_pin_is_refused_by_close_exactly_like_an_empty_export(monkeypat
     "no pin" made a bare destructive close fall through to the single-open
     auto-pick and tear that target down at rc 0 -- the exact behaviour round 4
     removed on the export path, still shipping on the other one, while
-    runtime.md derives the empty-value guarantee from BOTH sources being
-    ambient.
+    the empty-value guarantee rests on BOTH sources being ambient.
 
     Both spellings, because they failed differently: "" was never filled (so
     the command looked unpinned) and whitespace WAS filled and then marked
@@ -5655,11 +5654,10 @@ def test_an_ambient_selector_does_not_narrow_an_all_instances_survey(
     reasons, if you only assert an exit code.
 
     So the three cases are asserted together, and the export is asserted to
-    equal the SURVEY, not merely "not an error". runtime.md states exactly
-    this ("a bare read under `--all-instances` still surveys every target
-    rather than treating the export as a chosen one. Where you need the export
-    to mean 'this exact target, no survey' ... pass `-t`"), and the pin is
-    carried along because the two ambient sources must not drift apart.
+    equal the SURVEY, not merely "not an error": a bare read under
+    `--all-instances` still surveys every target rather than treating the
+    export as a chosen one (`-t` is how to name one exact target), and the pin
+    is carried along because the two ambient sources must not drift apart.
     """
     survey = ([("multi", "m-t1"), ("multi", "m-t2"), ("solo", "solo-t1")],
               ["multi"])
@@ -5935,7 +5933,7 @@ def test_a_valid_ambient_selector_still_steers_the_verbs_that_forward_it(
         monkeypatch, tmp_path):
     """"Unaffected by a BROKEN default" is not "ignores the ambient value".
 
-    Those are two different statements about the same list, and runtime.md
+    Those are two different statements about the same list, and the docs
     conflated them: `bn save` and `bn load` are unaffected by an EMPTY
     ambient value, but they consume a VALID one and forward it as the
     request target -- so an exported selector really does decide which
@@ -5977,53 +5975,6 @@ def test_bn_target_is_scrubbed_from_the_test_environment():
     from conftest import SCRUBBED_ENV_VARS
 
     assert "BN_TARGET" in SCRUBBED_ENV_VARS
-
-
-def test_the_runtime_reference_denies_no_environment_default_the_cli_honours(
-        monkeypatch):
-    """runtime.md's routing ladder is where an agent learns how `-t` resolves,
-    and it said -- in bold -- that `BN_TARGET` does not exist, while the root
-    parser had started defaulting `-t` from it.
-
-    A doc that denies a shipped mechanism is worse than one that omits it: the
-    agent reads the denial, keeps paying `-t` on every command, and the
-    clobber hazard the variable exists to remove stays in place. The sibling
-    guard `test_every_flag_the_reference_denies_really_does_not_exist` covers
-    the same failure for FLAGS and cannot see this one, because its token
-    pattern only matches `--spellings`.
-
-    Both halves are asserted in one test on purpose. The doc half alone is
-    satisfiable by deleting the sentence while the mechanism is reverted, and
-    the behaviour half is what the sibling tests above already pin; it is
-    their CONJUNCTION that is the contract.
-    """
-    import re
-    from pathlib import Path
-
-    from test_skill_reference_drift import _SENTENCE, bound_absence_claims
-
-    # The mechanism is really shipped: the exported value reaches the request.
-    assert "beta.bin" in _capture_target(
-        monkeypatch, ["function", "list"], {"BN_TARGET": "beta.bin"})
-
-    # The env analogue of `_DOC_FLAG`/`_ABSENCE_CLAIM`: same denial forms, an
-    # env-variable token instead of a long flag. `bound_absence_claims` is
-    # shared rather than reimplemented -- it is already parameterised over the
-    # token and claim patterns for exactly this reason.
-    env_name = re.compile(r"BN_[A-Z][A-Z0-9_]*")
-    env_absence = re.compile(
-        r"`(BN_[A-Z0-9_]+)`[^.`]{0,30}do(?:es)? not exist"
-        r"|there is no `(BN_[A-Z0-9_]+)`"
-        r"|no such `?(BN_[A-Z0-9_]+)`?"
-        r"|no `(BN_[A-Z0-9_]+)` (?:variable|environment variable|default)")
-
-    doc = Path(__file__).resolve().parents[1] / "skills/bn/reference/runtime.md"
-    denied: set[str] = set()
-    for sentence in _SENTENCE.split(doc.read_text(encoding="utf-8")):
-        denied |= bound_absence_claims(sentence, env_name, env_absence)
-
-    assert "BN_TARGET" not in denied, (
-        "runtime.md denies BN_TARGET while the root `-t` default reads it")
 
 
 # --- M-01: session stop/restart must not silently discard unsaved mutations ---

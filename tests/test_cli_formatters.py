@@ -4447,9 +4447,11 @@ def test_detached_start_prints_the_wait_command():
     assert "  wait: bn -i w1 session status j9 --wait" in out, out
 
 
-def test_save_text_says_an_export_is_not_the_targets_database():
+def test_save_text_says_an_export_is_complete_but_not_the_targets_database():
     """#1036 item 5: `saved: <path>` alone did not say the file was a copy, nor
-    where the target itself still saves and restarts from."""
+    where the target itself still saves and restarts from. Agents read a note
+    that led with "not this target's own database" as a partial save and
+    reopened the file to check, so the note leads with what the file holds."""
     from bn.formatters import _render_save_text
 
     out = _render_save_text({
@@ -4458,7 +4460,7 @@ def test_save_text_says_an_export_is_not_the_targets_database():
         "restart_path_is_database": False,
     })
     assert out.splitlines()[0] == "saved: /out/demod.bndb"
-    assert "an export, not this target's own database" in out
+    assert "note: a complete copy of this analysis with every change so far" in out
     assert "a plain `bn save` writes /ro/demod.bndb" in out
     assert "reopens /ro/demod (the raw file, without this analysis)" in out
     plain = _render_save_text({"ok": True, "saved": True, "path": "/ro/demod.bndb"})

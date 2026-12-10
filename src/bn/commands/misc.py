@@ -7,7 +7,7 @@ from typing import Any
 
 from ..cli import (_call, _effective_limit, _int_or_hex, _non_negative_int, _pick,
                    _positive_int, _refuse_count_only_slices, arg, command,
-                   mangled_arg, mutex, read_text_input)
+                   mangled_arg, mutex, query_args, read_text_input)
 from ..formatters import (
     _discloses,
     _field_skewed,
@@ -75,10 +75,7 @@ def _strings_count_text(value: Any) -> str:
 @command("strings", help="List or search strings", target=True, paged=True,
          fanout=True,
          args=[
-             arg("query", nargs="?",
-                 help="Substring to search for (or a regex with --regex); omit to list all"),
-             arg("--query", dest="query_flag", default=None,
-                 help="Alias for the positional query (matches `function search --query`)"),
+             *query_args("Substring to search for (or a regex with --regex); omit to list all"),
              mangled_arg("Name `--with-xrefs` functions by their raw (mangled) C++ "
                          "symbol names instead of demangled display names; JSON "
                          "always carries both"),
@@ -228,11 +225,10 @@ def _sections_count_text(value: Any) -> str:
                    help="Show aggregate counts by namespace and kind instead of the full list"),
                arg("--count", action="store_true", default=False,
                    help="Show the total import count instead of listing"),
-               arg("--query", dest="query", default=None,
-                   help="Filter to imports matching this substring (or regex with --regex) "
-                        "against name/raw_name/library, e.g. a sink sweep"),
+               *query_args("Filter to imports matching this substring (or regex with --regex) "
+                           "against name/raw_name/library, e.g. a sink sweep"),
                arg("--regex", action="store_true", default=False,
-                   help="Treat --query as a case-insensitive regex (alternation for sink families)"),
+                   help="Treat the query as a case-insensitive regex (alternation for sink families)"),
                arg("--include-got", action="store_true", default=False,
                    help="Include GOT-slot (address) entries that duplicate a PLT import "
                         "(collapsed by default)"),
@@ -242,7 +238,7 @@ def _sections_count_text(value: Any) -> str:
                         "an import set maps to its callers in one call")],
          estimable=True)
 def _imports(args: argparse.Namespace) -> int:
-    query = getattr(args, "query", None)
+    query = _pick(args.query, args.query_flag, "imports query", required=False)
     regex = bool(getattr(args, "regex", False))
     if args.count:
         # #767: --summary and the paging flags vanished silently here; refuse by
@@ -344,20 +340,21 @@ def _exports(args: argparse.Namespace) -> int:
 
 @command("sections", help="List binary sections with address ranges and permissions", target=True,
          fanout=True,
-         paged=True, args=[arg("--query",
-                               help="Filter by a substring of the section name OR its semantics "
-                                    "label (e.g. 'code' matches .text=ReadOnlyCode); broadens to "
-                                    "all matching-semantics sections, not just name matches"),
+         paged=True, args=[*query_args(
+                               "Filter by a substring of the section name OR its semantics "
+                               "label (e.g. 'code' matches .text=ReadOnlyCode); broadens to "
+                               "all matching-semantics sections, not just name matches"),
                            arg("--count", action="store_true", default=False,
                                help="Show the section count instead of listing")],
          estimable=True)
 def _sections(args: argparse.Namespace) -> int:
+    query = _pick(args.query, args.query_flag, "sections query", required=False)
     if args.count:
         _refuse_count_only_slices(args, command="sections")
         return _call(
             args,
             "sections",
-            {"query": args.query, "count_only": True},
+            {"query": query, "count_only": True},
             require_target=True,
             text_renderer=_sections_count_text,
             stem="sections-count",
@@ -367,7 +364,7 @@ def _sections(args: argparse.Namespace) -> int:
     return _call(
         args,
         "sections",
-        {"query": args.query, "offset": args.offset, "limit": _effective_limit(args)},
+        {"query": query, "offset": args.offset, "limit": _effective_limit(args)},
         require_target=True,
         text_renderer=_render_sections_text,
         page_label="sections",
@@ -434,8 +431,7 @@ def _data_vars(args: argparse.Namespace) -> int:
          prefer_when="you need addressable data globals (including renamed/internal ones); "
                      "`exports` filters definitions by global/weak binding, not loader visibility",
          see_also=("exports", "data vars"),
-         args=[arg("--query", default=None,
-                   help="Only symbols whose name contains this text (case-insensitive)")],
+         args=[*query_args("Only symbols whose name contains this text (case-insensitive)")],
          estimable=True)
 def _data_symbols(args: argparse.Namespace) -> int:
     # #682 item 1: paged like every sibling list read. This command used to
@@ -455,8 +451,9 @@ def _data_symbols(args: argparse.Namespace) -> int:
     # "the schema, not the rows" everywhere else in this repo.
     limit = _effective_limit(args)
     params: dict[str, Any] = {"offset": args.offset, "limit": "all" if limit is None else limit}
-    if args.query:
-        params["query"] = args.query
+    query = _pick(args.query, args.query_flag, "data symbols query", required=False)
+    if query:
+        params["query"] = query
     return _call(
         args,
         "data_symbols",

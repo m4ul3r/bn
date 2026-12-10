@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 
-from ..cli import _call, _effective_limit, _mutate, _mutation_preflight, _pick, arg, command, mangled_arg, mutation_output_args, preview_arg
+from ..cli import _call, _effective_limit, _mutate, _mutation_preflight, _pick, arg, command, mangled_arg, mutation_output_args, preview_arg, query_args
 from ..formatters import (
     _render_comment_list_text,
     _render_comment_text,
@@ -49,7 +49,7 @@ def _symbol_rename(args: argparse.Namespace) -> int:
 
 
 @command("comment", "list", help="List comments", target=True, paged=True,
-         args=[arg("--query", help="Filter comments by substring"),
+         args=[*query_args("Filter comments by substring"),
                # #643: function docs (fn.comment) live off bv.address_comments, so
                # listing only address comments made every `comment set --function`
                # write undiscoverable. Both stores by default; the old
@@ -63,7 +63,8 @@ def _comment_list(args: argparse.Namespace) -> int:
     return _call(
         args,
         "list_comments",
-        {"query": args.query, "offset": args.offset, "limit": _effective_limit(args),
+        {"query": _pick(args.query, args.query_flag, "comment list query", required=False),
+         "offset": args.offset, "limit": _effective_limit(args),
          "scope": args.scope},
         require_target=True,
         text_renderer=lambda v: _render_comment_list_text(v, mangled=args.mangled),

@@ -1467,19 +1467,6 @@ def test_read_bytes_encoding_discloses_a_capped_read_827(fake_transport, capsys,
     assert payload["summary"]["requested_length"] == 200000
 
 
-_READING_REFERENCE = (
-    Path(__file__).resolve().parent.parent / "skills" / "bn" / "reference" / "reading.md"
-)
-
-
-def _bn_read_bullet() -> str:
-    """The `bn read` entry of `skills/bn/reference/reading.md`, whole."""
-    for line in _READING_REFERENCE.read_text(encoding="utf-8").splitlines():
-        if line.startswith("- `bn read "):
-            return line
-    raise AssertionError("reading.md carries no `bn read` bullet")
-
-
 def test_read_bytes_encoding_discloses_a_short_read_too_827(fake_transport, capsys, tmp_path):
     """The cap's disclosure rule, applied to the other partial read.
 
@@ -1538,38 +1525,6 @@ def test_read_bytes_encoding_discloses_a_short_read_too_827(fake_transport, caps
     assert thin["short_read"] is True
     assert "requested_length" not in thin, thin
 
-
-def test_reading_reference_documents_the_read_cap_the_bridge_enforces_827(fake_transport, capsys):
-    """The `bn read` reference against the command as it now behaves.
-
-    Two drifts, both introduced by the cap: the bullet described the read as
-    "raw bytes from the mapped view" with the short read as its ONLY partial
-    case, so an agent asking for a window over the cap is told nothing about the
-    ceiling it will silently hit; and it stated the `short_read`/`note` marker is
-    not visible under `--encoding bytes`, which the disclosure on that path
-    makes false. The cap VALUE is read from the constant, so moving the ceiling
-    without moving the doc reds this.
-    """
-    from bn_agent_bridge import read_misc
-
-    bullet = _bn_read_bullet()
-    assert str(read_misc._READ_MAX) in bullet, bullet
-    assert "`capped" in bullet, bullet
-
-    # What the CLI actually writes on the bytes path, measured here rather than
-    # assumed, because it is what the bullet may not deny.
-    fake_transport({
-        "read": {"ok": True, "result": {
-            "address": "0x1000", "length": 4, "hex": "41424344", "ascii": "ABCD",
-            "capped": True, "requested_length": 200000,
-            "note": "capped at 100000 bytes (requested 200000)",
-        }},
-    })
-    assert bn.cli.main(["read", "--target", "active", "--address", "0x1000",
-                        "--length", "200000", "--encoding", "bytes"]) == 0
-    assert capsys.readouterr().err.startswith("note: ")
-
-    assert re.search(r"\b(?:not|never)\b[^.]*\bvisible\b", bullet, re.I) is None, bullet
 
 # --- #823: `bn spill gc` ---------------------------------------------------
 
@@ -2529,55 +2484,6 @@ def test_estimate_output_is_advertised_only_where_it_is_implemented_796(
     assert emitted, "no probe reached an emit path at all"
 
 
-def test_the_output_reference_documents_the_estimate_preflight_796(monkeypatch):
-    """#796: the preflight has to be discoverable where an agent looks for it.
-
-    The issue's own repro grepped `src/`, `skills/`, `README.md` and
-    `CLAUDE.md`, and `--estimate-output` had zero hits outside `src/` -- so a
-    flag whose whole purpose is letting an agent bound a read before paying for
-    it shipped invisible to the agent surface it was filed for. Two places
-    carry it: the runtime reference that enumerates the output flags and the
-    envelope keys, and the reading reference's "bound the read" guidance, which
-    is where a reader is already being told to slice.
-
-    The envelope half is derived from the envelopes this CLI actually emits, so
-    the reference cannot drift from the payload the next time a key is added.
-    All THREE envelopes are drained, because a key that only one of them
-    carries is exactly the one a hand-kept list forgets: the spill threshold is
-    conditional (`spill_token_limit` appears only when `BN_SPILL_TOKENS` is
-    armed), and the raw-byte preflight is a second payload kind.
-    """
-    from bn.output import estimate_bytes_result, estimate_output_result
-
-    root = Path(bn.cli.__file__).resolve().parents[2]
-    runtime = (root / "skills" / "bn" / "reference" / "runtime.md").read_text(encoding="utf-8")
-    reading = (root / "skills" / "bn" / "reference" / "reading.md").read_text(encoding="utf-8")
-
-    assert "--estimate-output" in runtime, (
-        "the reference that enumerates every output flag does not name "
-        "--estimate-output, so the preflight is undiscoverable from the skill")
-    assert "--estimate-output" in reading, (
-        "the reading reference tells an agent to bound a large read but never "
-        "names the flag that measures one first")
-
-    envelopes = [estimate_output_result({"items": [], "total": 0}, fmt="json",
-                                        rerun_hint="rerun with --limit").artifact]
-    monkeypatch.setenv("BN_SPILL_TOKENS", "40000")
-    envelopes.append(estimate_output_result({"items": [], "total": 0}, fmt="json",
-                                            rerun_hint="rerun with --limit").artifact)
-    envelopes.append(estimate_bytes_result(b"AAAA", fmt="json",
-                                           summary={"kind": "bytes"},
-                                           rerun_hint="rerun with --length").artifact)
-    assert "spill_token_limit" in envelopes[1], (
-        "the armed envelope no longer carries the conditional key this guard "
-        "exists to reach")
-    undocumented = sorted({key for envelope in envelopes for key in envelope
-                           if f"`{key}`" not in runtime})
-    assert not undocumented, (
-        f"the estimate envelope carries keys the reference never states: "
-        f"{undocumented}")
-
-
 def test_estimate_output_is_not_advertised_on_mutations_or_side_effecting_commands_796(
         fake_transport, capsys):
     """The other half of the scoping: the commands that must never take it.
@@ -2921,3 +2827,34 @@ def test_raw_byte_out_summary_states_the_resolved_address_not_the_name_1048(
     assert summary["address"] == "0x420018"
     assert summary["resolved_symbol"]["name"] == "sock_path"
     assert out.read_bytes() == b"\xc8\x0c"
+
+
+# Every searchable list command takes its query positionally or as --query:
+# agents write both (`bn imports strcpy` used to be an argparse error while
+# `bn strings strcpy` worked).
+_QUERY_COMMANDS = [
+    (["imports"], "imports"),
+    (["sections"], "sections"),
+    (["data", "symbols"], "data_symbols"),
+    (["comment", "list"], "list_comments"),
+    (["strings"], "strings"),
+]
+
+
+@pytest.mark.parametrize("command,op", _QUERY_COMMANDS, ids=lambda v: " ".join(v) if isinstance(v, list) else v)
+@pytest.mark.parametrize("spelling", [["memcpy"], ["--query", "memcpy"], ["memcpy", "--query", "memcpy"]],
+                         ids=["positional", "flag", "both-equal"])
+def test_a_list_query_is_accepted_positionally_or_as_a_flag(fake_transport, capsys, command, op, spelling):
+    calls = fake_transport({op: {"ok": True, "result": {
+        "items": [], "total": 0, "offset": 0, "limit": 100, "returned": 0, "has_more": False}}})
+    assert bn.cli.main(["-t", "t.bin", *command, *spelling, "--format", "json"]) == 0
+    assert calls[-1]["op"] == op
+    assert calls[-1]["params"]["query"] == "memcpy"
+
+
+@pytest.mark.parametrize("command,op", _QUERY_COMMANDS, ids=lambda v: " ".join(v) if isinstance(v, list) else v)
+def test_two_different_list_queries_are_refused_before_sending(fake_transport, capsys, command, op):
+    calls = fake_transport({op: {"ok": True, "result": {}}})
+    assert bn.cli.main(["-t", "t.bin", *command, "memcpy", "--query", "strcpy"]) == 2
+    assert "given twice with different values" in capsys.readouterr().err
+    assert not calls
