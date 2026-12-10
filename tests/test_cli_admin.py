@@ -184,7 +184,6 @@ def test_unforced_successful_skill_install_prints_no_force_preflight_1058(tmp_pa
     assert out.startswith("Installed skills (symlink):")
     assert "--force preflight:" not in out
     assert "rerun with the same bn invocation" not in out
-    assert f"bn-kernel skill_dir: {destination / 'bn-kernel'}" in out
 
     # The same destination again is a no-op, and still no preflight talk.
     assert bn.cli.main(["skill", "install", "--dest", str(destination)]) == 0
@@ -229,14 +228,14 @@ def test_skill_install_copy_mode(tmp_path):
     assert (destination / "bn" / "agents" / "openai.yaml").exists()
     assert not (destination / "bn-re").exists() and not (destination / "bn-re").is_symlink()
     assert not (destination / "bn-vr").exists() and not (destination / "bn-vr").is_symlink()
-    assert (destination / "bn-kernel" / "SKILL.md").exists()
+    assert (destination / "bn" / "SKILL.md").exists()
     assert not (destination / "bn-projects").exists()
 
 
 @pytest.fixture
 def bundled_project_skills(tmp_path, monkeypatch):
     root = tmp_path / "bundled-skills"
-    for name in ("bn", "bn-kernel", "bn-re", "bn-vr", "bn-projects"):
+    for name in ("bn", "bn-re", "bn-vr", "bn-projects"):
         source = root / name
         source.mkdir(parents=True)
         (source / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
@@ -263,7 +262,7 @@ def test_skill_install_projects_are_explicitly_selected(
     assert bn.cli.main(argv) == 0
 
     result = json.loads(capsys.readouterr().out)
-    expected = {"bn-projects"} if selection else {"bn", "bn-kernel", "bn-re", "bn-vr"}
+    expected = {"bn-projects"} if selection else {"bn", "bn-re", "bn-vr"}
     assert {entry.name for entry in destination.iterdir()} == expected
     assert {row["skill"] for row in result["skills"]} == expected
     assert result["installed"] is True
@@ -274,8 +273,6 @@ def test_skill_install_projects_are_explicitly_selected(
     assert {row["destination"] for row in result["force_plan"]} == {
         str(destination / name) for name in expected
     }
-    if selection:
-        assert result["bn_kernel_skill_dirs"] == []
     for name in expected:
         entry = destination / name
         assert entry.is_symlink() == (mode == "symlink")
@@ -295,7 +292,7 @@ def test_skill_install_rejects_an_unknown_selection(tmp_path, capsys):
     assert not destination.exists()
 
 
-_ALL_BUNDLED = ("bn", "bn-kernel", "bn-re", "bn-vr", "bn-projects")
+_ALL_BUNDLED = ("bn", "bn-re", "bn-vr", "bn-projects")
 
 
 def test_skill_uninstall_removes_every_bn_skill(tmp_path, capsys, bundled_project_skills):
@@ -330,7 +327,7 @@ def test_skill_uninstall_removes_marked_copies(tmp_path, capsys, bundled_project
     result = json.loads(capsys.readouterr().out)
     assert result["removed"] is True
     assert set(result["removed_destinations"]) == {
-        str(destination / name) for name in ("bn", "bn-kernel", "bn-re", "bn-vr")
+        str(destination / name) for name in ("bn", "bn-re", "bn-vr")
     }
     assert result["absent_destinations"] == [str(destination / "bn-projects")]
     assert list(destination.iterdir()) == []
@@ -371,7 +368,7 @@ def test_skill_uninstall_projects_removes_only_projects(tmp_path, bundled_projec
 
     assert bn.cli.main(["skill", "uninstall", "projects", "--dest", str(destination)]) == 0
     assert {entry.name for entry in destination.iterdir()} == {
-        "bn", "bn-kernel", "bn-re", "bn-vr"
+        "bn", "bn-re", "bn-vr"
     }
 
 
@@ -770,7 +767,6 @@ def test_skill_install_defaults_to_claude_and_codex_when_codex_home_exists(tmp_p
     assert rc == 0
     assert (claude_root / "bn" / "SKILL.md").exists()
     assert (codex_root / "bn" / "SKILL.md").exists()
-    assert (codex_root / "bn-kernel" / "SKILL.md").exists()
 
 
 def test_skill_install_defaults_skip_up_to_date_destinations(tmp_path, monkeypatch):
@@ -779,7 +775,7 @@ def test_skill_install_defaults_skip_up_to_date_destinations(tmp_path, monkeypat
     codex_root = codex_home / "skills"
     codex_home.mkdir()
     claude_root.mkdir(parents=True)
-    for name in ("bn", "bn-kernel"):
+    for name in ("bn",):
         (claude_root / name).symlink_to(bn.cli.skills_source_dir() / name)
     monkeypatch.setattr(bn.cli, "claude_skills_dir", lambda: claude_root)
     monkeypatch.setattr(bn.cli, "codex_home", lambda: codex_home)
@@ -789,7 +785,6 @@ def test_skill_install_defaults_skip_up_to_date_destinations(tmp_path, monkeypat
 
     assert rc == 0
     assert (codex_root / "bn" / "SKILL.md").exists()
-    assert (codex_root / "bn-kernel" / "SKILL.md").exists()
     assert (claude_root / "bn").is_symlink()  # left as it was
 
 
@@ -943,8 +938,6 @@ def test_install_maps_a_failing_rmtree_to_a_structured_error(tmp_path, monkeypat
     captured = capsys.readouterr()
     assert json.loads(captured.out)["error"].startswith(f"Cannot replace {destination}:")
     assert "Traceback" not in captured.err
-
-
 
 
 def test_install_with_dest_equal_to_the_source_is_a_no_op(tmp_path, monkeypatch, capsys):
@@ -1313,8 +1306,6 @@ def test_force_refuses_a_destination_holding_only_bytecode(tmp_path):
     assert (destination / "loose.pyc").read_bytes() == b"user bytecode"
 
 
-
-
 def test_force_refuses_a_file_destination(tmp_path, capsys):
     # A regular file where a directory install belongs is the user's file, not
     # a previous install: --force used to unlink it and copy over the grave.
@@ -1330,14 +1321,21 @@ def test_force_refuses_a_file_destination(tmp_path, capsys):
     assert "Refusing to replace" in capsys.readouterr().err
 
 
-def test_a_refused_skill_install_replaces_no_other_destination(tmp_path):
+def _two_bundled_skills(tmp_path, monkeypatch):
+    """Two ordinary bundled skills, so one unsafe destination has a sibling the
+    refusal must not have written first."""
+    root = tmp_path / "bundled-skills"
+    for name in ("bn", "bn-extra"):
+        (root / name).mkdir(parents=True)
+        (root / name / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
+    monkeypatch.setattr(bn.cli, "skills_source_dir", lambda: root)
+    return sorted(root.iterdir())
+
+
+def test_a_refused_skill_install_replaces_no_other_destination(tmp_path, monkeypatch):
     # The refusal is decided before anything is written, so one unsafe
     # destination cannot leave the other destinations half-installed.
-    skills = sorted(
-        entry
-        for entry in bn.cli.skills_source_dir().iterdir()
-        if entry.name != "bn-projects" and (entry / "SKILL.md").exists()
-    )
+    skills = _two_bundled_skills(tmp_path, monkeypatch)
     unsafe = skills[-1]
     destination_root = tmp_path / "skill-store"
     (destination_root / unsafe.name).mkdir(parents=True)
@@ -1352,17 +1350,13 @@ def test_a_refused_skill_install_replaces_no_other_destination(tmp_path):
     assert not (destination_root / skills[0].name).exists()
 
 
-def test_a_refused_skill_install_writes_nothing_for_a_spelled_destination(tmp_path):
+def test_a_refused_skill_install_writes_nothing_for_a_spelled_destination(tmp_path, monkeypatch):
     # A destination spelled through a missing intermediate names the same
     # directory the validated one does, and deciding that must not create the
     # intermediate: the pre-pass used to approve "store/missing/.." (nothing
     # there yet) and the per-destination install then replaced the skills it
     # reached before refusing the unsafe one.
-    skills = sorted(
-        entry
-        for entry in bn.cli.skills_source_dir().iterdir()
-        if entry.name != "bn-projects" and (entry / "SKILL.md").exists()
-    )
+    skills = _two_bundled_skills(tmp_path, monkeypatch)
     unsafe = skills[-1]
     store = tmp_path / "store"
     (store / unsafe.name).mkdir(parents=True)
@@ -1475,7 +1469,6 @@ def test_skill_install_installs_a_shared_default_root_once(tmp_path, monkeypatch
 
     assert bn.cli.main(["skill", "install"]) == 0
     assert (claude_root / "bn" / "SKILL.md").is_file()
-    assert (claude_root / "bn-kernel" / "SKILL.md").is_file()
     assert bn.cli.main(["skill", "install", "--force"]) == 0
 
 
@@ -1498,7 +1491,7 @@ def test_skill_install_is_all_or_nothing_with_an_unwritable_root(tmp_path, monke
     if rc == 2:
         assert not claude_root.exists()
     else:
-        assert (claude_root / "bn-kernel" / "SKILL.md").is_file()
+        assert (claude_root / "bn" / "SKILL.md").is_file()
 
 
 def test_a_refused_skill_install_with_an_unusable_root_writes_nothing(tmp_path, monkeypatch):
@@ -1570,7 +1563,6 @@ def test_skill_install_adds_default_omp_profile_when_root_exists(
     rc = bn.cli.main(["skill", "install", "--mode", "copy"])
 
     assert rc == 0
-    assert (omp_root / "bn-kernel" / "SKILL.md").exists()
     assert (omp_root / "bn" / "SKILL.md").exists()
 
 
@@ -1590,7 +1582,7 @@ def test_skill_install_adds_omp_when_only_agent_directory_exists(
     monkeypatch.setattr(bn.cli, "omp_skills_dir", lambda: omp_root)
 
     assert bn.cli.main(["skill", "install", "--mode", "copy"]) == 0
-    assert (omp_root / "bn-kernel" / "SKILL.md").exists()
+    assert (omp_root / "bn" / "SKILL.md").exists()
 
 
 def test_skill_install_explicit_destination_never_writes_omp(
@@ -1610,7 +1602,7 @@ def test_skill_install_explicit_destination_never_writes_omp(
     )
 
     assert rc == 0
-    assert (explicit / "bn-kernel" / "SKILL.md").exists()
+    assert (explicit / "bn" / "SKILL.md").exists()
     assert not omp_root.exists()
 
 def test_version_flag_prints_version(capsys):
@@ -2901,7 +2893,6 @@ def test_foreground_session_start_reports_a_long_load_on_stderr_1036(monkeypatch
     assert "target: big   (pass -t big; id 1:1:1)" in captured.out
 
 
-
 @pytest.mark.parametrize("flag", ["--instance", "--instance-id"])
 def test_session_stop_accepts_instance_flag(monkeypatch, capsys, flag):
     # #456: after threading --instance through every command, cleanup naturally
@@ -3585,84 +3576,6 @@ def test_session_start_no_bndb_propagates_to_each_load(monkeypatch, tmp_path):
     assert {item["path"] for item in captured} == {str(a), str(b)}
 
 
-def test_class_list_invokes_op(monkeypatch):
-    captured = {}
-
-    def fake_call(args, op, params, **kwargs):
-        captured["op"] = op
-        captured["params"] = params
-        return 0
-
-    import bn.commands.cpp_class as cpp_class
-    monkeypatch.setattr(cpp_class, "_call", fake_call)
-    from bn.cli import build_parser
-    args = build_parser().parse_args(["class", "list", "--all", "--query", "Session"])
-    assert args.handler(args) == 0
-    assert captured["op"] == "class_list"
-    assert captured["params"]["include_all"] is True
-    assert captured["params"]["query"] == "Session"
-    assert "no_stl" not in captured["params"]   # flag absent unless passed
-
-    args = build_parser().parse_args(["class", "list", "--no-stl"])
-    assert args.handler(args) == 0
-    assert captured["params"]["no_stl"] is True
-
-
-def test_class_show_invokes_op(monkeypatch):
-    captured = {}
-
-    def fake_call(args, op, params, **kwargs):
-        captured["op"] = op
-        captured["params"] = params
-        return 0
-
-    import bn.commands.cpp_class as cpp_class
-    monkeypatch.setattr(cpp_class, "_call", fake_call)
-    from bn.cli import build_parser
-    args = build_parser().parse_args(["class", "show", "net::Session"])
-    assert args.handler(args) == 0
-    assert captured["op"] == "class_show"
-    assert captured["params"]["name"] == "net::Session"
-
-
-def _class_list_params(monkeypatch, *argv):
-    captured = {}
-
-    def fake_call(args, op, params, **kwargs):
-        captured.update(op=op, params=params)
-        return 0
-
-    import bn.commands.cpp_class as cpp_class
-    monkeypatch.setattr(cpp_class, "_call", fake_call)
-    from bn.cli import build_parser
-    args = build_parser().parse_args(["class", "list", *argv])
-    assert args.handler(args) == 0
-    assert captured["op"] == "class_list"
-    return captured["params"]
-
-
-def test_class_list_no_vendor_sends_the_named_namespaces_1040(monkeypatch):
-    params = _class_list_params(monkeypatch, "--no-vendor", "Poco, acme,")
-    assert params["no_vendor"] is True
-    assert params["vendor_prefixes"] == ["Poco", "acme"]
-    bare = _class_list_params(monkeypatch, "--no-vendor")
-    assert bare["no_vendor"] is True and "vendor_prefixes" not in bare
-    absent = _class_list_params(monkeypatch)
-    assert "no_vendor" not in absent and "vendor_prefixes" not in absent
-
-
-@pytest.mark.parametrize("spelling", ["--all", "--include-hidden"])
-def test_class_list_include_hidden_and_its_old_spelling_1040(monkeypatch, spelling):
-    assert _class_list_params(monkeypatch, spelling)["include_all"] is True
-
-
-def test_class_list_local_and_vtable_budget_are_forwarded_1040(monkeypatch):
-    params = _class_list_params(monkeypatch, "--local", "--vtable-budget", "2.5")
-    assert params["local_only"] is True and params["vtable_budget"] == 2.5
-    plain = _class_list_params(monkeypatch)
-    assert "local_only" not in plain and "vtable_budget" not in plain
-
-
 def test_admin_text_renderer_failure_becomes_clean_error(monkeypatch, capsys):
     # Admin commands build their result locally and render it WITHOUT going
     # through _call, so they must apply the SAME malformed-result guard _call has
@@ -3682,8 +3595,6 @@ def test_admin_text_renderer_failure_becomes_clean_error(monkeypatch, capsys):
     assert rc == 2
     err = capsys.readouterr().err
     assert "--format json" in err
-
-
 
 
 def test_instance_gc_json_carries_counts(monkeypatch, capsys):
@@ -4092,7 +4003,6 @@ def test_session_list_asks_strictly_and_reports_a_lossy_snapshot_as_unknown(
     assert "unsaved_targets" not in items[0]
     assert items[0]["unsaved_targets_unavailable"].startswith(
         "Unable to enumerate every open BinaryView tab")
-
 
 
 def test_session_list_counts_unsaved_targets_per_instance(
@@ -5383,7 +5293,6 @@ def test_the_probe_flag_reaches_the_WIRE_envelope_756(monkeypatch, tmp_path, cap
 # ---------------------------------------------------------------------------
 
 
-
 def _capture_target(monkeypatch, argv, env=None):
     """Run *argv* through `main` and return the target each request carried."""
     import bn.cli
@@ -5934,32 +5843,20 @@ def test_a_broken_ambient_default_is_judged_where_it_would_be_used(monkeypatch,
     satisfy it and neither can deleting the refusal.
 
     The unaffected half compares the WHOLE request, envelope and payload, not
-    just the exit code: `batch apply` writes the selector it will use into
-    the manifest it sends, so a whitespace ambient value that the resolver
-    had already ruled "not a selector" was still filled into the payload and
-    reached the bridge on a destructive op. An equality assertion over
-    (op, target, params) is what sees that; "rc 0" does not.
+    just the exit code: an equality assertion over (op, target, params) sees a
+    blank value filled into a payload; "rc 0" does not.
     """
     binary = tmp_path / "prog.bin"
     binary.write_bytes(b"\x7fELF\x00")
-    ops = [{"op": "set_comment", "address": "0x1000", "comment": "x"}]
-    bare = tmp_path / "bare.json"
-    bare.write_text(json.dumps({"ops": ops}), encoding="utf-8")
-    named = tmp_path / "named.json"
-    named.write_text(json.dumps({"target": "only.bin", "ops": ops}),
-                     encoding="utf-8")
 
     # Resolves its target FROM the ambient default (an explicit `-t` is absent,
     # so the single-open auto-pick would stand in for the broken value).
     resolving = (["function", "list"], ["close"])
     # Says what to act on some other way: a path to open, `--all`, the
-    # bridge-side single-open resolution, a manifest (whether or not it names
-    # a target of its own), every open target by construction.
+    # bridge-side single-open resolution, every open target by construction.
     naming_its_own = (["load", str(binary)],
                       ["close", "--all"],
                       ["save"],
-                      ["batch", "apply", str(bare), "--format", "json"],
-                      ["batch", "apply", str(named), "--format", "json"],
                       ["sections", "--all-targets", "--format", "json"])
 
     for argv in resolving:
@@ -5992,24 +5889,14 @@ def test_an_empty_ambient_value_never_reaches_the_bridge_as_a_selector(
     resolution and its #688 destructive gate, where `""` goes to whichever
     tab has focus.
 
-    Two places can carry a selector, and the first cut of this test only
-    watched one. `batch apply` puts the selector it will use inside the
-    manifest it sends, so a whitespace ambient value that had already been
-    ruled "not a selector" for the envelope was still written into the
-    PAYLOAD of a destructive op -- past the manifest's own empty-target
-    check, which runs before the fill. So the sweep reads both halves of
-    every request, and the verb list includes the one that fills a payload.
+    Two places can carry a selector -- the envelope and the params -- so the
+    sweep reads both halves of every request.
     """
     binary = tmp_path / "prog.bin"
     binary.write_bytes(b"\x7fELF\x00")
-    bare = tmp_path / "bare.json"
-    bare.write_text(json.dumps(
-        {"ops": [{"op": "set_comment", "address": "0x1000", "comment": "x"}]}),
-        encoding="utf-8")
 
     for argv in (["function", "list"], ["close"], ["close", "--all"],
                  ["save"], ["load", str(binary)],
-                 ["batch", "apply", str(bare), "--format", "json"],
                  ["sections", "--all-targets", "--format", "json"]):
         for label, kwargs in _BROKEN_AMBIENT:
             _rc, sent = _ambient_run(monkeypatch, argv, **kwargs)
@@ -7189,47 +7076,6 @@ def test_skill_install_rerun_keeps_the_requested_out_receipt(
     assert bn.cli.main(words[1:]) == 0
     assert json.loads(receipt.read_text())["installed"] is True
     assert not (store / source.name).is_symlink()
-
-
-def test_skill_install_and_doctor_report_the_bn_kernel_skill_dir(
-    tmp_path, monkeypatch, capsys
-):
-    """#1039 item 2: the bootstrap's `skill_dir` is printed where an agent can
-    find it after a kernel reset, and only for an entry holding this build."""
-    source_root = tmp_path / "bundled-skills"
-    kernel = source_root / "bn-kernel"
-    kernel.mkdir(parents=True)
-    (kernel / "SKILL.md").write_text("---\nname: bn-kernel\n---\n")
-    (kernel / "bootstrap.py").write_text("# bootstrap\n")
-    monkeypatch.setattr(bn.cli, "skills_source_dir", lambda: source_root)
-    claude_root = tmp_path / "claude" / "skills"
-    claude_root.mkdir(parents=True)
-    codex_home = tmp_path / "codex"
-    codex_home.mkdir()
-    monkeypatch.setattr(bn.cli, "claude_skills_dir", lambda: claude_root)
-    monkeypatch.setattr(bn.cli, "codex_home", lambda: codex_home)
-    monkeypatch.setattr(bn.cli, "codex_skills_dir", lambda: codex_home / "skills")
-    monkeypatch.setattr(bn.cli, "omp_config_root", lambda: tmp_path / "no-omp")
-    monkeypatch.setattr(bn.cli, "omp_agent_dir", lambda: tmp_path / "no-omp-agent")
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [])
-    # A stale link into an older checkout is not this build's bootstrap.
-    old = tmp_path / "old-checkout" / "bn-kernel"
-    old.mkdir(parents=True)
-    (codex_home / "skills").mkdir()
-    (codex_home / "skills" / "bn-kernel").symlink_to(old)
-
-    expected = [f"bn-kernel skill_dir: {claude_root / 'bn-kernel'}"]
-    assert bn.cli.main(["skill", "install"]) == 1
-    lines = capsys.readouterr().out.splitlines()
-    assert [line for line in lines if line.startswith("bn-kernel skill_dir:")] == expected
-
-    assert bn.cli.main(["doctor", "--format", "json"]) == 0
-    assert json.loads(capsys.readouterr().out)["bn_kernel_skill_dirs"] == [
-        str(claude_root / "bn-kernel")
-    ]
-    assert bn.cli.main(["doctor"]) == 0
-    lines = capsys.readouterr().out.splitlines()
-    assert [line for line in lines if line.startswith("bn-kernel skill_dir:")] == expected
 
 
 # --------------------------------------------------------------------------

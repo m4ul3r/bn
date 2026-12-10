@@ -26,8 +26,8 @@ import pytest
 # bridge's modules import real symbols from it -- under a randomized
 # collection order that turned into a suite-wide collection error. These two
 # imports are CLI-side and need no engine.
-from bn.formatters import (FAILED_MUTATION_STATUSES, _go_rename_summary,
-                           _mutation_summary)
+from bn.formatters import (FAILED_MUTATION_STATUSES, _mutation_summary,
+                           _project_link_summary)
 
 REPO = Path(__file__).resolve().parents[1]
 CLAUDE_MD = REPO / "CLAUDE.md"
@@ -100,7 +100,7 @@ def test_agent_docs_do_not_point_at_the_ghost_plugin_tree(doc: Path):
     assert "plugin/bn_agent_bridge" not in _doc_text(doc), doc
 
 
-@pytest.mark.parametrize("skill_name", ("bn", "bn-kernel"))
+@pytest.mark.parametrize("skill_name", ("bn",))
 def test_ordinary_skills_do_not_instruct_project_workflows(skill_name):
     """Project guidance must not arrive through the default skill installation."""
     root = REPO / "skills" / skill_name
@@ -117,8 +117,6 @@ def test_ordinary_skills_do_not_instruct_project_workflows(skill_name):
         assert "bn skill install projects" in text
 
 
-
-
 def test_project_skill_preserves_load_and_link_safety_guidance():
     text = _doc_text(REPO / "skills" / "bn-projects" / "SKILL.md")
     assert re.search(r"\A---\nname: bn-projects\n", text)
@@ -133,7 +131,6 @@ def test_project_skill_preserves_load_and_link_safety_guidance():
     assert "not full dynamic-loader emulation" in text
     assert "`RPATH`/`RUNPATH`" in text and "not inventoried" in text
     assert "`locations[]`" in text and "not persisted project-library links" in text
-    assert 'bn_kernel.session(instance="<owner-instance-id>", target="usr/bin/app")' in text
     assert "does not check or grant a license" in text
 
 
@@ -174,7 +171,6 @@ def _bullet(prefix: str) -> str:
     return " ".join(" ".join(bullet).split())
 
 
-# Shared with the kernel exit-error coverage in test_bn_kernel.py.
 _CLI_PACKAGE = REPO / "src" / "bn"
 # The two ways this package ends a process with a status of its own.
 _EXIT_CALLS = frozenset({"exit", "_exit", "SystemExit"})
@@ -195,61 +191,6 @@ def _result_positions(expr: ast.expr) -> list[ast.expr]:
     if isinstance(expr, ast.BoolOp):
         return [pos for value in expr.values for pos in _result_positions(value)]
     return [expr]
-
-
-def _int_literal(expr: ast.expr | None) -> int | None:
-    # `type(...) is int` and not isinstance: `True` is an int subclass, and
-    # `return True` is not a claim about an exit code.
-    if isinstance(expr, ast.Constant) and type(expr.value) is int:
-        return expr.value
-    return None
-
-
-def _codes_the_cli_can_return() -> dict[int, list[str]]:
-    """Every status this package can hand the shell as a LITERAL.
-
-    A total population -- every module under `src/bn`, no entry-point list and
-    no exemption -- because a sweep that reads only the functions someone
-    remembered is how a widened contract got past this file in the first place.
-
-    Two mechanisms, because the package uses both: a `return`, whose value
-    reaches the shell through `main()`; and a status handed to `sys.exit` /
-    `os._exit` / `SystemExit`, which is how argparse's refusal and
-    `__main__.py` deliver theirs. A return counts only when EVERY position it
-    can evaluate to is an int literal, so `return None if spilling else 100` --
-    a page limit, not a code -- is not one, and `return 7 if cond else 0` is.
-
-    What a literal sweep cannot see, stated rather than implied: a status
-    computed at run time (`sys.exit(main())`, `parser.exit(status)`) is not a
-    literal anywhere, and the code it carries is the one its callee returns,
-    which this population already holds. A code-less `exit()` is 0 by
-    definition, and 0 is documented.
-    """
-    codes: dict[int, list[str]] = {}
-
-    def record(code: int, path: Path, node: ast.AST) -> None:
-        codes.setdefault(code, []).append(f"{path.name}:{node.lineno}")
-
-    for path in sorted(_CLI_PACKAGE.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Return) and node.value is not None:
-                literals = [_int_literal(pos) for pos in _result_positions(node.value)]
-                if literals and all(code is not None for code in literals):
-                    for code in literals:
-                        record(code, path, node)
-                continue
-            call = node.exc if isinstance(node, ast.Raise) else node
-            if not isinstance(call, ast.Call):
-                continue
-            name = (call.func.attr if isinstance(call.func, ast.Attribute)
-                    else getattr(call.func, "id", None))
-            if name not in _EXIT_CALLS:
-                continue
-            for argument in call.args[:1]:
-                code = _int_literal(argument)
-                if code is not None:
-                    record(code, path, node)
-    return codes
 
 
 def test_mutation_exit_classifications():
@@ -274,24 +215,22 @@ def test_mutation_exit_classifications():
     # "the refusal is exit 3 whether it was raised up front or during apply"
     assert _mutation_exit_code(refused_up_front, _mutation_summary) == 3
     assert _mutation_exit_code(failed_at_apply, _mutation_summary) == 3
-    # "an op that counts through its own registered summary (`go rename`) is 0
-    #  only while those counters read" -- the REAL summary, because it DERIVES
+    # "an op that counts through its own registered summary (`project link`) is
+    #  0 only while those counters read" -- the REAL summary, because it DERIVES
     #  `measured` from those reads and a stub asserting `measured: True` makes
     #  the claim unfalsifiable at the point it stops being true.
-    go = {"kind": "go_rename", "preview": False, "success": True,
-          "committed": True, "results": []}
-    assert _mutation_exit_code({**go, "go_renamed_candidates": 7,
-                                "go_committed_count": 7, "go_verified_count": 7,
-                                "go_failed_count": 0}, _go_rename_summary) == 0
+    link = {"status": "verified", "success": True, "committed": True,
+            "linked": 7, "relinked": 0, "rebound": 0, "already_linked": 0,
+            "unresolved": []}
+    assert _mutation_exit_code(link, _project_link_summary) == 0
     # "...one whose counter arrives unreadable is `measured: false` and 4"
-    assert _mutation_exit_code({**go, "go_renamed_candidates": "many"},
-                               _go_rename_summary) == 4
+    assert _mutation_exit_code({**link, "linked": "many"},
+                               _project_link_summary) == 4
     # "So a single refused field is never 2: it still yields a verdict, and that
     #  verdict is 3 or 4." -- the failing half of the same arrangement.
     assert _mutation_exit_code(
-        {**go, "success": False, "committed": False,
-         "go_renamed_candidates": "many",
-         "results": [{"status": "verification_failed"}]}, _go_rename_summary) == 3
+        {**link, "success": False, "committed": False, "linked": "many",
+         "status": "verification_failed"}, _project_link_summary) == 3
     # "a mutation result this CLI cannot classify AT ALL ... so no verdict could
     #  be derived" -- and that really is what 2 is reserved for.
     from bn.transport import BridgeError
@@ -304,11 +243,12 @@ def test_unmeasured_summaries_disclose_the_missing_measurement():
 
     nothing_to_count = _mutation_summary({"success": True, "committed": True,
                                           "results": []})
-    counter_refused = _go_rename_summary(
-        {"kind": "go_rename", "preview": False, "success": True,
-         "committed": True, "go_renamed_candidates": "many", "results": []})
+    counter_refused = _project_link_summary(
+        {"status": "verified", "success": True, "committed": True,
+         "linked": "many", "relinked": 0, "rebound": 0, "already_linked": 0,
+         "unresolved": []})
     for field, summary in (("results[]", nothing_to_count),
-                           ("go_renamed_candidates", counter_refused)):
+                           ("linked", counter_refused)):
         assert summary["measured"] is False
         assert summary["dirty_after"] is True
         assert field in summary["first_error"]
@@ -532,15 +472,16 @@ def _exit_code_for(scenario: str) -> int:
     if scenario == "unreachable-bridge":
         return _exit_code_of_a_run(_RENAME_ARGV, None)
 
-    # The `own-summary` scenarios run the REAL `_go_rename_summary`, not a stub
+    # The `own-summary` scenarios run the REAL `_project_link_summary`, not a stub
     # that hardcodes `measured: True`. A stub made the doc's claim unfalsifiable
     # at exactly the point it stopped being true: the summary DERIVES `measured`
-    # from whether its six counters read, so "an op that counts through its own
+    # from whether its counters read, so "an op that counts through its own
     # summary stays measured" is a claim about that derivation, and a fake that
     # asserts the answer quotes the document back at itself. Both sides of the
     # derivation are scenarios, because the doc now states both.
-    go = {"kind": "go_rename", "preview": False, "success": True,
-          "committed": True, "results": []}
+    link = {"status": "verified", "success": True, "committed": True,
+            "linked": 7, "relinked": 0, "rebound": 0, "already_linked": 0,
+            "unresolved": []}
     shapes = {
         "verified": ({"success": True, "committed": True,
                       "results": [{"status": "verified"}]}, _mutation_summary),
@@ -555,14 +496,12 @@ def _exit_code_for(scenario: str) -> int:
         "unmeasured-preview": ({"success": True, "committed": False,
                                 "preview": True, "results": []},
                                _mutation_summary),
-        "own-summary": ({**go, "go_renamed_candidates": 7, "go_committed_count": 7,
-                         "go_verified_count": 7, "go_failed_count": 0},
-                        _go_rename_summary),
+        "own-summary": (link, _project_link_summary),
         # The same op, the same summary, one counter in a shape no count reads
         # out of: refused and disclosed by name, so a verdict still exists and
         # it is an unmeasured one.
-        "own-summary-refused": ({**go, "go_renamed_candidates": "many"},
-                                _go_rename_summary),
+        "own-summary-refused": ({**link, "linked": "many"},
+                                _project_link_summary),
     }
     result, summary = shapes[scenario]
     return _mutation_exit_code(result, summary)

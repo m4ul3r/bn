@@ -662,8 +662,6 @@ class _ShapeProbeBridge:
 _FIXTURE_SHAPE_SKIP_CELLS = (
     ("TestFunctionCreatePreviewHonesty", "test_preview_then_live_agree", False,
      "preview/live"),
-    ("TestBatchFunctionCreate", "test_batch_function_create_preview_then_live_atomic",
-     True, "atomic batch"),
     ("TestFunctionCreateSkippedAddress", "test_create_on_auto_skipped_address", False,
      "skipped-address"),
 )

@@ -85,19 +85,6 @@ def test_comment_list_text_is_one_line_end_to_end(fake_transport, capsys):
     assert row["comment"] == "line1\nline2"
 
 
-def test_render_tag_row_escapes_control_chars():
-    """#771: a tag's `data` is operator-supplied text (`tag add --data`); a
-    multi-line tag must not split the tag row (`tag get` / `tag list`)."""
-    from bn.formatters import _render_tag_list_text, _render_tag_row
-    tag = {"address": "0x2000", "scope": "address", "icon": "🎯",
-           "type": "Bookmarks", "data": "first\nsecond\x1b[0m"}
-    row = _render_tag_row(tag)
-    assert row.splitlines() == [row], row
-    assert "first\\nsecond\\x1b[0m" in row
-    listed = _render_tag_list_text([tag])
-    assert listed.splitlines() == [row], listed
-
-
 def test_render_local_list_escapes_local_name_control_chars():
     """#771: `local rename` can put a newline in a local's name; the `locals:`
     row must stay one physical line instead of becoming two."""
@@ -135,27 +122,6 @@ def test_render_comment_list_row_escapes_func_cell():
     out = _render_comment_list_text([{"address": "0x1000", "function": "fn\nname",
                                       "comment": "plain"}])
     assert out.splitlines() == ["0x1000  fn\\nname  plain"], out
-
-
-def test_render_tag_row_escapes_loc_type_and_icon_cells():
-    """#771 round 2: the tag row's other three settable cells split it just as
-    well as `data` did -- `tag type create <name> [--icon]` passes both through
-    to the view with no charset check, and the function-scope `loc` is a symbol
-    name. Every cell of the row goes through the same escaper."""
-    from bn.formatters import _render_tag_row
-    row = _render_tag_row({"scope": "function", "function": "fn\nname",
-                           "icon": "i\nc", "type": "Book\nmarks", "data": "plain"})
-    assert row.splitlines() == [row], row
-    assert row == "fn\\nname  [function]  i\\nc Book\\nmarks  plain", row
-
-
-def test_render_tag_types_text_escapes_name_and_icon():
-    """#771 round 2: `tag types` lists the same settable name/icon pair as the
-    tag row, so it stays one line per type too."""
-    from bn.formatters import _render_tag_types_text
-    out = _render_tag_types_text({"tag_types": [{"name": "Book\nmarks",
-                                                 "icon": "i\nc"}]})
-    assert out.splitlines() == ["i\\nc  Book\\nmarks"], out
 
 
 def test_render_local_list_header_escapes_function_name():
@@ -199,18 +165,6 @@ def test_render_name_address_rows_shows_basic_block_count():
     assert rows[2] == "0x403000  legacy  (16 bytes)"       # absent -> no blocks clause
 
 
-def test_render_function_bundle_text_pretty_prints_not_escaped():
-    """`bundle function --format text` must render readable multi-line JSON with a
-    note, not a single line of escaped JSON like the default fallback (#362)."""
-    from bn.formatters import _render_function_bundle_text
-    value = {"kind": "function_bundle",
-             "function": {"name": "login", "address": "0x401000"}}
-    out = _render_function_bundle_text(value)
-    assert out.count("\n") >= 2              # multi-line, not one escaped blob
-    assert '"name": "login"' in out          # readable, indented JSON
-    assert "function bundle" in out.lower()  # the note
-
-
 def test_parser_default_formats():
     parser = bn.cli.build_parser()
 
@@ -225,7 +179,6 @@ def test_parser_default_formats():
     assert parser.parse_args(["skill", "install"]).mode == "symlink"
     assert parser.parse_args(["skill", "uninstall"]).format == "text"
     assert parser.parse_args(["plugin", "uninstall"]).format == "text"
-    assert parser.parse_args(["bundle", "function", "sub_401000"]).format == "json"
 
     # Mutations default to JSON per the documented convention; the text
     # summary is one --format text away when needed.
@@ -240,7 +193,6 @@ def test_parser_default_formats():
     assert parser.parse_args(["struct", "field", "set", "S", "0", "f", "uint32_t"]).format == "json"
     assert parser.parse_args(["struct", "field", "rename", "S", "old", "new"]).format == "json"
     assert parser.parse_args(["struct", "field", "delete", "S", "f"]).format == "json"
-    assert parser.parse_args(["batch", "apply", "manifest.json"]).format == "json"
     assert parser.parse_args(["function", "create", "0x401000"]).format == "json"
 
 
@@ -401,99 +353,6 @@ def test_render_field_xrefs_text_paging_note_532():
     assert "page position not stated" in out_impossible and "offset + returned exceeds total" in out_impossible
 
 
-def test_render_virtual_call_text_includes_method_address_533():
-    # #533: the text output must show the concrete jump target (method_address) --
-    # the pointer's VALUE, distinct from vtable_entry (the slot's address).
-    from bn.formatters import _render_virtual_call_text
-    value = {
-        "callsite": "0x40115d", "caller": "consumer",
-        "slot_offset": "0x18", "slot_index": 3, "factory": "makeProvider",
-        "candidates": [{
-            "provider": "libprov.so", "class": "Provider",
-            "vtable": "0x9000", "vtable_entry": "0x9020",
-            "method": "doWork", "method_address": "0x4100",
-        }],
-        "ambiguous": False, "resolved": True,
-    }
-    out = _render_virtual_call_text(value)
-    assert "0x4100" in out            # method_address rendered
-    assert "0x9020" in out            # vtable_entry still shown, distinct
-    assert "doWork" in out
-
-
-def test_render_virtual_call_text_handles_int_and_missing_method_address_533():
-    from bn.formatters import _render_virtual_call_text
-    # int method_address is hex-formatted; a None one renders without crashing.
-    value = {
-        "callsite": "0x1000", "caller": "c", "slot_offset": "0x8", "slot_index": 1,
-        "factory": None,
-        "candidates": [
-            {"class": "A", "method": "m", "vtable": "0x1", "vtable_entry": "0x2",
-             "provider": "p", "method_address": 0x4200},
-            {"class": "B", "method": "n", "vtable": "0x3", "vtable_entry": "0x4",
-             "provider": "p", "method_address": None},
-        ],
-        "ambiguous": True, "resolved": False,
-    }
-    out = _render_virtual_call_text(value)
-    assert "0x4200" in out            # int -> hex
-    assert "B" in out and "n" in out  # missing method_address still renders the line
-
-
-def test_render_virtual_call_text_surfaces_warnings_alongside_candidates():
-    # #706 follow-up (round-2 finding 9): a `resolved: true` result can still
-    # carry a `warnings` entry (a DIFFERENT provider's vtable scan was
-    # capped before it reached this slot) -- must render alongside the
-    # resolved candidate, not only in the empty-candidates branch.
-    from bn.formatters import _render_virtual_call_text
-    value = {
-        "callsite": "0x1000", "caller": "consumer", "slot_offset": "0x10",
-        "slot_index": 2, "factory": None,
-        "candidates": [{
-            "provider": "self", "class": "Provider", "vtable": "0x9000",
-            "vtable_entry": "0x9010", "method": "doWork", "method_address": "0x4100",
-        }],
-        "ambiguous": False, "resolved": True,
-        "warnings": ["resolution may be incomplete: slot 2 is beyond the recovered "
-                     "vtable window (scan capped at 2 slots) in at least one OTHER "
-                     "provider that was not fully scanned for this slot -- it could "
-                     "supply an additional candidate not reflected in "
-                     "`resolved`/`ambiguous`"],
-    }
-    out = _render_virtual_call_text(value)
-    assert "doWork" in out
-    assert "warning:" in out
-    assert "resolution may be incomplete" in out
-
-
-def test_render_virtual_call_text_shows_typed_reason_code_822():
-    # #822: the prose alone cannot be branched on, so the typed discriminator
-    # renders alongside it in parens -- the `hlil: null (reason_code)` shape.
-    from bn.formatters import _render_virtual_call_text
-    truncated = {
-        "callsite": "0x1000", "caller": "consumer", "slot_offset": "0x230",
-        "slot_index": 70, "factory": None, "candidates": [], "resolved": False,
-        "unresolved_reason": "slot 70 is beyond the recovered vtable window (scan capped at "
-                            "64 slots) in at least one provider -- the target method may "
-                            "exist past the cap rather than being genuinely unresolvable",
-        "unresolved_reason_code": "vtable_scan_truncated",
-    }
-    out = _render_virtual_call_text(truncated)
-    assert "unresolved:" in out
-    assert "(vtable_scan_truncated)" in out
-
-    # An absent slot carries the code with the generic hint (no prose), so a
-    # reader still sees WHY nothing resolved.
-    absent = {
-        "callsite": "0x1000", "caller": "consumer", "slot_offset": "0x28",
-        "slot_index": 5, "factory": None, "candidates": [], "resolved": False,
-        "unresolved_reason_code": "slot_not_present",
-    }
-    out = _render_virtual_call_text(absent)
-    assert "(slot_not_present)" in out
-    assert "no provider class implements this slot" in out
-
-
 def test_render_callsites_shows_null_hlil_reason_and_variadic_hint():
     # #557 + #558: text output surfaces the null-hlil reason code and the
     # variadic-callee steer.
@@ -595,17 +454,18 @@ def _callsite_row(call_addr: str) -> dict:
     }
 
 
-@pytest.mark.parametrize("field", ["address", "class_name", "address_point"])
-def test_callsites_unreadable_vtable_hint_falls_back_with_disclosure(field):
+@pytest.mark.parametrize("field", ["address", "objects"])
+def test_callsites_unreadable_vtable_label_falls_back_with_disclosure(field):
     from bn.formatters import _render_callsites_text
-    table = {"address": "0x401018", "class_name": "Widget",
-             "address_point": "0x401010", "evidence": "elf_symbol_size",
-             field: {"unreadable": True}}
+    row = {"address": "0x401018", "evidence": "elf_symbol_size",
+           "objects": [{"object": "_ZTV6Widget", "label": "vtable for Widget",
+                        "kind": "vtable", "object_address": "0x401000", "size": 64}],
+           field: {"unreadable": True}}
     out = _render_callsites_text({
         "items": [], "total": 0, "callee_data_ref_count": 1,
-        "callee_data_refs": ["0x401018"], "callee_data_ref_vtables": [table],
+        "callee_data_refs": ["0x401018"], "callee_data_ref_objects": [row],
     })
-    assert "bn class show" not in out
+    assert "vtable for Widget" not in out
     assert "`bn xrefs 0x401018`" in out
     assert f"malformed {field} field" in out
 
@@ -618,17 +478,6 @@ def test_render_callsites_lists_the_other_containing_functions_998():
     assert "also_in: f2 @ 0x4000f0" in out
     assert "also_in" not in _render_callsites_text(
         {"items": [{**row, "also_in": []}], "total": 1, "has_more": False})
-
-
-def test_render_class_card_shows_the_vtable_address_point_998():
-    from bn.formatters import _render_one_class
-    rec = {"name": "Dispatcher", "confidence": "rtti", "methods": [],
-           "vtable": {"address": "0x41fc40", "address_point": "0x41fc50", "slots": []},
-           "secondary_vtables": [{"address": "0x41fd00", "address_point": "0x41fd10",
-                                  "offset_to_top": -8, "slots": []}]}
-    out = _render_one_class(rec)
-    assert out.splitlines()[0] == "class Dispatcher  (vtable @ 0x41fc40, address point 0x41fc50)"
-    assert "  secondary vtable @ 0x41fd00 (address point 0x41fd10) (offset-to-top -8):" in out
 
 
 def test_render_callsites_footer_on_partial_last_page():
@@ -878,183 +727,8 @@ def test_render_values_non_dict_function_and_values_degrade():
     assert "possible values: <malformed: 'bad'>" in out
 
 
-def test_render_class_show_non_dict_members_degrade():
-    from bn.formatters import _render_class_show_text
-    out = _render_class_show_text({
-        "name": "Widget", "bases": ["bad"],
-        "methods": ["bad"],
-        "vtable": {"address": "0x1", "slots": ["bad"]},
-        "instances": {"construction_sites": ["bad"], "stored_globals": ["bad"]},
-    })
-    assert "class Widget" in out
-    assert "'bad'" in out
-
-
-def test_render_class_list_dict_base_rows_render_names():
-    # "bases" arrives as name-dicts (what class show already renders); the list
-    # renderer must not blow up joining them as strings.
-    from bn.formatters import _render_class_list_text
-    out = _render_class_list_text(
-        {"items": [{"name": "Widget", "bases": [{"name": "Base"}]}]})
-    assert "Base" in out
-
-
-def test_render_surface_non_dict_summary_degrades():
-    from bn.formatters import _render_surface_text
-    out = _render_surface_text({"summary": "bad"})
-    # A clean scan with nothing to report prints all zeros; a malformed summary
-    # must not render byte-identically to it.
-    assert "hidden surface: ? init section(s)" in out
-    assert "malformed summary field" in out
-    assert out != _render_surface_text({})
-
-
-def test_render_surface_keeps_resolved_label_table_without_missing_candidates_1017():
-    from bn.formatters import _render_surface_text
-
-    table = {"address": "0x402020", "section": ".rodata", "entries": 4,
-             "resolved_functions": 4, "missing_functions": 0,
-             "slots": ["0x4011c7", "0x4011bf", "0x4011b7", "0x4011ae"]}
-    value = {"summary": {"init_sections": 0, "candidate_tables": 1,
-                         "missing_function_candidates": 0},
-             "candidate_tables": [table], "missing_function_candidates": []}
-    resolved = _render_surface_text(value)
-    assert any("0x402020" in line and "entries=4" in line and "fn=4" in line
-               and "missing=0" in line for line in resolved.splitlines())
-    # `via table:` explains why an unrecovered target was nominated. It is
-    # not a per-slot rendering of a table whose labels BN already recovered.
-    assert "via table:" not in resolved
-    assert all(address not in resolved for address in table["slots"])
-
-    missing = {"address": "0x4011c7", "section": ".text", "aligned": False,
-               "decode_depth": 4, "code_likely": False,
-               "provenance": "table:0x402020"}
-    unresolved = _render_surface_text({
-        **value,
-        "summary": {**value["summary"], "missing_function_candidates": 1},
-        "candidate_tables": [{**table, "resolved_functions": 3, "missing_functions": 1}],
-        "missing_function_candidates": [missing],
-    })
-    assert any("0x4011c7" in line and "via table:0x402020" in line
-               for line in unresolved.splitlines())
-
-
-def test_render_surface_code_ref_candidate_names_its_site_and_count_967():
-    from bn.formatters import _render_surface_text
-    row = {"address": "0x401158", "section": ".text", "aligned": True, "decode_depth": 16,
-           "code_likely": True, "provenance": "code_ref:install@0x401204",
-           "referenced_from": [{"address": "0x401204", "function": "install"},
-                               {"address": "0x401210", "function": "install"}],
-           "referenced_from_total": 3}
-    out = _render_surface_text({"summary": {"missing_function_candidates": 1},
-                                "missing_function_candidates": [row]})
-    line = next(ln for ln in out.splitlines() if "0x401158" in ln)
-    assert "code_ref:install@0x401204" in line
-    assert "+2 more site(s)" in line
-
-
-def _surface_value(**table_fields):
-    table = {"address": "0x403d20", "section": ".data.rel.ro", "entries": 5,
-             "resolved_functions": 5, "missing_functions": 0, **table_fields}
-    return {"summary": {"init_sections": 0, "candidate_tables": 1,
-                        "missing_function_candidates": 0,
-                        "vtable_labels": {"status": "ok", "symtab": True, "objects": 1,
-                                          "reason": None}},
-            "candidate_tables": [table], "missing_function_candidates": []}
-
-
-def test_render_surface_labels_a_table_by_elf_vtable_extent_1017():
-    from bn.formatters import _render_surface_text
-    out = _render_surface_text(_surface_value(
-        elf_vtables=[{"object": "_ZTV5Short", "label": "vtable for Short",
-                      "kind": "vtable", "object_address": "0x403d10", "size": 32,
-                      "first_entry": "0x403d20", "entries_inside": 2}],
-        entries_outside_elf_vtables=3, extends_past_elf_vtable=True))
-    lines = out.splitlines()
-    row = lines.index(next(ln for ln in lines if ln.startswith("  0x403d20 ")))
-    assert lines[row + 1] == ("    in vtable for Short (_ZTV5Short @ 0x403d10, 32 bytes): "
-                              "2 entries from 0x403d20")
-    assert lines[row + 2].startswith("    3 entries outside every ELF vtable object -- "
-                                     "the run continues past the object's st_size")
-    # A complete .symtab read needs no census note.
-    assert "vtable labels:" not in out
-
-
-@pytest.mark.parametrize("census,expected", [
-    ({"status": "ok", "symtab": False, "objects": 0, "reason": "no .symtab (stripped): x"},
-     "vtable labels: none -- no .symtab (stripped): x"),
-    ({"status": "ok", "symtab": False, "objects": 2, "reason": "no .symtab (stripped): x"},
-     "vtable labels: partial -- no .symtab (stripped): x"),
-    ({"status": "over_budget", "symtab": False, "objects": 0, "reason": "too many"},
-     "vtable labels: none -- too many"),
-    ({"status": "ok", "symtab": True, "objects": 0, "reason": "defines none"}, None),
-])
-def test_render_surface_says_why_tables_are_unlabelled_1017(census, expected):
-    from bn.formatters import _render_surface_text
-    value = _surface_value()
-    value["summary"]["vtable_labels"] = census
-    lines = [ln.strip() for ln in _render_surface_text(value).splitlines()]
-    notes = [ln for ln in lines if ln.startswith("vtable labels:")]
-    assert notes == ([expected] if expected else [])
-
-
-def test_render_surface_discloses_hidden_vtable_tables_1017():
-    from bn.formatters import _render_surface_text
-    value = _surface_value()
-    value["candidate_tables"] = []
-    value["summary"].update(candidate_tables=0, vtable_tables_hidden=2)
-    out = _render_surface_text(value)
-    assert ("2 table(s) lying wholly inside ELF vtable objects hidden (--hide-vtables); "
-            "their missing slots stay listed as candidates") in out
-
-
-def test_render_surface_says_resolved_slots_are_inside_a_function_body_1017():
-    from bn.formatters import _render_surface_text
-    out = _render_surface_text(_surface_value(
-        entries=4, resolved_functions=4, resolved_entries=0, resolved_interior=4,
-        interior_functions=[{"address": "0x401130", "name": "dispatch"}],
-        interior_functions_total=1))
-    assert ("fn=4 (4 inside 1 function body, not entries: dispatch @ 0x401130)  missing=0"
-            in out)
-    entries = _render_surface_text(_surface_value(resolved_entries=5, resolved_interior=0))
-    assert "inside" not in entries
-
-
-def test_render_surface_store_lines_and_routed_verify_command():
-    from bn.formatters import _render_surface_text
-    stores = [{"function": "init_steps", "address": hex(0x400958 + 4 * i),
-               "destination": f"[arg1 + {hex(0x10 + 8 * i)}]"} for i in range(4)]
-    row = {"address": "0x4008e0", "section": ".text", "aligned": True, "decode_depth": 16,
-           "code_likely": True, "provenance": "code_ref:init_steps@0x400950",
-           "stored_to": stores, "stored_to_total": 6}
-    command = "`bn -i lab -t steps disasm 0x4008e0 --linear 16`"
-    value = {"summary": {"missing_function_candidates": 1},
-             "missing_function_candidates": [row],
-             "next_action": f"verify with {command} (the first candidate), then "
-                            "`function create`"}
-    lines = _render_surface_text(value).splitlines()
-    at = lines.index("    stored to [arg1 + 0x10] in init_steps @ 0x400958")
-    # #1046 review: four stores listed of six; the remainder is stated.
-    assert lines[at + 4] == "    +2 more store(s) of this address not listed"
-    assert "member" not in "\n".join(lines)
-    # #1033 / #1046 review: the footer prints the bridge's command as routed by
-    # the CLI, unchanged.
-    assert lines[-1].endswith(f"verify with {command} (the first candidate), then "
-                              "`function create`.)")
-    # All stores listed: no remainder line. Unreadable total: disclosed.
-    whole = _render_surface_text({**value, "missing_function_candidates": [
-        {**row, "stored_to_total": 4}]})
-    assert "more store(s)" not in whole
-    skewed = _render_surface_text({**value, "missing_function_candidates": [
-        {**row, "stored_to_total": "many"}]})
-    assert "(more stores of this address may exist: the total is unreadable)" in skewed
-    assert "malformed stored_to_total field" in skewed
-
-
 def test_callsites_note_names_construction_vtables_by_extent_1018():
     from bn.formatters import _callsites_data_ref_note
-    named = {"address": "0x404ba8", "class_name": "Square", "vtable_address": "0x404b88",
-             "address_point": "0x404b98", "evidence": "elf_symbol_size"}
     ztc = {"address": "0x404a38", "evidence": "elf_symbol_size", "objects": [
         {"object": "_ZTC1D0_1B", "label": "construction vtable for B-in-D",
          "kind": "construction_vtable", "object_address": "0x404a20", "size": 112}]}
@@ -1063,24 +737,21 @@ def test_callsites_note_names_construction_vtables_by_extent_1018():
         {"object": "_ZTV5Alias", "label": "vtable for Alias", "kind": "vtable",
          "object_address": "0x404a20", "size": 512}]}
     note = _callsites_data_ref_note(
-        4, ["0x404ba8", "0x404a38", "0x404c00", "0x405000"],
-        [named], [ztc, overlap],
+        3, ["0x404a38", "0x404c00", "0x405000"], [ztc, overlap],
         {"status": "ok", "symtab": True, "objects": 3, "reason": None})
     lines = note.splitlines()
-    assert lines[1] == ("  0x404ba8: inside the named vtable for Square (primary address "
-                        "point 0x404b98); inspect its class layout with `bn class show -- Square`")
-    assert lines[2] == ("  0x404a38: inside construction vtable for B-in-D (_ZTC1D0_1B @ "
-                        "0x404a20, 112 bytes) by ELF symbol size; class navigation is "
-                        "not proven, so inspect references to this data location with "
-                        "`bn xrefs 0x404a38` (not a virtual-caller list)")
-    assert lines[3].startswith("  0x404c00: inside overlapping ELF objects construction vtable "
+    assert lines[1] == ("  0x404a38: inside construction vtable for B-in-D (_ZTC1D0_1B @ "
+                        "0x404a20, 112 bytes) by ELF symbol size; inspect references to "
+                        "this data location with `bn xrefs 0x404a38` (not a virtual-caller "
+                        "list)")
+    assert lines[2].startswith("  0x404c00: inside overlapping ELF objects construction vtable "
                                "for B-in-D (_ZTC1D0_1B @ 0x404a20, 112 bytes), vtable for Alias")
-    assert lines[4].startswith("  0x405000: table identity unknown")
-    assert len(lines) == 5
+    assert lines[3].startswith("  0x405000: table identity unknown")
+    assert len(lines) == 4
     # No slot number is claimed for any row (#1046: split out after three rounds).
     assert "slot" not in note
-    # Every printed command is one of the two runnable forms.
-    assert {cmd.split()[1] for cmd in re.findall(r"`(bn [^`]+)`", note)} == {"class", "xrefs"}
+    # Every printed command is the one runnable form.
+    assert {cmd.split()[1] for cmd in re.findall(r"`(bn [^`]+)`", note)} == {"xrefs"}
 
 
 @pytest.mark.parametrize("census,shown", [
@@ -1090,21 +761,9 @@ def test_callsites_note_names_construction_vtables_by_extent_1018():
 ])
 def test_callsites_note_discloses_why_extents_are_unknown_1018(census, shown):
     from bn.formatters import _callsites_data_ref_note
-    note = _callsites_data_ref_note(1, ["0x404978"], [], [], census)
+    note = _callsites_data_ref_note(1, ["0x404978"], [], census)
     assert note.splitlines()[1].startswith("  0x404978: table identity unknown")
     assert (f"  (vtable extents: {census['reason']})" in note.splitlines()) is shown
-
-
-def test_render_orient_non_dict_target_and_kind_breakdown_degrade():
-    from bn.formatters import _render_orient_text
-    out = _render_orient_text({"target": "bad",
-                               "imports_summary": {"total": 3, "by_kind": ["bad"]}})
-    assert "orientation: <target>" in out
-    assert "imports: 3" in out
-    # A malformed breakdown NESTED inside a well-formed imports_summary renders
-    # the same line the breakdown simply being absent does, so it is recorded at
-    # the same choke point and named in the same note as the top-level skew.
-    assert "malformed by_kind, target fields" in out
 
 
 def test_render_cfg_non_dict_nested_fields_degrade():
@@ -1155,34 +814,6 @@ def test_render_local_list_malformed_items_alias_keeps_the_retained_alias_rows()
     assert "count" in out
     assert "no locals" not in out
     assert "malformed items field" in out
-
-
-def test_render_class_list_malformed_items_alias_is_disclosed_not_zero():
-    from bn.formatters import _render_class_list_text
-    out = _render_class_list_text({"items": "bad", "classes": [{"name": "Widget"}],
-                                   "total": 1})
-    assert "Widget" in out
-    assert "classes: 0 shown of 1" not in out
-    assert "malformed items field" in out
-
-
-def test_render_orient_non_string_sample_sections_do_not_raise():
-    from bn.formatters import _render_orient_text
-    out = _render_orient_text({"strings_sample": {"items": [], "sample_sections": [1, 2]}})
-    assert "from 1, 2" in out
-
-
-def test_render_orient_non_list_strings_sample_items_is_disclosed_not_counted():
-    from bn.formatters import _render_orient_text
-    out = _render_orient_text({"strings_sample": {"items": "abc"}})
-    assert "sample 3 of 3" not in out          # 3 characters are not 3 strings
-    assert "malformed items field" in out
-
-
-def test_render_orient_non_dict_imports_summary_is_disclosed_not_dropped():
-    from bn.formatters import _render_orient_text
-    out = _render_orient_text({"imports_summary": "bad"})
-    assert "malformed imports_summary field" in out
 
 
 def test_render_data_symbols_non_dict_row_degrades():
@@ -2210,7 +1841,6 @@ def _raw_payload_also_rendered(name):
 # absorbed. That false premise was round 11's blocker.
 _COMPOSED_ENTRY_POINTS = {
     "_mutation_summary": "_render_mutation_summary_text",
-    "_go_rename_summary": "_render_mutation_summary_text",
     "_project_link_summary": "_render_mutation_summary_text",
     "_project_finding_summary": "_render_mutation_summary_text",
     "_add_mutation_ok": "_render_mutation_text",
@@ -4002,89 +3632,6 @@ def test_every_population_context_actually_reaches_the_read_it_was_recorded_for(
         f"cannot fail there: {unreached[:8]}")
 
 
-# The keys `_go_rename_summary` reads that are NOT counts: a kind discriminator,
-# three flags, a message and the failure listing, plus the seven keys the paired
-# renderer reads back off the summary it produced. Declared here so the runtime
-# read set below can be split, and so a NEW key has to arrive in one bucket or
-# the other deliberately.
-_GO_RENAME_NON_COUNT_READS = {
-    "kind", "committed", "preview", "success", "rolled_back", "message",
-    "results", "prototype_user_type_residue",
-    "changed_count", "verified_count", "noop_count", "failed_count",
-    # #1012: read only by the composed renderer, derived from generic result
-    # rows; never an input counter of the go-rename summary.
-    "reverted_count",
-    "measured", "dirty_after", "first_error",
-    # M-03: the paired renderer reads the split-host listing back off the
-    # summary; a listing, not a count, and absent on every `go rename`.
-    "overlapping_functions",
-    # Command-specific disclosure container, built from the captured counters.
-    "go_rename",
-    # #964: the paired renderer reads the per-type `types declare` disclosure
-    # back off the summary; a listing, not a count, and absent on every `go rename`.
-    "declared_types",
-    # #999 item 4 / #993 item 3: the paired renderer reads the `struct field
-    # set` replaced-member listing and the `class apply-types` plan back off the
-    # summary; listings, not counts, and absent on every `go rename`.
-    "replaced_members", "class_apply_types",
-    # #993 review round 2: the rolled-back declare's kept library imports.
-    "kept_library_imports",
-    # #1042 review: the paired renderer prints how a name an op was given
-    # resolved (`note: resolved …`); a listing, not a count, and absent on
-    # every `go rename`.
-    "resolved_symbol", "resolved_symbols",
-    # #997 item 2: the paired renderer reads the fall-through create warnings
-    # back off the summary; a listing, not a count, and absent on every `go rename`.
-    "fallthrough_entries",
-    # #999 item 5: the paired renderer reads the ops a --preview left out back
-    # off the summary; a listing, not a count, and absent on every `go rename`.
-    "preview_skipped",
-    # #966: deletion outcomes are a listing, not a go-rename count.
-    "function_deletions",
-    # #1068 (pinned under #1070): the paired renderer reads the `project link`
-    # and `project finding` disclosure containers back off the summary. Each is
-    # built by its OWN transform (`_project_link_summary` /
-    # `_project_finding_summary`) from counters that transform reads through
-    # `_nonnegative_count` and folds into its own `measured`; neither is an
-    # input counter of the go-rename summary, and both are absent on every
-    # `go rename`.
-    "project_link", "project_finding",
-}
-
-
-def test_every_count_the_go_rename_summary_decides_on_is_covered_by_measured():
-    """`measured` is derived from the counter reads, so a counter read OUTSIDE
-    that loop is a counter `measured` does not cover -- and a fabricated 0 from
-    such a read is this op's "nothing changed, do not save" verdict (#683).
-
-    A SET, not a number, and discovered by RUNNING the transform rather than by
-    matching its source: `_KeyProbe` reports the keys the composed entry point
-    actually asked for, so a seventh counter read appears here however it is
-    spelled -- `int(value.get(...))`, an isinstance-guarded coercion, an alias
-    hop -- and lands in neither bucket. Both injection forms round 12 used moved
-    only re-baselineable size counters before this existed.
-
-    Deliberately NOT derived from `_count_field` call sites: a population taken
-    from the choke point cannot fail on a read that skipped the choke point,
-    which is the whole defect class this file keeps re-finding."""
-    from bn import formatters
-
-    read = {key for label, _, key, _, _ in _runtime_population()
-            if label.split("(")[0] == "_go_rename_summary"}
-    counters = set(formatters._GO_RENAME_COUNTERS)
-    assert counters <= read, (
-        f"{sorted(counters - read)} is declared a `go rename` counter and the "
-        "composed transform never reads it -- the loop that decides `measured` "
-        "has stopped covering it")
-    stray = sorted(read - counters - _GO_RENAME_NON_COUNT_READS)
-    assert not stray, (
-        f"the go-rename summary reads {stray}, which is in neither "
-        "_GO_RENAME_COUNTERS nor the declared non-count reads. If it is a "
-        "counter it must be read through the loop that decides `measured`, or "
-        "an unreadable one fabricates a 0 into a DECISION key; if it is not, "
-        "add it to _GO_RENAME_NON_COUNT_READS and say why in the commit.")
-
-
 def _count_helper_sites():
     """Every `(function, literal key)` the module reads through a COUNT helper.
 
@@ -4194,68 +3741,6 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
         f"so the disclosure arrives after the decision: {fabricated}")
 
 
-def test_the_call_window_never_states_a_resume_offset_it_could_not_derive():
-    """The evidence card's own resume hint, which the differential above skips
-    because the `has_more` branch is not open in the recorded context.
-
-    Same harm as the paging footer's invented offset: `--offset 3` derived from
-    an unreadable page position sends an agent paging from a window the payload
-    never stated -- it re-reads what it has, or loops on the first page. The
-    refusal states the position as unreadable instead."""
-    from bn import formatters
-
-    def card(offset):
-        return formatters._render_function_evidence_text({
-            "function": {"name": "log_printf", "address": "0x401000"},
-            "calls": [{"address": "0x401010", "operation": "LLIL_CALL",
-                       "direct": True}],
-            "total_calls": 9, "matched_calls": 9, "offset": offset,
-            "has_more": True,
-        })
-
-    readable = card(4)
-    assert "rerun with --offset 5" in readable, readable
-
-    refused = card("bad")
-    assert "page position unreadable" in refused, refused
-    assert "--offset" not in refused.split("\n! malformed")[0], refused
-
-
-def test_the_go_rename_nothing_to_do_line_never_states_a_count_it_could_not_read():
-    """The one `_stated_count` site the differential above cannot reach: this
-    branch renders only when `go_renamed_candidates` is a readable zero, and the
-    recorded population context opens the detail branch instead.
-
-    The line is the actionable one on this op -- "nothing to do" is what a
-    caller stops on -- so the two numbers it offers as the REASON must not be
-    fabricated. A skewed `defined_count` used to render "(0 defined at pcln
-    addresses)", which reads as "this binary has no Go symbol table" rather
-    than "I could not read that count"."""
-    from bn import formatters
-
-    def nothing_to_do(**over):
-        return formatters._render_go_rename_text({
-            "kind": "go_rename", "success": True, "committed": True,
-            "go_renamed_candidates": 0, "defined_count": 7,
-            "skipped_user_named": 2, **over,
-        })
-
-    readable = nothing_to_do()
-    assert "(7 defined at pcln addresses, 2 already user-named)" in readable, readable
-
-    for key in ("defined_count", "skipped_user_named", "skipped_interior_pc",
-                "skipped_already_named"):
-        # The last two only render when the bridge reported the bucket, and a
-        # bucket it reported in a shape no count reads must reach the line as
-        # `?` -- an unreadable skip count rendered as a real 0 would put the
-        # envelope's two-totals defect back on the one line a caller stops on.
-        refused = nothing_to_do(**{key: "lots"})
-        body = refused.split("\n! malformed")[0]
-        assert "? " in body or "(? " in body, (key, refused)
-        assert body != readable, (key, refused)
-        assert f"malformed {key} field" in refused, refused
-
-
 def test_the_function_count_line_never_states_a_count_it_could_not_read():
     """The widest `--count` line in the CLI, and the last one reading raw.
 
@@ -4336,7 +3821,8 @@ def test_the_function_count_line_never_states_a_count_it_could_not_read():
 # residue over an already-disclosed value rather than a fabricated number.
 # The payload's own counts are never read raw.
 # 39 -> 31: eight spellings went with the renderers that carried them.
-_RAW_COUNT_SPELLINGS = 31
+# 31 -> 16: the class, evidence, go, tag and orient renderers were removed.
+_RAW_COUNT_SPELLINGS = 16
 
 
 def test_the_raw_count_residue_is_exactly_this_big():
@@ -4751,78 +4237,19 @@ def test_the_malformed_disclosure_never_fires_on_a_well_formed_payload():
 
 def test_well_formed_realistic_payloads_carry_no_disclosure():
     # The mirror again, on data shaped like reality rather than one key at a
-    # time: an empty listing, a 0-import target and a zero-class result are all
+    # time: an empty listing and a 0-import target are all
     # CORRECT empty answers.
     from bn import formatters
     clean = [
         formatters._render_imports_summary_text(
             {"total_symbols": 0, "needed_libraries": [], "namespaces": {}, "by_kind": {}}),
-        formatters._render_class_list_text({"items": [], "total": 0}),
         formatters._render_local_list_text(
             {"function": {"name": "f", "address": "0x1"}, "items": []}),
-        formatters._render_surface_text(
-            {"summary": {"init_sections": 0, "candidate_tables": 0,
-                         "missing_function_candidates": 0}}),
         formatters._render_cfg_text(
             {"function": {"name": "f", "address": "0x1"}, "view": "mlil",
              "blocks": [{"start": "0x1", "insns": [{"address": "0x1", "text": "nop"}], "edges": []}]}),
-        formatters._render_class_show_text(
-            {"name": "Widget", "bases": [], "methods": [], "confidence": "rtti"}),
     ]
     assert not [out for out in clean if "malformed" in out]
-
-
-def test_class_show_skewed_primary_vtable_slots_say_more_than_the_empty_case():
-    # This one was introduced BY this PR: converting `for s in vt["slots"]` to a
-    # bare coercion turned base's loud failure into a class card that printed a
-    # vtable address and then nothing at all -- strictly LESS than the
-    # genuinely-empty case, which at least explains why no slots resolved. A
-    # subscript lookup also hid it from the first version of the coercion guard.
-    from bn.formatters import _render_class_show_text
-    base = {"name": "Widget", "confidence": "rtti", "vtable": {"address": "0x10"}}
-    skewed = _render_class_show_text({**base, "vtable": {"address": "0x10", "slots": "bad"}})
-    empty = _render_class_show_text({**base, "vtable": {"address": "0x10", "slots": []}})
-    assert "slots not proven" in skewed              # the empty case's explanation
-    assert "malformed slots field" in skewed         # plus what the empty case cannot say
-    assert all(line in skewed for line in empty.splitlines())
-    assert skewed != empty
-
-
-def test_class_show_discloses_a_skewed_method_list_on_both_paths():
-    # `methods`/`bases` are coerced in the single-class helper, which the
-    # renderer calls with its own payload on the non-ambiguous path and with a
-    # match ROW on the ambiguous one. A class whose method list arrives skewed
-    # must not render as a class that simply has no methods.
-    from bn.formatters import _render_class_show_text
-    direct = _render_class_show_text(
-        {"name": "Widget", "confidence": "rtti", "methods": "bad", "bases": "bad"})
-    assert "class Widget" in direct
-    assert "malformed bases, methods fields" in direct
-    assert direct != _render_class_show_text(
-        {"name": "Widget", "confidence": "rtti", "methods": [], "bases": []})
-
-    ambiguous = _render_class_show_text(
-        {"ambiguous": True, "query": "W",
-         "matches": [{"name": "Widget", "confidence": "rtti", "methods": "bad"}]})
-    assert "malformed methods field" in ambiguous
-
-
-def test_class_show_ambiguous_count_is_the_rows_rendered_not_the_raw_field():
-    # A skewed `matches` counted one match per CHARACTER of the string: invented
-    # data in the one line a reader uses to judge how ambiguous the query was.
-    from bn.formatters import _render_class_show_text
-    out = _render_class_show_text({"ambiguous": True, "query": "W", "matches": "bad"})
-    assert "0 matches" in out
-    assert "3 matches" not in out
-    assert "malformed matches field" in out
-
-
-def test_class_show_discloses_a_skewed_secondary_vtable_slot_list():
-    from bn.formatters import _render_class_show_text
-    out = _render_class_show_text(
-        {"name": "Widget", "confidence": "rtti",
-         "secondary_vtables": [{"address": "0x10", "slots": "bad"}]})
-    assert "malformed slots field" in out
 
 
 def test_cfg_discloses_skewed_per_block_containers():
@@ -4854,22 +4281,6 @@ def test_structured_il_discloses_skewed_per_instruction_var_lists():
                           "text": "x = 1", "vars_read": "bad", "vars_written": "bad"}]})
     assert "MLIL_SET_VAR" in out
     assert "malformed vars_read, vars_written fields" in out
-
-
-def test_class_list_discloses_a_skewed_per_row_base_list():
-    from bn.formatters import _render_class_list_text
-    out = _render_class_list_text({"items": [{"name": "Widget", "bases": "bad"}], "total": 1})
-    assert "Widget" in out
-    assert "malformed bases field" in out
-
-
-def test_orient_discloses_a_skewed_sample_attribution_list():
-    # A round-1 major fixed the RAISE here by coercing the list; coercing it
-    # silently traded the crash for a silent drop, which is the trade this whole
-    # change exists to refuse.
-    from bn.formatters import _render_orient_text
-    out = _render_orient_text({"strings_sample": {"items": [], "sample_sections": "bad"}})
-    assert "malformed sample_sections field" in out
 
 
 def test_xref_renderers_disclose_skewed_ref_containers():
@@ -4921,29 +4332,12 @@ def test_a_falsy_wrong_shaped_container_is_disclosed_not_read_as_absent():
     # the wrong type. Testing the raw value for truth instead of presence read
     # every one of them as absent and rendered a confident empty listing from a
     # payload the renderer could not use (#619).
-    from bn.formatters import (_render_class_list_text, _render_callsites_text,
-                               _render_orient_text)
+    from bn.formatters import _render_callsites_text, _render_function_list_text
     for bogus in ({}, 0, "", False):
-        out = _render_class_list_text({"items": bogus, "total": 1})
+        out = _render_function_list_text({"items": bogus, "total": 1})
         assert "malformed items field" in out, bogus
         out = _render_callsites_text({"items": bogus, "total": 1})
         assert "malformed items field" in out, bogus
-    # Nested one level down, and for a dict-shaped field.
-    assert "malformed imports_summary field" in _render_orient_text({"imports_summary": []})
-
-
-def test_class_show_discloses_a_skewed_vtable_container():
-    # The vtable container itself, not its slots: a malformed one rendered a
-    # class card byte-identical to a class that genuinely has no vtable, inside
-    # the very cluster #619 names.
-    from bn.formatters import _render_class_show_text
-    rec = {"name": "Widget", "confidence": "rtti"}
-    absent = _render_class_show_text(rec)
-    skewed = _render_class_show_text({**rec, "vtable": "bad"})
-    assert "malformed vtable field" in skewed
-    assert skewed.startswith(absent)                 # strict superset of absent
-    # An explicit null still means "no vtable", and must stay quiet.
-    assert "malformed" not in _render_class_show_text({**rec, "vtable": None})
 
 
 def test_xref_grouping_discloses_a_skewed_caller_function():
@@ -4954,697 +4348,6 @@ def test_xref_grouping_discloses_a_skewed_caller_function():
     out = _render_xrefs_text({"symbol": "gets", "code_refs": [
         {"address": "0x1", "caller_function": "main"}]})
     assert "malformed caller_function field" in out
-
-
-def test_orient_skewed_section_listing_is_a_superset_of_the_empty_one():
-    # The same superset invariant the vtable case established, applied to the
-    # nested section listing: a malformed listing must say everything the empty
-    # one says and then disclose, never render strictly LESS than empty.
-    from bn.formatters import _render_orient_text
-    empty = _render_orient_text({"sections": {"items": []}})
-    skewed = _render_orient_text({"sections": {"items": "bad"}})
-    absent = _render_orient_text({})
-    assert "sections: 0" in empty
-    assert "sections: 0" in skewed
-    assert "malformed items field" in skewed
-    assert skewed.startswith(empty)
-    assert "sections" not in absent                  # absent claims nothing
-
-
-def test_an_explicit_null_listing_claims_nothing_and_renders_no_count_row():
-    # The other half of the same row, and the trap the superset fix fell into:
-    # the renderer must use the CHOKE POINT's definition of PRESENT. Spelling it
-    # `"items" in secs` disagreed with `_field_list` about an explicit null and
-    # printed a confident `sections: 0` -- and, with a sibling total, printed
-    # that total -- for a payload that had claimed nothing at all.
-    from bn.formatters import _render_orient_text
-    nulled = _render_orient_text({"sections": {"items": None}})
-    assert "sections" not in nulled
-    assert "malformed" not in nulled
-    assert nulled == _render_orient_text({})
-    # A null alongside a total is the loudest version: the total must not be
-    # rendered as if a listing had come back.
-    assert "sections" not in _render_orient_text({"sections": {"items": None, "total": 7}})
-
-
-def test_the_class_count_only_envelope_still_discloses_a_falsy_wrong_listing():
-    # #484's count-only branch decided on the raw containers' truth and returned
-    # BEFORE the recorded read ran, so a falsy wrong-shaped listing rendered the
-    # count line byte-identically to the listing simply being absent. Reading
-    # through the choke point first leaves the branch alone and still discloses.
-    from bn.formatters import _render_class_list_text
-    bare = _render_class_list_text({"count": 3})
-    assert bare == "classes: 3"
-    for bogus in ({}, 0, "", False):
-        out = _render_class_list_text({"count": 3, "items": bogus})
-        assert out.startswith("classes: 3"), bogus     # superset of the bare row
-        assert "malformed items field" in out, bogus
-    # A genuinely empty listing is a real count-only envelope and stays quiet.
-    assert _render_class_list_text({"count": 3, "items": []}) == bare
-
-
-def test_the_class_listing_reads_its_count_and_every_cardinality_through_the_choke_point_795():
-    """One count contract on the class lens's own numbers (#795 round-6 review).
-
-    Besides its rows this renderer states five numbers: the count-only
-    headline, the non-class artifact share beside it, and the three suppressed
-    shares in the `hidden:` tail. Every one was read raw, so the class lens
-    described a payload exactly the way the imports trio did before the
-    round-3/4/5 repairs -- a flag as a quantity, a container as a Python repr,
-    a text-spelled count silently dropping its qualifier -- and on the four
-    keys that are CARDINALITIES (how many rows the lens folded OUT) it stated
-    an impossible negative at rc 0 with nothing disclosed. Same payload, two
-    descriptions, depending on which surface the caller hit.
-    """
-    from bn.formatters import _render_class_list_text as render
-
-    # (a) The HEADLINE states the count, so it follows `_stated_count`: a bool
-    # is not a quantity, a numeric string states the line the integer states,
-    # and a container is disclosed instead of interpolated as a repr.
-    assert render({"count": 3}) == "classes: 3"
-    assert render({"count": "3"}) == render({"count": 3})
-    flagged = render({"count": True})
-    assert "classes: True" not in flagged and "malformed count field" in flagged
-    boxed = render({"count": {"n": 1}})
-    assert "{" not in boxed and "}" not in boxed and "malformed count field" in boxed
-
-    # (b) The four CARDINALITIES cannot be negative -- a survey cannot have
-    # folded out -2 rows -- and are refused the way the imports trio refuses
-    # it: the share is not restated as a quantity and the skew reaches the
-    # `@_discloses` boundary note.
-    for key, rest in (("artifact_count", {"count": 3}),
-                      ("construction_vtables_suppressed", {"items": []}),
-                      ("thunks_suppressed", {"items": []}),
-                      ("library_suppressed", {"items": [], "no_stl": True}),
-                      ("vendor_suppressed", {"items": [], "no_vendor": True})):
-        negative = render({**rest, key: -2})
-        assert "-2" not in negative, (key, negative)
-        assert f"malformed {key} field" in negative, (key, negative)
-        flag = render({**rest, key: True})
-        assert "True" not in flag, (key, flag)
-        assert f"malformed {key} field" in flag, (key, flag)
-        # A text-spelled share states the same line the integer spelling does.
-        assert render({**rest, key: "2"}) == render({**rest, key: 2}), key
-        # ...and the share is STATED as unknown, not dropped. A dropped share
-        # renders byte-identically to a survey that folded out nothing, so the
-        # reader has already decided by the time the boundary note arrives
-        # (#619/#683) -- the harm the trailing note alone cannot repair.
-        body = negative.split("\n! malformed")[0]
-        assert body != render({**rest, key: 0}), (key, body)
-        assert "?" in body, (key, body)
-
-    # (c) The per-ROW method count is a stated number too, and it was the one
-    # number in this renderer the round-6 repair walked past -- in the very
-    # renderer that repair was filed against.
-    def row(method_count):
-        return render({"items": [{"name": "Probe", "method_count": method_count}],
-                       "total": 1})
-
-    assert "methods=3" in row(3) and row("3") == row(3)
-    assert "methods=True" not in row(True), row(True)
-    assert "malformed method_count field" in row(True), row(True)
-    boxed_row = row({"n": 1})
-    assert "{" not in boxed_row and "}" not in boxed_row, boxed_row
-
-    # ...and ONE malformed row is ONE malformed row. The skew recorder is
-    # render-WIDE by design (the boundary note names every field the render
-    # could not use), so routing a PER-ROW count through it made the first bad
-    # row decide every LATER row's count: rows that read perfectly printed
-    # `methods=?` because of a sibling. That is a position-dependent wrong
-    # answer -- the same fabricated reading (#683) the choke point exists to
-    # end, pointed the other way -- and the single note cannot say which row
-    # was actually unreadable, so the rows have to say it themselves.
-    mixed = render({"items": [{"name": "A", "method_count": {"n": 1}},
-                              {"name": "B", "method_count": 5},
-                              {"name": "C", "method_count": 7}], "total": 3})
-    assert "methods=5" in mixed and "methods=7" in mixed, mixed
-    assert mixed.count("methods=?") == 1, mixed
-    # ...while the render still DISCLOSES that one row was unreadable.
-    assert "malformed method_count field" in mixed, mixed
-    # Order must not decide it either: the bad row last reads the same.
-    trailing = render({"items": [{"name": "B", "method_count": 5},
-                                 {"name": "C", "method_count": 7},
-                                 {"name": "A", "method_count": {"n": 1}}], "total": 3})
-    assert trailing.count("methods=?") == 1, trailing
-    assert "methods=5" in trailing and "methods=7" in trailing, trailing
-
-    # (d) A share the run never asked to fold out stays silent even when the
-    # payload spells it wrong. Reading it BEFORE the gate that decides whether
-    # to state it recorded a skew on a run with nothing in the `hidden:` tail
-    # to act on, so the reader got a malformed-field note about a number the
-    # command was never going to print.
-    for gate, key in (("no_stl", "library_suppressed"),
-                      ("no_vendor", "vendor_suppressed")):
-        ungated = render({"items": [], key: {"n": 1}})
-        assert "malformed" not in ungated, (key, ungated)
-        assert ungated == render({"items": [], key: 7}), (key, ungated)
-        # ...and with the gate on, the same payload IS disclosed.
-        assert "?" in render({"items": [], gate: True, key: {"n": 1}}), key
-
-
-def test_class_show_renders_a_declared_but_unnamed_base_instead_of_dropping_it():
-    # An element filter on the base list turned "has an unnamed base" into "has
-    # no such base" in a hierarchy view -- a silent drop, in the direction that
-    # understates what the payload declared.
-    from bn.formatters import _render_class_show_text
-    rec = {"name": "Widget", "confidence": "rtti"}
-    assert "base: ?, A" in _render_class_show_text({**rec, "bases": [{}, {"name": "A"}]})
-    assert "base: ?" in _render_class_show_text({**rec, "bases": [{}]})
-    assert "base: ?" in _render_class_show_text({**rec, "bases": [None]})
-    # A genuinely empty base list still means "no bases", so no clause at all.
-    assert "base:" not in _render_class_show_text({**rec, "bases": []})
-
-
-def test_render_evidence_shows_argument_confidence_and_variadic():
-    # #549 + #558: evidence text tags argument confidence and the variadic warning.
-    from bn.formatters import _render_function_evidence_text
-    value = {
-        "function": {"name": "parse_line", "address": "0x500000"},
-        "prototype": "void parse_line()", "calling_convention": "__cdecl",
-        "thunk": {"is_candidate": False},
-        "total_calls": 1, "matched_calls": 1, "offset": 0, "limit": None,
-        "calls": [{
-            "address": "0x500010", "operation": "LLIL_CALL", "direct": True,
-            "hlil_statement": None, "hlil_statement_reason": "hlil_not_call_shaped",
-            "argument_source": "hlil", "argument_confidence": "recovered",
-            "arguments": [{"text": "input"}],
-            "argument_candidates": [{"source": "llil", "index": 0, "text": "r0", "confidence": "low"}],
-            "variadic": {"is_variadic": True, "family": "scanf", "callee": "sscanf",
-                         "under_recovered": True,
-                         "warning": "imported variadic call `sscanf` under-recovered in HLIL: ..."},
-        }],
-    }
-    out = _render_function_evidence_text(value)
-    assert "hlil: null (hlil_not_call_shaped)" in out
-    assert "arguments: (hlil recovered)" in out
-    assert "variadic: UNDER-RECOVERED" in out
-
-
-def test_render_evidence_states_each_arity_witness_and_the_function_tally_865():
-    """#865: each witness is stated separately on the row, in its own words --
-    a contradiction with the counts it observed, an unavailable or refused one
-    with its reason -- and the function-level tally says outright that only a
-    contradiction is evidence against a row."""
-    from bn.formatters import _render_function_evidence_text
-    value = {
-        "function": {"name": "probe_device", "address": "0x401400"},
-        "thunk": {"is_candidate": False},
-        "total_calls": 2, "matched_calls": 2, "offset": 0, "limit": None,
-        "arity_witness_counts": {
-            "library": {"agreement": 0, "contradiction": 1, "unavailable": 1, "refused": 0},
-            "callee_body": {"agreement": 1, "contradiction": 0, "unavailable": 1, "refused": 0},
-        },
-        "calls": [
-            {"address": "0x401400", "operation": "LLIL_CALL", "direct": True,
-             "argument_source": "hlil", "argument_confidence": "inferred",
-             "arguments": [], "prototype_unverified": True, "declared_arity": 0,
-             "library_arity": 1, "library_source": "libgcc",
-             "arity_witnesses": {
-                 "library": {"status": "contradiction", "reason": None,
-                             "declared_arity": 0, "witness_arity": 1, "source": "libgcc"},
-                 "callee_body": {"status": "unavailable", "reason": "imported_callee"}}},
-            {"address": "0x401404", "operation": "LLIL_CALL", "direct": True,
-             "argument_source": "hlil", "argument_confidence": "recovered",
-             "arguments": [{"text": "a"}, {"text": "b"}],
-             "arity_witnesses": {
-                 "library": {"status": "unavailable", "reason": "no_library_entry"},
-                 "callee_body": {"status": "agreement", "reason": None, "declared_arity": 2,
-                                 "witness_arity": 2, "register": "x1"}}},
-        ],
-    }
-    out = _render_function_evidence_text(value, verbose=True)
-    assert ("arity witnesses over 2 call(s): library agreement 0, contradiction 1, "
-            "unavailable 1, refused 0; callee_body agreement 1, contradiction 0, "
-            "unavailable 1, refused 0 -- only a contradiction is evidence against a row"
-            in out)
-    assert ("  witnesses: library=contradiction (libgcc declares 1, prototype 0); "
-            "callee_body=unavailable (imported_callee)") in out
-    assert ("  witnesses: library=unavailable (no_library_entry); "
-            "callee_body=agreement (body uses 2 up to x1, prototype 2)") in out
-    assert "arguments: (hlil recovered)" in out
-    assert "hidden" not in out
-
-    # #1037: by default only a row with a contradiction prints its witness
-    # line; the tally discloses how many rows' lines were hidden.
-    default = _render_function_evidence_text(value)
-    assert ("  witnesses: library=contradiction (libgcc declares 1, prototype 0); "
-            "callee_body=unavailable (imported_callee)") in default
-    assert "library=unavailable (no_library_entry)" not in default
-    assert default.count("  witnesses: ") == 1
-    assert ("unavailable/refused is neither; per-row witness lines shown only for "
-            "contradictions (1 hidden; --verbose shows all)") in default
-
-    # A skewed count is stated as unknown and disclosed, never a fabricated 0.
-    skewed = {**value, "arity_witness_counts": {"library": {"agreement": "many"}}}
-    out = _render_function_evidence_text(skewed)
-    assert "library agreement ?" in out
-    assert "malformed agreement field" in out
-    # The wire sorts keys (`callee_body` before `library`); the card does not.
-    reordered = copy.deepcopy(value)
-    reordered["arity_witness_counts"] = dict(reversed(value["arity_witness_counts"].items()))
-    for call in reordered["calls"]:
-        call["arity_witnesses"] = dict(reversed(call["arity_witnesses"].items()))
-    assert _render_function_evidence_text(reordered) == _render_function_evidence_text(value)
-    # The same for a witness's own observed count: `?`, not a number.
-    row = copy.deepcopy(value["calls"][1])
-    row["arity_witnesses"]["callee_body"]["witness_arity"] = "many"
-    out = _render_function_evidence_text({**value, "calls": [row]}, verbose=True)
-    assert "callee_body=agreement (body uses ? up to x1, prototype 2)" in out
-    assert "malformed witness_arity field" in out
-
-    # Review of #991: the refusal is scoped to the value that was malformed. A
-    # malformed row before a clean one, and a malformed tally beside a clean one,
-    # must leave the clean ones stating their numbers.
-    bad, good = copy.deepcopy(value["calls"][1]), copy.deepcopy(value["calls"][1])
-    bad["address"], good["address"] = "0x1000", "0x1004"
-    bad["arity_witnesses"]["callee_body"]["witness_arity"] = "many"
-    two_rows = {
-        **value,
-        "arity_witness_counts": {
-            "library": {"agreement": "x", "contradiction": 0, "unavailable": 2, "refused": 0},
-            "callee_body": {"agreement": 2, "contradiction": 0, "unavailable": 0, "refused": 0},
-        },
-        "calls": [bad, good],
-    }
-    out = _render_function_evidence_text(two_rows, verbose=True)
-    rows = out.split("- 0x")
-    assert "body uses ? up to x1" in rows[1]
-    assert "callee_body=agreement (body uses 2 up to x1, prototype 2)" in rows[2]
-    assert "library agreement ?, contradiction 0" in out
-    assert "callee_body agreement 2, contradiction 0" in out
-    # Both refusals are still disclosed by name on the card.
-    note = out.split("\n! malformed ", 1)[1]
-    assert "witness_arity" in note and "agreement" in note
-
-
-def _evidence_card_1037(**extra):
-    """A small `evidence function` payload: one resolved call to a free routine
-    with a contradicting witness, one resolved call with agreeing witnesses, one
-    indirect unresolved call."""
-    return {
-        "function": {"name": "session_close", "address": "0x402000"},
-        "thunk": {"is_candidate": False},
-        "total_calls": 44, "matched_calls": 3, "offset": 0, "limit": None,
-        "calls": [
-            {"address": "0x402010", "operation": "LLIL_CALL", "direct": True,
-             "target": {"raw": "0x401030", "normalized": "0x401030", "status": "function",
-                        "function": {"name": "_ZdlPv", "display_name": "operator delete",
-                                     "address": "0x401030"}},
-             "call_instruction": {"address": "0x402010", "text": "call 0x401030"},
-             "hlil_statement": "operator delete(ctx)", "llil": "call(0x401030)",
-             "argument_source": "hlil", "argument_confidence": "inferred",
-             "arguments": [{"text": "ctx"}, {"text": "0x18"}],
-             "arity_mismatch": True, "declared_arity": 1,
-             "arity_witnesses": {
-                 "library": {"status": "contradiction", "declared_arity": 1,
-                             "witness_arity": 2, "source": "libstdc++"}}},
-            {"address": "0x402020", "operation": "LLIL_CALL", "direct": True,
-             "target": {"raw": "0x401040", "normalized": "0x401040", "status": "function",
-                        "function": {"name": "log_line", "address": "0x401040"}},
-             "argument_source": "hlil", "argument_confidence": "recovered",
-             "arguments": [{"text": "\"closing\""}],
-             "variadic": {"is_variadic": True, "under_recovered": True,
-                          "warning": "under-recovered"},
-             "arity_witnesses": {
-                 "library": {"status": "unavailable", "reason": "no_library_entry"}}},
-            {"address": "0x402030", "operation": "LLIL_CALL", "direct": False,
-             "callee_unresolved": True, "arity_unknown": True, "arguments": []},
-        ],
-        **extra,
-    }
-
-
-def test_render_evidence_function_callee_filter_header_1037():
-    """#1037: a callee-filtered card states what matched out of the full call
-    count and how many the filter removed; zero matches is said outright."""
-    from bn.formatters import _render_function_evidence_text
-    flt = {"callee": [], "exclude_callee": ["operator delete"], "excluded": 41}
-    out = _render_function_evidence_text(_evidence_card_1037(callee_filter=flt))
-    assert ("calls: 3 of 3 matching the callee filter (of 44 total; 41 excluded)"
-            in out.splitlines())
-
-    # Paging still offers the resume offset.
-    paged = _render_function_evidence_text(_evidence_card_1037(
-        callee_filter=flt, limit=3, matched_calls=5, has_more=True))
-    assert ("calls: 3 of 5 matching the callee filter (of 44 total; 41 excluded) "
-            "-- more: rerun with --offset 3") in paged
-
-    # A window on top of the filter is named, not blamed on the filter.
-    windowed = _render_function_evidence_text(_evidence_card_1037(
-        callee_filter={**flt, "excluded": 30}))
-    assert "matching the callee filter and address window (of 44 total; 30 excluded)" in windowed
-
-    # Zero matches never reads like a function with no calls.
-    none = _render_function_evidence_text(_evidence_card_1037(
-        callee_filter={"callee": ["missing_fn"], "exclude_callee": [], "excluded": 44},
-        matched_calls=0, calls=[]))
-    assert "calls: 0 -- no call matched the callee filter (of 44 total; 44 excluded)" in none
-
-    # An unreadable `excluded` is stated as `?` and disclosed, never a number.
-    skewed = _render_function_evidence_text(_evidence_card_1037(
-        callee_filter={**flt, "excluded": "many"}))
-    assert "(of 44 total; ? excluded)" in skewed
-    assert "malformed excluded field" in skewed
-
-    # No filter: the unfiltered header is unchanged.
-    plain = _render_function_evidence_text(_evidence_card_1037(matched_calls=44, total_calls=44))
-    assert "calls: 3" in plain.splitlines()
-    assert "callee filter" not in plain
-
-
-def test_render_evidence_function_compact_rows_1037():
-    """#1037: `--compact` prints one line per call with short tags, and keeps
-    everything above the call list byte-identical. #1046 review: it keeps the
-    argument source/confidence, resolved values and the operation, and the
-    witness rule and `--verbose` hold under each row."""
-    from bn.formatters import _render_function_evidence_text
-    card = _evidence_card_1037(arity_witness_counts={
-        "library": {"agreement": 0, "contradiction": 1, "unavailable": 1, "refused": 0}})
-    card["calls"][1]["arguments"] = [{"text": "0x402000",
-                                      "resolved": {"string": "ready", "section": ".rodata"}}]
-    card["calls"].append({
-        "address": "0x402040", "operation": "LLIL_TAILCALL", "direct": True,
-        "target": {"raw": "0x401050", "normalized": "0x401050", "status": "function",
-                   "function": {"name": "helper", "address": "0x401050"}},
-        "hlil_statement_reason": "hlil_not_call_shaped",
-        "argument_source": "mlil", "argument_confidence": "heuristic",
-        "arguments": [{"text": "arg1"}]})
-    out = _render_function_evidence_text(card, compact=True)
-    lines = out.splitlines()
-    rows = [line for line in lines if line.startswith("- ")]
-    assert rows == [
-        "- 0x402010  direct  operator delete @ 0x401030  (ctx, 0x18) "
-        "[args: hlil inferred] [arity: mismatch, prototype declares 1] [witness: contradiction]",
-        "- 0x402020  direct  log_line @ 0x401040  (0x402000 -> \"ready\" [.rodata]) "
-        "[args: hlil recovered] [variadic: under-recovered]",
-        "- 0x402030  indirect  ?  () [arity: unknown, no recovered prototype] "
-        "[target unresolved]",
-        "- 0x402040  direct LLIL_TAILCALL  helper @ 0x401050  (arg1) [args: mlil heuristic]",
-    ]
-    # The contradiction keeps its compared counts under its row.
-    assert lines[lines.index(rows[0]) + 1] == (
-        "  witnesses: library=contradiction (libstdc++ declares 2, prototype 1)")
-    assert "no_library_entry" not in out and "1 hidden; --verbose shows all" in out
-    for noisy in ("instruction:", "hlil:", "llil:", "arguments:"):
-        assert noisy not in out
-    head = out.split("\n- ", 1)[0]
-    full_head = _render_function_evidence_text(card, verbose=True).split("\n- ", 1)[0]
-    assert head.replace("; per-row witness lines shown only for contradictions "
-                        "(1 hidden; --verbose shows all)", "") == full_head
-    # --verbose prints every witness line in compact form too.
-    verbose = _render_function_evidence_text(card, compact=True, verbose=True)
-    assert "  witnesses: library=unavailable (no_library_entry)" in verbose.splitlines()
-    assert "hidden" not in verbose
-    # --mangled reaches the compact target too.
-    raw = _render_function_evidence_text(card, compact=True, mangled=True)
-    assert "- 0x402010  direct  _ZdlPv @ 0x401030  (ctx, 0x18)" in raw
-
-
-def test_render_evidence_function_compact_keeps_every_non_il_fact_1046():
-    """#1046 review round 2: the variadic format evidence (with its heuristic
-    marker), the declared and library counts and register saturation are
-    facts, not IL; compact keeps each of them."""
-    from bn.formatters import _render_function_evidence_text
-    calls = [
-        {"address": "0x402010", "operation": "LLIL_CALL", "direct": True,
-         "target": {"raw": "0x401030", "normalized": "0x401030", "status": "function",
-                    "function": {"name": "__printf_chk", "address": "0x401030"}},
-         "argument_source": "hlil", "argument_confidence": "recovered",
-         "arguments": [{"text": "2"}, {"text": "\"open %d\\n\""}, {"text": "x"}],
-         "variadic": {"is_variadic": True, "callee": "__printf_chk",
-                      "format_string": "open %d\n", "format_conversions": 1,
-                      "confidence": "heuristic"}},
-        {"address": "0x402020", "operation": "LLIL_CALL", "direct": True,
-         "target": {"raw": "0x401040", "normalized": "0x401040", "status": "function",
-                    "function": {"name": "frob", "address": "0x401040"}},
-         "argument_source": "hlil", "argument_confidence": "inferred",
-         "arguments": [{"text": "a"}], "prototype_unverified": True,
-         "declared_arity": 1, "library_arity": 3, "library_source": "libfrob"},
-        {"address": "0x402030", "operation": "LLIL_CALL", "direct": True,
-         "target": {"raw": "0x401050", "normalized": "0x401050", "status": "function",
-                    "function": {"name": "sub_401050", "address": "0x401050"}},
-         "argument_source": "hlil", "argument_confidence": "inferred",
-         "arguments": [{"text": f"x{i}"} for i in range(6)],
-         "arity_unknown": True, "abi_register_saturated": True},
-        {"address": "0x402040", "operation": "LLIL_CALL", "direct": False,
-         "callee_unresolved": True, "argument_source": "llil",
-         "argument_confidence": "heuristic", "arguments": [{"text": "x0"}]},
-    ]
-    card = {"function": {"name": "f", "address": "0x402000"}, "thunk": {"is_candidate": False},
-            "total_calls": 4, "matched_calls": 4, "offset": 0, "limit": None, "calls": calls}
-    rows = [ln for ln in _render_function_evidence_text(card, compact=True).splitlines()
-            if ln.startswith("- ")]
-    assert rows[0].endswith("[args: hlil recovered] [variadic: __printf_chk "
-                            "format='open %d\\n' conversions=1, count: heuristic]")
-    assert rows[1].endswith("[args: hlil inferred] [arity: unverified, prototype declares 1 "
-                            "but libfrob declares 3]")
-    assert rows[2].endswith("[arity: unknown, no recovered prototype, saturates the ABI "
-                            "argument registers]")
-    assert rows[3].endswith("[args: llil heuristic] [target unresolved, no signature to "
-                            "check against]")
-    # The full card states the same facts in its own lines.
-    full = _render_function_evidence_text(card)
-    assert "variadic: __printf_chk [count: heuristic] format='open %d\\n' conversions=1" in full
-
-
-def test_render_evidence_function_witness_lines_default_to_contradictions_1037():
-    """#1037: the per-row witness line is printed by default only for a row with
-    a contradiction; the hidden count is disclosed even without a tally."""
-    from bn.formatters import _render_function_evidence_text
-    out = _render_function_evidence_text(_evidence_card_1037())
-    assert "  witnesses: library=contradiction (libstdc++ declares 2, prototype 1)" in out
-    assert "no_library_entry" not in out
-    assert ("per-row witness lines shown only for contradictions "
-            "(1 hidden; --verbose shows all)") in out.splitlines()
-    verbose = _render_function_evidence_text(_evidence_card_1037(), verbose=True)
-    assert "  witnesses: library=unavailable (no_library_entry)" in verbose
-    assert "hidden" not in verbose
-
-
-def test_render_evidence_function_shows_recorded_local_tailcall_target_704():
-    # #704 round 4: `_function_thunk_summary` records a resolved LOCAL branch
-    # target (`is_candidate: False`, `target` populated) so a genuine
-    # `j_`-style veneer lifted as LLIL_JUMP is not silently invisible in text
-    # output -- the target must be rendered as a plain fact, without
-    # asserting the thunk/veneer verdict the tool never established for a
-    # local destination.
-    from bn.formatters import _render_function_evidence_text
-    value = {
-        "function": {"name": "init_array_0", "address": "0x500000"},
-        "prototype": "void init_array_0()", "calling_convention": "__cdecl",
-        "thunk": {
-            "is_candidate": False, "reason": None,
-            "target": {"function": {"name": "init_helper", "address": "0x461746",
-                                     "exact_start": True}},
-        },
-        "total_calls": 0, "matched_calls": 0, "offset": 0, "limit": None,
-        "calls": [],
-    }
-    out = _render_function_evidence_text(value)
-    assert "thunk: no" in out
-    assert "candidate" not in out
-    assert "init_helper @ 0x461746" in out
-
-
-def test_render_evidence_text_states_the_decompile_deferral():
-    """A sliced evidence read skips the Pseudo-C decompile, and the bridge says
-    so twice -- a sentence in `warnings` and a top-level `decompile_deferred`
-    flag. TEXT mode printed NEITHER (it dropped the whole `warnings` list), so a
-    sliced card read like a full-fidelity one."""
-    from bn.formatters import _render_function_evidence_text
-    base = {
-        "function": {"name": "parse_line", "address": "0x500000"},
-        "prototype": "void parse_line()", "calling_convention": "__cdecl",
-        "thunk": {"is_candidate": False},
-        "total_calls": 0, "matched_calls": 0, "offset": 0, "limit": None,
-        "calls": [],
-    }
-
-    # The sentence the bridge wrote is what gets printed ...
-    out = _render_function_evidence_text({
-        **base, "decompile_deferred": True,
-        "warnings": ["Pseudo-C decompile deferred for this sliced read"],
-    })
-    assert "warning: Pseudo-C decompile deferred for this sliced read" in out, out
-    # ... once, not alongside the fallback restating the same claim.
-    assert out.count("deferred") == 1, out
-
-    # ... and the flag alone still states it, for a payload whose `warnings`
-    # arrived absent, empty or skewed.
-    flag_only = _render_function_evidence_text({**base, "decompile_deferred": True})
-    assert "decompile deferred" in flag_only, flag_only
-    assert "re-read unsliced" in flag_only, flag_only
-
-    # A full-fidelity read claims nothing.
-    assert "deferred" not in _render_function_evidence_text(base)
-
-
-def test_render_evidence_function_notes_arity_mismatch_704():
-    # #648/#704: a call demoted via `arity_mismatch` must state the reason in
-    # text mode, not just print `arguments: (hlil inferred)` with no note.
-    from bn.formatters import _render_function_evidence_text
-    value = {
-        "function": {"name": "parse_line", "address": "0x500000"},
-        "prototype": "void parse_line()", "calling_convention": "__cdecl",
-        "thunk": {"is_candidate": False},
-        "total_calls": 1, "matched_calls": 1, "offset": 0, "limit": None,
-        "calls": [{
-            "address": "0x500010", "operation": "LLIL_CALL", "direct": True,
-            "argument_source": "hlil", "argument_confidence": "inferred",
-            "arguments": [{"text": "1"}, {"text": "2"}],
-            "argument_candidates": [],
-            "arity_unknown": False, "arity_mismatch": True, "declared_arity": 3,
-        }],
-    }
-    out = _render_function_evidence_text(value)
-    assert "arity: MISMATCH" in out
-    assert "2 argument(s)" in out and "declares 3" in out
-
-
-def test_render_evidence_function_notes_callee_unresolved_704():
-    # #648/#704: a call demoted via `callee_unresolved` (genuinely indirect,
-    # or a resolved-but-unmatched direct destination) must state the reason,
-    # even when it rendered NO arguments (so the note lives outside `if args:`).
-    from bn.formatters import _render_function_evidence_text
-    value = {
-        "function": {"name": "dispatch", "address": "0x401800"},
-        "prototype": "void dispatch()", "calling_convention": "__cdecl",
-        "thunk": {"is_candidate": False},
-        "total_calls": 1, "matched_calls": 1, "offset": 0, "limit": None,
-        "calls": [{
-            "address": "0x401800", "operation": "LLIL_CALL", "direct": False,
-            "argument_source": "hlil", "argument_confidence": "heuristic",
-            "arguments": [], "argument_candidates": [],
-            "arity_unknown": False, "indirect_call": True, "callee_unresolved": True,
-        }],
-    }
-    out = _render_function_evidence_text(value)
-    assert "arity: UNKNOWN — call target could not be resolved" in out
-
-
-def test_render_evidence_function_states_the_library_contradiction_759():
-    """#862 review: `prototype_unverified` is the THIRD demotion cause, and the
-    only one that rendered no reason -- the row showed a bare
-    `arguments: (hlil inferred)` on the very surface the issue quotes, which is
-    the silent demotion this issue family exists to stop. Its siblings
-    (`arity_unknown`, `arity_mismatch`, `callee_unresolved`) each explain
-    themselves here."""
-    from bn.formatters import _render_function_evidence_text
-    value = {
-        "function": {"name": "decode_block", "address": "0x401800"},
-        "prototype": "void decode_block()", "calling_convention": "__cdecl",
-        "thunk": {"is_candidate": False},
-        "total_calls": 1, "matched_calls": 1, "offset": 0, "limit": None,
-        "calls": [{
-            "address": "0x401800", "operation": "LLIL_CALL", "direct": True,
-            "argument_source": "hlil", "argument_confidence": "inferred",
-            "arguments": [], "argument_candidates": [],
-            "arity_unknown": False, "prototype_unverified": True,
-            "declared_arity": 0, "library_arity": 1,
-            "library_source": "libgcc_s_x86_64.so.1",
-        }],
-    }
-    out = _render_function_evidence_text(value)
-    assert "arity: UNVERIFIED" in out
-    # The two counts and the library that supplied the contradiction, so the
-    # reader can check it rather than take the demotion on trust.
-    assert "declares 0 but libgcc_s_x86_64.so.1 declares 1" in out
-    # The precedence PROMISE is gone (the dogfood showed suppressing on
-    # has_user_type disabled the check on every saved database), so the line now
-    # states what it can defend: the contradiction is reported, not judged.
-    # The card must not tell the reader the disagreement is harmless when it IS
-    # a demotion trigger (#862 review round 6), nor claim it is the ONLY one:
-    # `prototype_unverified` can co-occur with `arity_mismatch`/`arity_unknown`,
-    # whose own `arity:` line prints directly above (round 7).
-    assert "one reason this row is not fully corroborated" in out
-    assert "any other `arity:` line above names another" in out
-    # Neither overclaim may come back: not "the whole basis", and not a named
-    # confidence the row may not even have -- an MLIL/LLIL-sourced list is
-    # `heuristic`, never `inferred` (round 7).
-    assert "the whole basis" not in out
-    assert "this row's `inferred` confidence" not in out
-    assert "this row disagrees with your statement" in out
-    assert "takes precedence" not in out
-    assert "is not evidence against it" not in out
-
-
-def test_render_evidence_function_library_contradiction_without_counts():
-    """The same row with unusable counts still states the cause: a disclosure
-    that can only be rendered when every field is well formed is a disclosure
-    that vanishes exactly when the payload is degraded."""
-    from bn.formatters import _render_function_evidence_text
-    value = {
-        "function": {"name": "decode_block", "address": "0x401800"},
-        "prototype": "void decode_block()", "calling_convention": "__cdecl",
-        "thunk": {"is_candidate": False},
-        "total_calls": 1, "matched_calls": 1, "offset": 0, "limit": None,
-        "calls": [{
-            "address": "0x401800", "operation": "LLIL_CALL", "direct": True,
-            "argument_source": "hlil", "argument_confidence": "inferred",
-            "arguments": [], "argument_candidates": [],
-            "prototype_unverified": True, "declared_arity": "bad",
-        }],
-    }
-    out = _render_function_evidence_text(value)
-    assert "arity: UNVERIFIED" in out
-    assert "disagrees with an attached type library" in out
-
-
-def test_render_orient_shows_existing_annotations():
-    # #561: the orient card surfaces inherited-annotation counts + provenance hint.
-    from bn.formatters import _render_orient_text
-    value = {"kind": "orient_digest", "target": {"basename": "shared.bndb"},
-             "analyzed": True, "analysis_state": "full", "function_count": 10,
-             "existing_annotations": {"comments": 8, "function_comments": 3, "user_symbols": 12,
-                                      "opened_from_database": True,
-                                      "restored_from_cache": True,
-                                      "provenance_hint": "existing BNDB annotations may predate this run"}}
-    out = _render_orient_text(value)
-    assert "existing annotations: comments=8" in out
-    assert "user-symbols=12" in out
-    assert "opened-from-database=True, restored-from-cache=True" in out
-    assert "predate this run" in out
-
-
-def test_render_orient_states_the_analyst_split_without_fabricating_it():
-    """#733 F2: the split prints when reported, is absent when not, and a
-    half-reported pair prints `?` rather than a bare `None` or a confident 0 --
-    the same rule every other stated count in this module follows."""
-    from bn.formatters import _render_orient_text
-
-    base = {"kind": "orient_digest", "target": {"basename": "netsvcd"},
-            "analyzed": True, "analysis_state": "full", "function_count": 10}
-
-    full = _render_orient_text({**base, "existing_annotations": {
-        "comments": 0, "function_comments": 0, "user_symbols": 612,
-        "analyst_symbols": 0, "placeholder_symbols": 612,
-        "opened_from_database": False}})
-    assert "analyst-symbols=0, placeholders=612" in full
-
-    older = _render_orient_text({**base, "existing_annotations": {
-        "comments": 0, "function_comments": 0, "user_symbols": 540,
-        "opened_from_database": False}})
-    assert "analyst-symbols" not in older
-    assert "user-symbols=540" in older
-
-    half = _render_orient_text({**base, "existing_annotations": {
-        "comments": 0, "function_comments": 0, "user_symbols": 612,
-        "analyst_symbols": 3, "opened_from_database": False}})
-    # The sibling was never claimed, so it is omitted -- not printed as a
-    # confident `placeholders=0`, and not as a bare `None`.
-    assert "analyst-symbols=3," in half and "placeholders" not in half
-
-    unreadable_analyst = _render_orient_text({**base, "existing_annotations": {
-        "comments": 0, "function_comments": 0, "user_symbols": 612,
-        "analyst_symbols": "many", "placeholder_symbols": 612,
-        "opened_from_database": False}})
-    assert "analyst-symbols=?" in unreadable_analyst
-
-    unreadable = _render_orient_text({**base, "existing_annotations": {
-        "comments": 0, "function_comments": 0, "user_symbols": 612,
-        "analyst_symbols": 3, "placeholder_symbols": "many",
-        "opened_from_database": False}})
-    assert "placeholders=?" in unreadable
 
 
 def test_render_session_status_single_job_names_the_poll_command():
@@ -5924,44 +4627,30 @@ def test_disasm_linear_steer_note_suppressed_for_an_exact_decimal_start():
 
 
 def test_mutation_summaries_preserve_failure_explanations():
-    """A failed revert or failure row remains visible through either counter source."""
+    """A failed revert or failure row remains visible in the compact summary."""
     from bn import formatters
 
     # A preview whose revert failed: zero failure rows, explanation only in the
-    # top-level message. Both paths must call it dirty AND carry the error --
+    # top-level message. It must be called dirty AND carry the error --
     # reporting failed=0 with no error while the view is partially renamed is
     # the defect the copy shipped once.
     message = "preview rollback failed; the view is partially renamed"
     mutation_stuck = formatters._mutation_summary({
         "success": False, "committed": False, "preview": True, "rolled_back": False,
         "message": message, "results": [{"status": "verified"}]})
-    go_stuck = formatters._go_rename_summary({
-        "kind": "go_rename", "success": False, "committed": False, "preview": True,
-        "rolled_back": False, "message": message, "results": [],
-        "go_renamed_candidates": 5, "go_committed_count": 0,
-        "go_verified_count": 5, "go_failed_count": 0, "skipped_user_named": 0})
-    for key in ("kind", "ok", "success", "committed", "preview", "measured",
-                "rolled_back", "dirty_after", "first_error"):
-        assert mutation_stuck[key] == go_stuck[key]
-    assert go_stuck["first_error"] == message
-    assert go_stuck["dirty_after"] is True
-    assert go_stuck["success"] is False
-    assert go_stuck["changed_count"] is None
+    assert mutation_stuck["first_error"] == message
+    assert mutation_stuck["dirty_after"] is True
+    assert mutation_stuck["success"] is False
+    assert mutation_stuck["changed_count"] is None
 
     # A failure whose ONLY explanation is a results[] row: `first_error` must be
-    # read off the row on both paths, never dropped to a bare failed count.
+    # read off the row, never dropped to a bare failed count.
     reason = "rename is unsupported on this view"
     mutation_row = formatters._mutation_summary({
         "success": False, "committed": False, "rolled_back": True,
         "results": [{"status": "unsupported", "message": reason}]})
-    go_row = formatters._go_rename_summary({
-        "kind": "go_rename", "success": False, "committed": False, "preview": False,
-        "rolled_back": True,
-        "results": [{"status": "unsupported", "message": reason}],
-        "go_renamed_candidates": 5, "go_verified_count": 0, "go_committed_count": 0,
-        "go_failed_count": 1, "skipped_user_named": 0})
-    assert mutation_row["failed_count"] == go_row["failed_count"] == 1
-    assert mutation_row["first_error"] == go_row["first_error"] == reason
+    assert mutation_row["failed_count"] == 1
+    assert mutation_row["first_error"] == reason
 
 
 def test_the_compact_summary_ok_key_mirrors_success_on_every_outcome():
@@ -5985,12 +4674,13 @@ def test_the_compact_summary_ok_key_mirrors_success_on_every_outcome():
         base = {"success": reported, "committed": committed, "preview": preview,
                 "rolled_back": rolled_back, "results": rows}
         generic = formatters._mutation_summary(dict(base))
-        go = formatters._go_rename_summary({
-            **base, "kind": "go_rename", "results": rows,
-            "go_renamed_candidates": 2, "go_committed_count": 2,
-            "go_verified_count": 2, "go_failed_count": failures,
-            "skipped_user_named": 0})
-        for name, summary in (("mutation", generic), ("go rename", go)):
+        link = formatters._project_link_summary({
+            "success": reported, "committed": committed, "preview": preview,
+            "rolled_back": rolled_back,
+            "status": "verification_failed" if failures else "verified",
+            "linked": 2, "relinked": 0, "rebound": 0, "already_linked": 0,
+            "unresolved": []})
+        for name, summary in (("mutation", generic), ("project link", link)):
             assert summary["ok"] is summary["success"], (
                 f"{name} summary reported ok={summary['ok']!r} for "
                 f"success={summary['success']!r} on {base!r}")
@@ -5999,7 +4689,7 @@ def test_the_compact_summary_ok_key_mirrors_success_on_every_outcome():
     # actually produce BOTH outcomes for the assertion above to have bitten.
     assert seen == {True, False}, f"the outcome population only produced ok={seen}"
     # `first_error` is the one key an agent contract tells callers to read, so
-    # it is TEXT or nothing on both callers -- never a container whose Python
+    # it is TEXT or nothing -- never a container whose Python
     # repr the compact renderer prints. The explanation goes through the text
     # choke point, so an unreadable one means "this row explained nothing" and
     # the next fallback answers, with the boundary naming the field.
@@ -6008,20 +4698,14 @@ def test_the_compact_summary_ok_key_mirrors_success_on_every_outcome():
             "success": False, "committed": False,
             "results": [{"op": "rename", "status": "verification_failed",
                          "message": unreadable}]})
-        go = formatters._go_rename_summary({
-            "kind": "go_rename", "success": False, "committed": False,
-            "go_renamed_candidates": 1, "go_committed_count": 0,
-            "go_verified_count": 0, "go_failed_count": 1,
-            "skipped_user_named": 0, "message": unreadable,
-            "results": [{"status": "verification_failed"}]})
-        for name, summary in (("mutation", generic), ("go rename", go)):
+        for name, summary in (("mutation", generic),):
             assert isinstance(summary["first_error"], str), (
                 f"{name} summary put a {type(summary['first_error']).__name__} in "
                 f"first_error for message={unreadable!r}: {summary!r}")
             assert "malformed message" in summary["first_error"], (
                 f"{name} summary dropped an unreadable message with no note "
                 f"naming it: {summary!r}")
-        # And the message still READS when it is text, on both.
+        # And the message still READS when it is text.
         assert formatters._mutation_summary({
             "success": False, "committed": False, "message": "revert failed",
             "results": [{"status": "verified"}]})["first_error"] == "revert failed"
@@ -6036,9 +4720,9 @@ def test_the_compact_mutation_status_discloses_a_malformed_results_listing():
     payload is already gone. A present-but-malformed `results[]` therefore
     produced a status byte-identical to one built from no `results[]` at all, on
     every mutation subcommand's default view: a confident unmeasured verdict
-    from a payload the code could not read, with nothing saying so. Both
-    transforms, all six wrong shapes -- including the FALSY ones, which is where
-    "present" and "absent" collapse into each other."""
+    from a payload the code could not read, with nothing saying so. All six
+    wrong shapes -- including the FALSY ones, which is where "present" and
+    "absent" collapse into each other."""
     from bn import formatters
 
     def rendered(transform, payload):
@@ -6046,9 +4730,6 @@ def test_the_compact_mutation_status_discloses_a_malformed_results_listing():
 
     cases = [
         (formatters._mutation_summary, {"success": True, "committed": True}),
-        (formatters._go_rename_summary, {"kind": "go_rename", "success": False,
-                                         "go_failed_count": 2,
-                                         "go_renamed_candidates": 5}),
     ]
     for transform, base in cases:
         absent = rendered(transform, dict(base))
@@ -6089,175 +4770,6 @@ def test_the_verbose_mutation_transform_never_claims_ok_from_unreadable_rows():
         assert ok_of({"success": True, "results": bogus}) is False, (
             f"ok claimed success from results={bogus!r}, which no op row could be "
             "read out of -- a fabricated all-clear for a batch nobody checked")
-
-
-def test_the_go_rename_counters_degrade_instead_of_costing_the_whole_summary():
-    """`go rename` reports through its OWN counters, and every one of the six
-    reached a bare `int(...)`: a counter arriving as a string or a container
-    raised ValueError/TypeError and cost the ENTIRE summary, where the same
-    payload with that counter ABSENT rendered cleanly. Quietly reading it as 0
-    is the other half of the same bug -- `changed=0 ... dirty_after=False` is
-    exactly the "nothing happened, don't save" verdict that discards a completed
-    rename batch -- so `_count_field` records the skew and the summary discloses
-    it by name.
-
-    Named as well as swept, and the STATED LIMIT it used to carry is gone: the
-    probe recorded an unclassified key's context as the bare payload, which
-    delegates to the generic summary and never opens `kind == "go_rename"`, so
-    these six reads were outside every sweep. The population records the
-    context the read was OBSERVED in now, and
-    `test_every_population_context_actually_reaches_the_read_it_was_recorded_for`
-    asserts that of every entry -- so the aggregate sweep covers these too, and
-    this test's job is the per-counter disclosure the aggregate cannot state."""
-    from bn import formatters
-
-    base = {"kind": "go_rename", "success": True, "committed": True}
-    absent = formatters._render_mutation_summary_text(
-        formatters._go_rename_summary(dict(base)))
-    assert "malformed" not in absent, absent
-    for counter in ("go_renamed_candidates", "go_committed_count",
-                    "go_verified_count", "go_failed_count", "skipped_user_named",
-                    "skipped_changed_during_apply"):
-        for bogus in ("bad", {"a": 1}, ["x"], "", False, {}, []):
-            out = formatters._render_mutation_summary_text(
-                formatters._go_rename_summary({**base, counter: bogus}))
-            assert out != absent, (
-                f"{counter}={bogus!r} renders byte-identically to that counter "
-                "being absent")
-            assert _disclosed(out, counter), (
-                f"{counter}={bogus!r} left no note naming the counter that could "
-                f"not be read: {out!r}")
-        # A real count, and the numeric string the bridge has always been allowed
-        # to send, still read as themselves and cry nothing.
-        for genuine in (3, "3"):
-            out = formatters._render_mutation_summary_text(
-                formatters._go_rename_summary({**base, counter: genuine}))
-            assert "malformed" not in out, (
-                f"{counter}={genuine!r} is a readable count and must not disclose: "
-                f"{out!r}")
-
-
-def test_an_unreadable_go_rename_counter_can_never_read_as_a_finished_run():
-    """`measured` must be DERIVED from the reads, never asserted.
-
-    `go rename` is the op whose entire reason for existing is that a fabricated
-    `changed=0` discarded a completed rename batch (#683) -- and `measured=True`
-    was hardcoded here, on the grounds that this function measures through its
-    own counters "by design". That made the shared builder's unmeasured
-    fail-safe unreachable from the one path that needs it most: an unreadable
-    commit counter fabricated `changed_count: 0` and flipped `dirty_after` to
-    `False`, so every DECISION key matched a genuine all-noop run byte for byte
-    on the default text path.
-
-    Disclosure is not enough here and that is the whole point. Every other
-    finding on this file is "an unusable payload renders as clean"; this one is
-    "an unusable payload renders as an actionable instruction to throw work
-    away". A note in `first_error` does not reach a control loop that branches
-    on `dirty_after` -- `if not summary["dirty_after"]: close()`, the idiom the
-    builder's own #684 comment enumerates -- so the DECISION KEYS themselves
-    must differ from a real nothing-changed run.
-    """
-    from bn import formatters
-
-    decision = lambda s: tuple(s[k] for k in ("dirty_after", "changed_count",
-                                              "verified_count", "noop_count",
-                                              "failed_count", "measured"))
-    base = {"kind": "go_rename", "success": True, "committed": True}
-    # A REAL all-noop commit: every counter readable and zero. This is the
-    # verdict a skewed run must never be able to impersonate.
-    noop = formatters._go_rename_summary({**base, "go_renamed_candidates": 0,
-                                          "go_committed_count": 0,
-                                          "go_verified_count": 0,
-                                          "go_failed_count": 0,
-                                          "skipped_user_named": 0})
-    assert decision(noop) == (False, 0, 0, 0, 0, True), noop
-    for counter in ("go_renamed_candidates", "go_committed_count",
-                    "go_verified_count", "go_failed_count", "skipped_user_named",
-                    "skipped_changed_during_apply"):
-        for bogus in ("bad", "1783 renamed", {"a": 1}, ["x"], "", False, {}, []):
-            skewed = formatters._go_rename_summary(
-                {**base, "go_renamed_candidates": 1783, "go_verified_count": 1783,
-                 counter: bogus})
-            assert skewed["measured"] is False, (
-                f"{counter}={bogus!r} could not be read, and the summary still "
-                f"claims measured=True: {skewed!r}")
-            assert skewed["dirty_after"] is True, (
-                f"{counter}={bogus!r} left dirty_after={skewed['dirty_after']!r} "
-                "-- a control loop branching on it discards the batch")
-            for count in ("changed_count", "verified_count", "noop_count",
-                          "failed_count"):
-                assert skewed[count] is None, (
-                    f"{counter}={bogus!r} fabricated {count}="
-                    f"{skewed[count]!r} out of a payload it could not read")
-            assert decision(skewed) != decision(noop), (
-                f"{counter}={bogus!r} produces the decision keys of a genuine "
-                f"all-noop run: {decision(skewed)}")
-        # Anti-vacuity, both directions: `measured` has to be able to be True,
-        # or a hardcoded False would satisfy every assertion above. A real
-        # count and the numeric string the bridge has always been allowed to
-        # send both stay measured, with the count read as itself. The
-        # measurement source for a COMMITTED run (`go_committed_count`) is
-        # supplied here because its ABSENCE is itself unmeasured -- see
-        # `test_a_go_rename_summary_with_no_counters_is_not_a_measured_noop`.
-        # `go_failed_count` is the one counter the payload also carries the
-        # EVIDENCE for: the bridge builds it as `len(failed_rows)` beside
-        # `"results": failed_rows`, so a readable 3 with no failure rows is a
-        # self-contradicting envelope rather than a readable measurement, and
-        # is refused -- the refusal itself is pinned in
-        # `test_the_go_rename_status_withholds_ok_on_rows_it_could_not_read`.
-        for genuine, expected in ((3, 3), ("3", 3)):
-            payload = {**base, "go_committed_count": 7, counter: genuine}
-            if counter == "go_failed_count":
-                payload["results"] = [{"status": "verification_failed"}] * 3
-            read = formatters._go_rename_summary(payload)
-            assert read["measured"] is True, (
-                f"{counter}={genuine!r} is a readable count and the summary "
-                f"reports it unmeasured: {read!r}")
-            if counter == "go_committed_count":
-                assert read["changed_count"] == expected, read
-
-
-def test_a_go_rename_summary_with_no_counters_is_not_a_measured_noop():
-    """ABSENT is not zero, for a count exactly as for a container.
-
-    `_count_field` answers 0 for a key that was never there -- and on this op a
-    0 IS the "nothing changed, do not save" verdict. So a partial or
-    version-skewed envelope that carried `kind: go_rename` and none of its
-    counters produced `changed=0 / dirty_after=False / measured=True`,
-    byte-identical in every decision key to a genuine all-noop commit: #683's
-    harm reached by ABSENCE rather than by a wrong shape. `_mutation_summary`
-    has always called its own missing measurement source unmeasured; the two
-    callers of the one shared builder must answer that question the same way.
-
-    The source required is the counter `changed` is actually READ FROM, which
-    differs by branch -- so all three branches are checked, including the
-    reverted one, where "nothing landed" is established by the revert and needs
-    no counter at all."""
-    from bn import formatters
-
-    committed = formatters._go_rename_summary(
-        {"kind": "go_rename", "success": True, "committed": True})
-    assert committed["measured"] is False, committed
-    assert committed["dirty_after"] is True, committed
-    assert committed["changed_count"] is None, committed
-    # A REAL all-noop states its zero, and stays measured.
-    real = formatters._go_rename_summary(
-        {"kind": "go_rename", "success": True, "committed": True,
-         "go_committed_count": 0})
-    assert real["measured"] is True and real["dirty_after"] is False, real
-    # Preview measures through `go_verified_count`, so that is its source.
-    preview = formatters._go_rename_summary(
-        {"kind": "go_rename", "success": True, "preview": True})
-    assert preview["measured"] is False, preview
-    assert formatters._go_rename_summary(
-        {"kind": "go_rename", "success": True, "preview": True,
-         "go_verified_count": 0})["measured"] is True
-    # A live run that was reverted: nothing landed, established by the revert.
-    reverted = formatters._go_rename_summary(
-        {"kind": "go_rename", "success": False, "committed": False,
-         "rolled_back": True})
-    assert reverted["measured"] is True, reverted
-    assert reverted["changed_count"] == 0, reverted
 
 
 def test_the_compact_summary_withholds_ok_on_a_payload_it_could_not_read():
@@ -6304,34 +4816,33 @@ def test_the_unmeasured_cause_round_trips_for_every_cause():
     causes = {
         "this op reported no results[] rows":
             formatters._mutation_summary({"success": True, "committed": True}),
-        "this op's own counters could not be read":
-            formatters._go_rename_summary({"kind": "go_rename", "success": True,
-                                           "committed": True,
-                                           "go_committed_count": "bad"}),
-        "this op reported none of its own counters":
-            formatters._go_rename_summary({"kind": "go_rename", "success": True,
-                                           "committed": True}),
-        # The states this round added, each named for the field a reader would
-        # go look at: a populated `results[]` one row of which could not be
-        # read is NOT "no rows", and go rename's rows being unreadable is not
-        # its counters being unreadable. The results[] phrase covers BOTH
+        "this op's own counters or flags could not be read":
+            formatters._project_link_summary({"status": "verified", "success": True,
+                                              "committed": True, "linked": "bad",
+                                              "relinked": 0, "rebound": 0,
+                                              "already_linked": 0, "unresolved": []}),
+        "this op reported no counters":
+            formatters._project_link_summary({"status": "verified", "success": True,
+                                              "committed": True}),
+        # Each named for the field a reader would go look at: a populated
+        # `results[]` one row of which could not be read is NOT "no rows". The
+        # results[] phrase covers BOTH
         # granularities it can be unreadable at -- the whole field and one
         # element of it -- because naming a ROW for a field that arrived as a
         # string would send the reader looking for the wrong thing.
         "this op's results[] could not be read":
             formatters._mutation_summary({"success": True, "committed": True,
                                           "results": [7, {"status": "verified"}]}),
-        "this op's failure rows could not be read":
-            formatters._go_rename_summary({"kind": "go_rename", "success": True,
-                                           "committed": True,
-                                           "go_committed_count": 3,
-                                           "results": ["not a row"]}),
-        "this op's failure rows contradict its own counters":
-            formatters._go_rename_summary({"kind": "go_rename", "success": True,
-                                           "committed": True,
-                                           "go_committed_count": 3,
-                                           "go_failed_count": 0,
-                                           "results": [{"status": "verification_failed"}]}),
+        "this op reported an unknown status 'pending'":
+            formatters._project_link_summary({"status": "pending", "success": True,
+                                              "committed": True, "linked": 1,
+                                              "relinked": 0, "rebound": 0,
+                                              "already_linked": 0, "unresolved": []}),
+        "this op did not verify its planned writes":
+            formatters._project_link_summary({"status": "verified", "success": True,
+                                              "committed": True, "measured": False,
+                                              "linked": 1, "relinked": 0, "rebound": 0,
+                                              "already_linked": 0, "unresolved": []}),
         "an op row's status could not be read":
             formatters._mutation_summary({"success": True, "committed": True,
                                           "results": [{"op": "rename",
@@ -6362,59 +4873,6 @@ def test_the_unmeasured_cause_round_trips_for_every_cause():
     # No note, no guess.
     assert formatters._unmeasured_cause(None) == ""
     assert formatters._unmeasured_cause("something else entirely") == ""
-
-
-def test_the_verbose_go_rename_view_never_claims_nothing_to_do_from_an_unreadable_count():
-    """The `--verbose` go-rename view -- the op's DETAIL renderer.
-
-    Not its default: the CLI has installed the compact status for every
-    mutation since #645, and `_render_go_rename_text` is the `detail_renderer`
-    it installs instead when `--verbose`, `--out` or an explicit machine
-    `--format` asks for detail.
-
-    The compact summary was fixed for #683 and this SIBLING renderer was still
-    reading its three counters (`skipped_user_named`,
-    `go_renamed_candidates`, `go_verified_count`) through a helper that
-    silently defaults an unreadable one to 0 and records nothing. A candidate
-    counter arriving in the wrong shape therefore printed "nothing to do -- no
-    auto-named Go functions to rename" for a batch that had just committed
-    1783 renames.
-
-    "nothing to do" is an ACTIONABLE claim: a caller reads it and stops. So the
-    property here is not merely that the output differs from the absent case --
-    it must not make the claim at all, and it must name the field it could not
-    read."""
-    from bn import formatters
-
-    committed = {"kind": "go_rename", "committed": True,
-                 "go_committed_count": 1783, "go_verified_count": 1783,
-                 "skipped_user_named": 12}
-    for bogus in ("bad", {"total": 1783}, ["x"], True, ""):
-        out = formatters._render_go_rename_text(
-            {**committed, "go_renamed_candidates": bogus})
-        assert "nothing to do" not in out, (
-            f"go_renamed_candidates={bogus!r} could not be read and the view "
-            f"still claims there was nothing to do: {out!r}")
-        assert _disclosed(out, "go_renamed_candidates"), (
-            f"go_renamed_candidates={bogus!r} left no note naming it: {out!r}")
-    # Every other counter this view reads goes through the choke point too, and
-    # none of them may be fabricated silently. (`defined_count` is read only on
-    # the nothing-to-do path above, which is covered there.)
-    for counter in ("skipped_user_named", "go_verified_count"):
-        for bogus in ("bad", ["x"], {"a": 1}):
-            out = formatters._render_go_rename_text(
-                {**committed, "go_renamed_candidates": 5, counter: bogus})
-            assert _disclosed(out, counter), (
-                f"{counter}={bogus!r} was read as a count with no note: {out!r}")
-    # Anti-vacuity: the real thing still renders, and cries nothing.
-    clean = formatters._render_go_rename_text(
-        {**committed, "go_renamed_candidates": 1795})
-    assert "1783 renamed" in clean and "malformed" not in clean, clean
-    # A genuine nothing-to-do still says so.
-    idle = formatters._render_go_rename_text(
-        {"kind": "go_rename", "committed": True, "go_renamed_candidates": 0,
-         "defined_count": 40, "skipped_user_named": 40})
-    assert "nothing to do" in idle and "malformed" not in idle, idle
 
 
 def test_a_fanout_row_that_cannot_be_trusted_does_not_render_as_a_clean_row():
@@ -6658,7 +5116,6 @@ _STRING_SHAPE_GUARDS = {
     ("_render_fallback_text", "value", 0): "reaches_the_output",
     ("_render_mutation_text", "msg", 0): "reaches_the_output",
     ("_render_mutation_text", "msg", 1): "reaches_the_output",
-    ("_render_orient_text", "raw", 0): "reaches_the_output",
     ("_render_proto_text", "prototype", 0): "reaches_the_output",
     ("_render_py_exec_text", "result", 0): "reaches_the_output",
     ("_render_read_escaped_text", "hex_str", 0): "reaches_the_output",
@@ -7244,13 +5701,6 @@ def _without(mapping, key):
     return {k: v for k, v in mapping.items() if k != key}
 
 
-def _ref_context(value):
-    ctx = {"section": ".text", "disasm": "call rax"}
-    return {"address": "0x1000",
-            "target_context": _without(ctx, "disasm") if value is _ABSENT
-            else {**ctx, "disasm": value}}
-
-
 def _read_note(value):
     out = {"address": "0x1000", "hex": "deadbeef", "note": "truncated at 4 bytes"}
     return _without(out, "note") if value is _ABSENT else {**out, "note": value}
@@ -7285,8 +5735,6 @@ def _unmeasured_first_error(value):
 
 
 _ROUTED_TEXT_POSITIONS = (
-    ("a ref row's disassembly", "_render_evidence_xrefs_text", _ref_context,
-     "disasm", "call rax"),
     ("a partial read's note", "_render_read_text", _read_note,
      "note", "truncated at 1 byte"),
     ("a script's stdout", "_render_py_exec_text", _py_exec_stdout,
@@ -7452,21 +5900,10 @@ def test_an_unreadable_op_status_is_neither_a_crash_nor_a_pass():
             f"loop reads, not just the text card: {summary!r}")
         # And the count keys, not only `ok`: a row nobody could classify is not
         # a row that passed, so `failed_count: 0` over it is the fabricated
-        # zero in the SECONDARY keys -- and the sibling caller of the one
-        # builder already refused it there, which made the two answer
-        # `measured` differently for the identical defect.
+        # zero in the SECONDARY keys.
         assert summary["measured"] is False and summary["failed_count"] is None, (
             f"status={unreadable!r} left the compact summary stating counts "
             f"derived from a row it could not classify: {summary!r}")
-        go = formatters._go_rename_summary({
-            "kind": "go_rename", "success": True, "committed": True,
-            "go_committed_count": 1, "go_failed_count": 0,
-            "results": [{"status": unreadable}]})
-        assert (go["measured"], go["failed_count"]) == (summary["measured"],
-                                                        summary["failed_count"]), (
-            f"the two callers of the one builder answer `measured`/"
-            f"`failed_count` differently for status={unreadable!r}: "
-            f"{go!r} vs {summary!r}")
     # Anti-vacuity for the pair above: a readable batch is still measured and
     # still states its zero.
     clean_summary = formatters._mutation_summary(card("verified"))
@@ -7528,133 +5965,6 @@ def test_a_type_row_never_states_a_field_count_it_could_not_measure():
         f"measured count: {batch!r}")
     assert "struct broken_t, field count not stated" in batch, (
         f"the unreadable entry must be the one refused: {batch!r}")
-
-
-def test_the_go_rename_status_withholds_ok_on_rows_it_could_not_read():
-    """#447 parity on the OTHER caller of the one builder, at BOTH granularities
-    of the failure list.
-
-    `go rename` reports through its own counters, and its `results[]` holds only
-    the FAILURE rows. Read in the builder's argument list -- outside the
-    recorder capture -- an unreadable failure list still disclosed through
-    `first_error` but never reached `unusable`, so the compact status claimed
-    `ok: true` on the payload `_add_mutation_ok` refuses. The compact path is
-    this op's DEFAULT, so `jq '.ok'` flipped on whether the caller asked for
-    detail -- the same half-parity round 18 closed on the generic summary,
-    surviving one caller along.
-
-    Closing it on the LIST was still only half, and that is what this round
-    adds: the ROW STATUSES were never classified here at all. `ok` and
-    `failed_count` came off `go_failed_count` alone, so a row that NAMES a
-    failure (or one whose status nobody could read) beside a counter saying
-    zero produced `ok: true, failed_count: 0, first_error: null` with no
-    disclosure, while `_add_mutation_ok` -- which classifies the rows --
-    refused the identical payload. The counter and the rows answer the SAME
-    question on this op, so they may not disagree: a `go_failed_count` of 0
-    beside a failure row is not a measurement of the run.
-
-    This test is about the COMPACT status alone. `ok` is now decided in one
-    place for this op -- `_add_mutation_ok` delegates to `_go_rename_summary`
-    for a `go_rename` envelope -- so asserting the two functions agree would be
-    true by construction and could not fail. What a CALLER observes across the
-    CLI's two paths is asserted instead, end to end, in
-    `test_the_go_rename_ok_key_reads_the_same_on_both_cli_paths`."""
-    from bn import formatters
-
-    def envelope(results):
-        value = {"kind": "go_rename", "success": True, "committed": True,
-                 "go_renamed_candidates": 3, "go_committed_count": 3,
-                 "go_verified_count": 3, "go_failed_count": 0,
-                 "skipped_user_named": 0, "skipped_changed_during_apply": 0}
-        if results is not _ABSENT:
-            value["results"] = results
-        return value
-
-    assert formatters._go_rename_summary(envelope(_ABSENT))["ok"] is True
-    assert formatters._go_rename_summary(envelope([]))["ok"] is True
-    for unreadable in ({"row": 1}, "boom", 7, True):
-        summary = formatters._go_rename_summary(envelope(unreadable))
-        assert summary["ok"] is False and summary["success"] is False, (
-            f"results={unreadable!r} is a failure list nobody could read, so "
-            f"'nothing failed' is not established and ok must not be: {summary!r}")
-        assert "malformed" in str(summary.get("first_error")), summary
-    # A readable row that NAMES a failure, and a row whose status nobody could
-    # read, both beside `go_failed_count: 0` -- the counter and the rows
-    # disagreeing about the one question this summary exists to answer.
-    for row in ({"status": "verification_failed"}, {"status": "rollback_failed"},
-                {"status": {"code": 7}}, {"status": ["verification_failed"]},
-                {"status": 7}, {"status": True}):
-        summary = formatters._go_rename_summary(envelope([row]))
-        assert summary["ok"] is False and summary["success"] is False, (
-            f"results=[{row!r}] with go_failed_count 0: the rows and the "
-            f"counter disagree, so 'nothing failed' is not established and ok "
-            f"must not be claimed: {summary!r}")
-        assert summary["measured"] is False and summary["failed_count"] is None, (
-            f"a counter contradicted by its own rows is not a measurement: "
-            f"{summary!r}")
-        assert summary["first_error"], (
-            f"results=[{row!r}] left first_error empty, which is the one key a "
-            f"control loop is told to check: {summary!r}")
-        assert "warning: unmeasured" in formatters._render_mutation_summary_text(summary), (
-            f"the compact TEXT -- this op's default view -- said nothing: {summary!r}")
-    # Anti-vacuity, and the honest agreement: the same failure row with the
-    # counter that AGREES is measured, states its 1, and is not disclosed as a
-    # shape problem. A blanket refusal would satisfy every assertion above.
-    agreed = formatters._go_rename_summary(
-        {**envelope([{"status": "verification_failed", "message": "readback"}]),
-         "go_failed_count": 1, "success": False, "committed": False})
-    assert agreed["measured"] is True and agreed["failed_count"] == 1, agreed
-    assert agreed["ok"] is False and agreed["first_error"] == "readback", agreed
-    assert "malformed" not in str(agreed["first_error"]), agreed
-    # A NON-failure row (the bridge sends only failures, but a `noop` row is
-    # readable and names no failure) does not contradict a zero counter.
-    quiet = formatters._go_rename_summary(envelope([{"status": "noop"}]))
-    assert quiet["ok"] is True and quiet["measured"] is True, quiet
-    # The counter need not be ZERO to be contradicted, and that was the half a
-    # `not failed` test could never see: the bridge builds this counter AS
-    # `len(failed_rows)`, so a counter naming FEWER failures than the payload
-    # carries rows for is not a measurement either -- and the op's `--verbose`
-    # text view states the ROW count, so the two surfaces would disagree out
-    # loud.
-    understated = formatters._go_rename_summary(
-        {**envelope([{"status": "verification_failed"}] * 5),
-         "go_failed_count": 2, "success": False, "committed": False})
-    assert understated["measured"] is False, (
-        f"5 failure rows beside go_failed_count 2 is not a measured run: "
-        f"{understated!r}")
-    assert understated["failed_count"] is None and understated["ok"] is False, understated
-    assert "warning: unmeasured" in formatters._render_mutation_summary_text(understated)
-    # The OTHER direction is a contradiction too, and the round-22 comment that
-    # excused it was false about the payload: the bridge builds `results` AS
-    # `failed_rows` and `go_failed_count` AS `len(failed_rows)`, so the listing
-    # is not a sample of a larger population. Only the `--verbose` view's
-    # DISPLAY is capped -- it prints 50 rows and then "... and N more" -- and
-    # the count it states beside them is the FULL row count. Believing the
-    # larger counter therefore let this op's two views -- its `--verbose` text
-    # view and its compact summary -- state
-    # DIFFERENT failure counts while both read `measured`, which is the drift
-    # #685 exists to close rather than a wording problem.
-    overstated_value = {**envelope([{"status": "verification_failed", "message": "m"}] * 5),
-                        "go_failed_count": 60, "success": False, "committed": False}
-    overstated = formatters._go_rename_summary(overstated_value)
-    assert overstated["measured"] is False, (
-        f"go_failed_count 60 beside the 5 failure rows it is built from is not "
-        f"a measurement of this run: {overstated!r}")
-    assert overstated["failed_count"] is None and overstated["ok"] is False, overstated
-    assert "warning: unmeasured" in formatters._render_mutation_summary_text(overstated)
-    # The two surfaces, on the same payload: the text view states the rows it
-    # holds, so no measured summary may state a different number beside it.
-    assert "5 failed" in formatters._render_go_rename_text(overstated_value), (
-        formatters._render_go_rename_text(overstated_value))
-    # The extreme of that direction, and the one an absent listing reaches: a
-    # counter naming failures beside NO failure rows at all. The text view
-    # states "0 failed" for it.
-    bare = {**envelope(_ABSENT), "go_failed_count": 3,
-            "success": False, "committed": False}
-    assert formatters._go_rename_summary(bare)["measured"] is False, (
-        f"go_failed_count 3 with no failure rows anywhere is not a measured "
-        f"run: {formatters._go_rename_summary(bare)!r}")
-    assert "0 failed" in formatters._render_go_rename_text(bare)
 
 
 def test_the_blast_radius_line_never_states_a_count_it_could_not_read():
@@ -8279,15 +6589,6 @@ def test_an_unreadable_results_ROW_can_never_read_as_ok():
     def batch(rows):
         return {"success": True, "committed": True, "results": rows}
 
-    def go(rows):
-        value = {"kind": "go_rename", "success": True, "committed": True,
-                 "go_renamed_candidates": 3, "go_committed_count": 3,
-                 "go_verified_count": 3, "go_failed_count": 0,
-                 "skipped_user_named": 0, "skipped_changed_during_apply": 0}
-        if rows is not _ABSENT:
-            value["results"] = rows
-        return value
-
     # Anti-vacuity: readable rows still pass, and an EMPTY list is still the
     # measured zero it always was -- the refusal must not become a blanket
     # "never claim ok".
@@ -8295,8 +6596,6 @@ def test_an_unreadable_results_ROW_can_never_read_as_ok():
     ok_summary = formatters._mutation_summary(batch([good]))
     assert (ok_summary["ok"], ok_summary["measured"], ok_summary["failed_count"]) \
         == (True, True, 0), ok_summary
-    assert formatters._go_rename_summary(go(_ABSENT))["ok"] is True
-    assert formatters._go_rename_summary(go([]))["ok"] is True
     # `None` is in this set deliberately: an explicit null FIELD claimed
     # nothing, but a null INSIDE the row list is a row position the sender
     # filled with no row -- an op of the batch this summary cannot account for.
@@ -8320,15 +6619,6 @@ def test_an_unreadable_results_ROW_can_never_read_as_ok():
         assert _disclosed(card, "results"), (
             f"a discarded row left the card with no note naming the field it "
             f"was discarded from: {card!r}")
-        # The other caller of the one builder, on the key it reads for its
-        # FAILURE rows.
-        gr = formatters._go_rename_summary(go([junk]))
-        assert gr["ok"] is False and gr["measured"] is False, (
-            f"go rename's failure list held {junk!r}, which is not a row, so "
-            f"'nothing failed' is not established either: {gr!r}")
-        text = formatters._render_go_rename_text(go([junk]))
-        assert _disclosed(text, "results"), (
-            f"the verbose go-rename view discarded a row silently: {text!r}")
     # The row-level decider and the element-level one must agree rather than
     # cancel: a batch with BOTH an unreadable row and an unreadable status on a
     # surviving row withholds ok once, names both fields, and never reads as a
@@ -8484,8 +6774,7 @@ def test_the_compact_first_error_never_states_a_container_where_text_belongs():
     schema and `_render_mutation_summary_text` printed its Python repr there.
     The failure ROW's message already went through the text choke point; the
     envelope's did not, and the asymmetry is invisible until the envelope is
-    the only explanation available. Both callers of the one builder are pinned
-    here, because "one builder" means neither caller may answer differently."""
+    the only explanation available."""
     from bn import formatters
 
     def mutation(message):
@@ -8493,19 +6782,9 @@ def test_the_compact_first_error_never_states_a_container_where_text_belongs():
                 "results": [{"op": "rename", "function": "fn",
                              "status": "verified"}]}
 
-    def go(message):
-        return {"kind": "go_rename", "success": False, "committed": False,
-                "message": message, "go_renamed_candidates": 1,
-                "go_committed_count": 0, "go_verified_count": 0,
-                "go_failed_count": 0, "skipped_user_named": 0,
-                "skipped_changed_during_apply": 0}
-
     for bogus in ({"code": 7}, ["boom"], 7, True, 1.5, ()):
-        for payload, default in ((mutation(bogus), "mutation failed"),
-                                 (go(bogus), "go rename failed")):
-            summary = (formatters._go_rename_summary(payload)
-                       if payload.get("kind") == "go_rename"
-                       else formatters._mutation_summary(payload))
+        for payload, default in ((mutation(bogus), "mutation failed"),):
+            summary = formatters._mutation_summary(payload)
             first_error = summary["first_error"]
             assert isinstance(first_error, str), (
                 f"message={bogus!r} landed in the documented first_error "
@@ -8532,83 +6811,6 @@ def test_the_compact_first_error_never_states_a_container_where_text_belongs():
     assert blank["first_error"] == "mutation failed", blank
 
 
-def test_the_go_rename_ok_key_reads_the_same_on_both_cli_paths(fake_transport, capsys):
-    """`jq '.ok'` is #447's whole promise, and on this op it was one flag deep.
-
-    The CLI picks the result transform from the DETAIL flags: an explicit
-    machine `--format` (or `--verbose`, or `--out`) selects `_add_mutation_ok`,
-    anything else selects the op's compact status. `_add_mutation_ok` derives
-    `ok` from `success` and `results[]` -- and `go rename`'s `results[]` holds
-    the FAILURE rows alone, so an unreadable `go_*` counter never reached it
-    and the detail path answered `ok: true` on the payload the compact status
-    -- the CLI's default for this op since #645 -- refuses. An unattended loop
-    that pipes `--format json` into `jq '.ok'` reads true and closes without
-    saving: #683's discard, reached through the one key #447 added to prevent
-    it.
-
-    Asserted on what a CALLER OBSERVES rather than on two functions returning
-    the same value. `ok` now has one decider for this op, so comparing the two
-    transforms directly would be true by construction and could not fail;
-    running the two CLI invocations still can, because the CLI is free to
-    re-split which transform each path gets."""
-    envelope = {"kind": "go_rename", "success": True, "committed": True,
-                "preview": False, "results": [],
-                "go_renamed_candidates": 3, "go_committed_count": 3,
-                "go_verified_count": 3, "go_failed_count": 0,
-                "skipped_user_named": 0, "skipped_changed_during_apply": 0}
-
-    def observed(result, extra_argv):
-        fake_transport({"go_rename": {"ok": True, "result": dict(result)}})
-        argv = ["go", "rename", "--target", "active", "--format", "json"]
-        rc = bn.cli.main(argv + extra_argv)
-        return rc, json.loads(capsys.readouterr().out)["ok"]
-
-    cases = {
-        "healthy": (envelope, True),
-        # The counter channel, which the detail path could not see at all.
-        "unreadable counter": ({**envelope, "go_verified_count": {"n": 1}}, False),
-        "unreadable candidates": ({**envelope, "go_renamed_candidates": "many"}, False),
-        # The counter and its own rows disagreeing, in both directions.
-        "counter under-states": ({**envelope, "success": False, "committed": False,
-                                  "results": [{"status": "verification_failed"}] * 2},
-                                 False),
-        "counter over-states": ({**envelope, "go_failed_count": 2}, False),
-        # A ROW whose status nobody could classify: not a row that passed, and
-        # the shapes the two deleted same-function parity assertions covered.
-        # A container status is deliberately NOT among them: `_mutation_exit_code`
-        # (src/bn/cli.py, outside this PR's fence, byte-identical at base) does
-        # `item.get("status") in FAILED_MUTATION_STATUSES` on the raw value and
-        # raises `TypeError: unhashable type: 'dict'` before any output, so that
-        # shape cannot be observed through the CLI at all. Reported upward as an
-        # out-of-fence finding rather than worked around here.
-        "unreadable row status": ({**envelope, "results": [{"status": 7}]}, False),
-        "non-dict row": ({**envelope, "results": [7]}, False),
-        # The failure list itself unreadable.
-        "unreadable results": ({**envelope, "results": "boom"}, False),
-        # A STALE `ok` already on the envelope. The compact path overrides it
-        # unconditionally, so the detail path must too -- left behind the
-        # already-has-`ok` short-circuit this was the one input on which the
-        # one decider was still two.
-        "stale ok beside an unreadable counter": (
-            {**envelope, "ok": True, "go_failed_count": {"n": 1}}, False),
-        "stale ok on a healthy run": ({**envelope, "ok": False}, True),
-    }
-    for name, (payload, expected) in cases.items():
-        detail_rc, detail_ok = observed(payload, [])
-        compact_rc, compact_ok = observed(payload, ["--summary"])
-        assert detail_ok is compact_ok, (
-            f"{name}: `jq '.ok'` reads {detail_ok!r} on `--format json` and "
-            f"{compact_ok!r} on `--format json --summary`, so a control loop's "
-            f"verdict depends on whether it asked for detail")
-        assert detail_ok is expected, (
-            f"{name}: both CLI paths agree on {detail_ok!r}, but the payload "
-            f"establishes {expected!r} -- agreeing on the wrong answer is not "
-            f"the property")
-        assert detail_rc == compact_rc, (
-            f"{name}: exit code differs across the detail flag: "
-            f"{detail_rc} vs {compact_rc}")
-
-
 def test_close_single_entry_carries_the_unsaved_marker():
     """#824: the marker belongs to the ROW, not the listing form -- the
     single-entry branch dropped it while the multi-entry branch printed it."""
@@ -8620,7 +6822,7 @@ def test_close_single_entry_carries_the_unsaved_marker():
 
 
 def test_empty_results_use_one_vocabulary():
-    """#824: renderers disagreed between "none", "no targets" and "(no tags)" for
+    """#824: renderers disagreed between "none", "no targets" and "(no ...)" for
     the same state; every empty result comes from _empty_result now.
 
     The rows below are every render that once spelled the empty state its own
@@ -8642,16 +6844,10 @@ def test_empty_results_use_one_vocabulary():
         _render_local_list_text,
         _render_session_list_text,
         _render_session_status_text,
-        _render_tag_get_text,
-        _render_tag_list_text,
-        _render_tag_types_text,
         _render_target_list_text,
     )
 
     assert _render_comment_list_text([]) == "(none)"
-    assert _render_tag_types_text({"tag_types": []}) == "(none)"
-    assert _render_tag_list_text([]) == "(none)"
-    assert _render_tag_get_text({}) == "(no tags)"
     assert _render_target_list_text({"items": []}) == "(no targets)"
     assert _render_session_list_text({"items": []}) == "(no sessions)"
     assert _render_local_list_text(
@@ -8694,8 +6890,6 @@ def test_every_generic_empty_render_uses_the_shared_marker():
     cases = {
         "_empty_result": ((), {}),
         "_render_comment_list_text": (([],), {}),
-        "_render_tag_types_text": (({"tag_types": []},), {}),
-        "_render_tag_list_text": (([],), {}),
         "_render_target_choices": (([],), {}),
         "_render_name_address_rows": (([],), {}),
         "_render_name_address_list_text": ((page,), {}),
@@ -8708,16 +6902,14 @@ def test_every_generic_empty_render_uses_the_shared_marker():
         "_render_data_vars_text": ((page,), {}),
         "_render_data_symbols_text": ((page,), {}),
     }
-    assert marker_uses == cases.keys() | {"_render_record_table_text"}, (
+    assert marker_uses == cases.keys(), (
         "The shared empty marker has a new caller: add an empty payload and "
         "assert what that renderer prints")
     for name, (args, kwargs) in cases.items():
         assert getattr(formatters, name)(*args, **kwargs) == formatters._EMPTY_RESULT, name
 
-    # One renderer uses the same marker inside a labeled row, so its empty
-    # field is covered separately from the whole-result cases above.
-    assert f"ptr-fields: {formatters._EMPTY_RESULT}" in formatters._render_record_table_text(
-        {"address": "0x1000", "record_size": 8, "ptr_fields": [], "items": []})
+    # A renderer that uses the same marker inside a labeled row is covered
+    # separately from the whole-result cases above.
     assert f"markers: {formatters._EMPTY_RESULT}" in formatters._render_project_init_text(
         {"root": "/rootfs", "platform": "linux", "markers": [], "dry_run": True})
 
@@ -8748,14 +6940,6 @@ def test_every_generic_empty_render_uses_the_shared_marker():
     for spelling in ("none", "(none)", "(no targets)", "no targets"):
         probe = ast.parse(f"def added_renderer(value):\n    return {spelling!r}\n")
         assert raw_empty_literals(probe) == [(2, spelling)]
-
-
-def test_record_table_renderer_falls_back_on_a_non_dict():
-    """#824: its siblings gate on isinstance(dict); without one the first `.get`
-    raised AttributeError out of a renderer internal callers can reach."""
-    from bn.formatters import _render_record_table_text
-
-    assert "not-a-dict" in _render_record_table_text(["not-a-dict"])
 
 
 def test_function_list_text_discloses_the_duplicate_start_collapse_883():
@@ -9047,22 +7231,13 @@ def test_count_field_reads_an_integral_number_866():
         assert _count_field({"count": stated}, "count") == -2, repr(stated)
 
 
-def test_the_three_divergent_paging_footers_converge_770():
-    """#770: three renderers stated their page position their own way.
-
-    (a) `field xrefs` built a bespoke footer -- "showing 5 of 12 refs (offset 0);
-    more available -- raise --limit or use --offset" -- with no `//` and no next
-    offset, while every other paged list used `_paging_footer`. (b) `class list`
-    asserted "classes: N shown of TOTAL" UNCONDITIONALLY, so a page that WAS the
-    whole set claimed a paging comparison the --count line for the same op never
-    makes, and a partial page still stated no resume instruction. (c) `evidence
-    message` printed at most 3 code + 3 data refs per match under a header that
-    stated the true counts, so an 8-ref match lost five rows with nothing said.
-    All three now read the same way: the count line states the page, the shared
-    footer states the total/remainder/resume, and a display cap says what it kept.
+def test_the_field_xrefs_paging_footer_converges_770():
+    """#770: `field xrefs` built a bespoke footer -- "showing 5 of 12 refs
+    (offset 0); more available -- raise --limit or use --offset" -- with no `//`
+    and no next offset, while every other paged list used `_paging_footer`. It
+    now states the page the shared way: total, remainder and resume.
     """
-    from bn.formatters import (_render_class_list_text, _render_field_xrefs_text,
-                               _render_message_lens_text)
+    from bn.formatters import _render_field_xrefs_text
 
     field = {"type_name": "Hot", "field_name": "f", "offset": 8, "field_type": "int"}
     partial = {"field": field, "items": [{"kind": "code", "address": "0x1000"}],
@@ -9070,136 +7245,6 @@ def test_the_three_divergent_paging_footers_converge_770():
     out = _render_field_xrefs_text(partial)
     assert "// showing 5 of 12 (7 more); rerun with --offset 5" in out, out
     assert "more available" not in out, out    # the bespoke second wording is gone
-
-    whole = {"items": [{"name": "Widget", "method_count": 1, "has_vtable": True,
-                        "size": None, "bases": [], "confidence": "rtti"}],
-             "total": 1, "offset": 0, "limit": None, "returned": 1, "has_more": False}
-    whole_out = _render_class_list_text(whole)
-    assert "classes: 1" in whole_out and "shown of" not in whole_out, whole_out
-    # A partial page states the same footer every other paged list does.
-    paged = {**whole, "total": 30, "returned": 1, "limit": 1, "has_more": True}
-    paged_out = _render_class_list_text(paged)
-    assert "classes: 1" in paged_out and "shown of" not in paged_out, paged_out
-    assert "// showing 1 of 30 (29 more); rerun with --offset 1" in paged_out, paged_out
-
-    lens = {"query": "Codec", "count": 1, "total": 1, "items": [{
-        "type_string": {"address": "0x5000", "value": "CodecInfo"},
-        "xrefs": {"code_refs": [{"address": f"0x40{i:04x}", "function": f"f{i}"}
-                                for i in range(8)],
-                  "data_refs": [{"address": f"0x50{i:04x}"} for i in range(4)]},
-    }]}
-    lens_out = _render_message_lens_text(lens)
-    assert "xrefs: 8 code, 4 data" in lens_out, lens_out
-    assert lens_out.count("    code 0x") == 3 and lens_out.count("    data 0x") == 3, lens_out
-    assert "code refs: 8 total, showing first 3" in lens_out, lens_out
-    assert "data refs: 4 total, showing first 3" in lens_out, lens_out
-    # A match whose refs fit is not made noisy by the disclosure.
-    small = {"query": "Codec", "count": 1, "total": 1, "items": [{
-        "type_string": {"address": "0x5000", "value": "CodecInfo"},
-        "xrefs": {"code_refs": [{"address": "0x401000", "function": "parse"}],
-                  "data_refs": []}}]}
-    small_out = _render_message_lens_text(small)
-    assert "total, showing first" not in small_out, small_out
-
-
-def test_render_class_show_text_prints_the_declared_note_675():
-    """#675.2: a declared-type card's vtable/methods/instances are empty because
-    the view has no RTTI class for the name, not because the class has none -- the
-    note is the only line that says which, so it must reach the card."""
-    from bn.formatters import _render_class_show_text
-
-    out = _render_class_show_text({
-        "name": "Widget",
-        "confidence": "declared-only",
-        "size": {"value": "0x10", "source": "declared_type"},
-        "methods": [], "vtable": None, "bases": [],
-        "instances": {"construction_sites": [], "stored_globals": [],
-                      "construction_sites_total": 0,
-                      "construction_sites_truncated": False,
-                      "stored_globals_total": 0,
-                      "stored_globals_truncated": False},
-        "notes": ["declared type -- no RTTI class, demangled methods or "
-                  "construction sites for this name in this view"],
-    })
-
-    assert "class Widget" in out
-    assert "[declared-only]" in out
-    assert "note: declared type -- no RTTI class" in out
-
-
-def test_render_class_show_text_discloses_a_skewed_notes_container_675():
-    """The note is read through the choke point, so an unusable `notes` says so
-    instead of dropping the line that distinguishes absence from silence."""
-    from bn.formatters import _render_class_show_text
-
-    rec = {"name": "Widget", "confidence": "declared-only", "methods": [],
-           "vtable": None, "bases": [],
-           "instances": {"construction_sites": [], "stored_globals": [],
-                         "construction_sites_total": 0,
-                         "construction_sites_truncated": False,
-                         "stored_globals_total": 0,
-                         "stored_globals_truncated": False}}
-
-    assert "malformed" not in _render_class_show_text({**rec, "notes": []})
-    assert "malformed" not in _render_class_show_text(rec)
-    skewed = _render_class_show_text({**rec, "notes": "bad"})
-    assert "malformed notes" in skewed
-
-
-def test_render_class_list_text_discloses_declared_types_folded_out_675():
-    """#675.2: the default listing folds declared class types out through the
-    confidence gate, so it says they are there (and how to see them) rather than
-    reading as a lens that never saw the class the user declared.
-
-    The noun names the population EXACTLY, because twice it did not: it counted
-    the view's whole type table when it said "declared type", and every type BN
-    itself imported when it said "declared class type" (#907 review). What the
-    counter counts is what `--all` adds -- the class types this view's USER
-    declared."""
-    from bn.formatters import _render_class_list_text
-
-    one = _render_class_list_text({
-        "kind": "classes", "items": [], "total": 0, "declared_suppressed": 1})
-    assert "1 user-declared class type (--include-hidden to show)" in one
-
-    two = _render_class_list_text({
-        "kind": "classes", "items": [], "total": 0, "declared_suppressed": 2})
-    assert "2 user-declared class types (--include-hidden to show)" in two
-
-    none = _render_class_list_text({
-        "kind": "classes", "items": [], "total": 0, "declared_suppressed": 0})
-    assert "declared" not in none
-
-    # An unreadable counter must not print as "0 user-declared class types", which
-    # reads as "the lens looked and found none" (#619).
-    skewed = _render_class_list_text({
-        "kind": "classes", "items": [], "total": 0, "declared_suppressed": "lots"})
-    assert "? user-declared class types (--include-hidden to show)" in skewed
-
-    # ... but the ADVICE is only advice when it is still actionable. An `--all`
-    # run whose declared set could not be read still has to state the unknown,
-    # and telling the reader to pass the flag they just passed reads as a
-    # different, unsatisfied suggestion (#907 review rounds 4 and 5).
-    skewed_all = _render_class_list_text({
-        "kind": "classes", "items": [], "total": 0,
-        "include_all": True, "declared_suppressed": "lots"})
-    assert "? user-declared class types" in skewed_all
-    assert "(--include-hidden to show)" not in skewed_all, skewed_all
-
-
-def test_class_list_keeps_both_hidden_share_disclosures_after_integration():
-    """An unreadable filtered share must not erase a known declared share."""
-    from bn.formatters import _render_class_list_text
-
-    out = _render_class_list_text({
-        "kind": "classes", "items": [], "total": 0,
-        "no_stl": True, "library_suppressed": True,
-        "declared_suppressed": 2,
-    })
-    assert "? library/STL" in out
-    assert "2 user-declared class types (--include-hidden to show)" in out
-    assert "malformed library_suppressed field" in out
-    assert "malformed declared_suppressed field" not in out
 
 
 def test_target_info_text_states_dynamic_link_info_969():
@@ -9380,21 +7425,6 @@ def test_mutation_text_says_how_a_placeholder_name_resolved_1048():
     del plain["resolved_symbol"]
     assert "resolved" not in formatters._render_mutation_summary_text(
         formatters._mutation_summary({**payload, "results": [plain]}))
-
-
-def test_go_rename_compact_status_carries_kept_library_imports_1012():
-    from bn.formatters import _go_rename_summary, _render_mutation_summary_text
-    value = {
-        "kind": "go_rename", "success": False, "committed": False, "rolled_back": True,
-        "go_renamed_candidates": 2, "go_committed_count": 0, "go_verified_count": 1,
-        "go_failed_count": 1, "skipped_user_named": 0,
-        "kept_library_imports": ["passwd", "__uid_t"],
-        "results": [{"op": "go_rename", "status": "failed", "message": "boom"}],
-    }
-    summary = _go_rename_summary(value)
-    assert summary["kept_library_imports"] == ["passwd", "__uid_t"]
-    text = _render_mutation_summary_text(summary)
-    assert "kept library imports (a rollback cannot remove them): passwd, __uid_t" in text
 
 
 def test_proto_text_prints_entry_value_and_undefined_type_notes_1013():

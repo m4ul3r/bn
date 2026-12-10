@@ -270,7 +270,6 @@ def test_strings_with_xrefs_reports_unreadable_data_refs_as_unknown_987(monkeypa
     assert row["xref_functions"] == [{"address": "0x1000", "name": "main", "display_name": "main"}]
 
 
-
 def test_strings_probable_format_rejects_blob_noise_keeps_real_format(monkeypatch):
     # The whole point (#554): a raw `%s|%d` regex matches accidental
     # percent-substrings in resource/font/blob data. The directive-grammar mode
@@ -1163,7 +1162,6 @@ def test_imports_with_callers_reports_an_unreadable_ref_list_as_unknown_1037(mon
     assert srow["code_ref_note"].startswith("code refs could not be read")
 
 
-
 # --- read: raw bytes at an address ---
 
 
@@ -1724,8 +1722,6 @@ def test_exports_lists_global_weak_definitions_only(monkeypatch):
     assert names["_ZN3foo3bar4recvEi"]["kind"] == "function"
     assert names["g_table"]["kind"] == "data"
     assert instance._exports(None, count_only=True)["count"] == 2
-
-
 
 
 def test_sections_query_count_only_reflects_semantics_match(monkeypatch):

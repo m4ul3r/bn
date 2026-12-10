@@ -392,9 +392,9 @@ def _resolve_out_path(value: str) -> Path:
 
     The bridge is a long-lived process that may have been spawned from (or
     reattached to across sessions in) a different directory than the shell
-    invoking this CLI call. Commands like ``bundle`` thread ``--out`` into
-    the request params and let the BRIDGE write the file server-side; a
-    relative path shipped as-is silently resolves against the bridge's cwd,
+    invoking this CLI call. A command that threads ``--out`` into the request
+    params lets the BRIDGE write the file server-side; a relative path
+    shipped as-is silently resolves against the bridge's cwd,
     not the caller's, so the artifact lands somewhere the caller never
     intended (and the echoed relative ``artifact_path`` is unusable from any
     other cwd). Resolving here -- once, centrally, before any command or
@@ -406,8 +406,7 @@ def _resolve_out_path(value: str) -> Path:
     Only RELATIVE paths are anchored. An absolute path is returned exactly
     as given: callers deliberately pass absolute paths like
     ``/proc/self/fd/<n>`` or ``/dev/stdout`` to hand this process a specific
-    open file descriptor (this is the bn-kernel CLI backend's own contract,
-    see skills/bn-kernel/SKILL.md), and ``Path.resolve()`` follows those
+    open file descriptor, and ``Path.resolve()`` follows those
     symlinks to a different (often deleted) path -- silently discarding the
     fd. ``..`` normalization for relative paths is left to the kernel/OS,
     which resolves it symlink-correctly; ``Path.cwd() / path`` here does not
@@ -425,42 +424,6 @@ def _resolve_out_path(value: str) -> Path:
         # and the documented 0/1/2/3/4 exit codes.
         raise argparse.ArgumentTypeError(f"--out {value}: {exc}") from None
     return path if path.is_absolute() else Path.cwd() / path
-
-
-# Destinations that name a per-process view of the filesystem: they resolve
-# against whichever process calls open(), so only THIS process may write them.
-# `/dev/{stdout,stderr,stdin}` and `/dev/fd/<n>` are Linux symlinks into
-# `/proc/self/fd`; `/proc/self/...` and `/proc/thread-self/...` are the
-# per-process procfs roots.
-_PROCESS_LOCAL_OUT_PATHS: frozenset[str] = frozenset(
-    {"/dev/stdout", "/dev/stderr", "/dev/stdin"}
-)
-_PROCESS_LOCAL_OUT_PREFIXES: tuple[str, ...] = (
-    "/dev/fd/", "/proc/self/", "/proc/thread-self/",
-)
-
-
-def _out_path_is_process_local(out: Path | None) -> bool:
-    """True when ``--out`` names a destination only THIS process can write.
-
-    The bn-kernel CLI backend hands the child ``bn`` an already-open fd as
-    ``--out /proc/self/fd/<n>`` (``/dev/fd/<n>`` fallback) plus ``pass_fds``,
-    and ``--out /dev/stdout`` is the equivalent shell idiom. Such a path is
-    resolved by whichever process opens it, so a command that delegates the
-    write to the BRIDGE (``bridge_writes_output``) must not forward it: the
-    bridge opens its OWN fd <n> and the payload lands in an unrelated file
-    while the envelope still reports ok/bytes/sha256 and the caller reads
-    zero bytes -- the same silent-truncation failure #665's fix exists to
-    prevent, one process further out. Keep those writes CLI-side.
-    """
-    if out is None:
-        return False
-    text = str(out)
-    return (
-        text in _PROCESS_LOCAL_OUT_PATHS
-        or text.startswith(_PROCESS_LOCAL_OUT_PREFIXES)
-        or text.startswith(f"/proc/{os.getpid()}/")
-    )
 
 
 def _common_io_options(
@@ -589,10 +552,6 @@ _GROUP_HELP: dict[tuple[str, ...], str] = {
     ("project", "finding"): "Record, review, and check evidence-backed project findings",
     ("function",): "Function discovery helpers",
     ("dataflow",): "Structured data-flow primitives (def-use, value-set, call graph)",
-    ("evidence",): "Evidence-oriented reversing helpers",
-    ("class",): "C++ object-model lens (classes, vtables, RTTI)",
-    ("go",): "Go binary symbol recovery (.gopclntab)",
-    ("bundle",): "Export reusable bundles",
     ("py",): "Execute Python inside Binary Ninja",
     ("symbol",): "Rename functions or data",
     ("comment",): "Set or delete comments",
@@ -600,7 +559,6 @@ _GROUP_HELP: dict[tuple[str, ...], str] = {
     ("local",): "Inspect, rename, or retype locals",
     ("struct",): "Field-first structure editing",
     ("struct", "field"): "Operate on struct fields",
-    ("batch",): "Apply a batch manifest",
 }
 
 
@@ -788,7 +746,7 @@ def _build_from_commands(root: BnArgumentParser) -> None:
         group_help = _GROUP_HELP.get(path, "")
         parser = sub.add_parser(path[-1], help=group_help, description=group_help or None)
         # Carry -t/--instance on the intermediate group parser so they can appear
-        # BEFORE the leaf (`bn bundle -t X function F`), at parity with
+        # BEFORE the leaf (`bn function -t X info F`), at parity with
         # single-level commands and root-level -t. Both helpers use SUPPRESS
         # defaults on non-root parsers, so (a) an absent flag never lands in the
         # namespace and (b) the leaf subparser never clobbers a value set here.
@@ -993,7 +951,7 @@ def _render_result(
         # paying for it. Stderr only, so stdout/pipes stay clean. The remedy comes
         # from the SAME derived hint as the other two paths: this branch's hardcoded
         # "--limit/--offset/--lines" was wrong for every command that lacks them
-        # (`local list`, `batch apply`).
+        # (`local list`).
         print(
             "note: output is within 20% of the spill threshold; a slightly larger next "
             "read (next page / bigger scope) will spill to disk -- "
@@ -1310,7 +1268,7 @@ _TEXT_ONLY_SLICE_FLAGS = frozenset({"--lines"})
 
 # The inverse of `_TEXT_ONLY_SLICE_FLAGS`, per command: a flag the parser
 # ACCEPTS but which the handler refuses under `--format text`. #738 made
-# `xrefs`/`evidence xrefs` refuse a text-mode `--offset` -- text groups the
+# `xrefs` refuse a text-mode `--offset` -- text groups the
 # FULL result set by caller and `--limit` only caps how many groups print,
 # so an offset cannot move the page. The hint is derived from acceptance,
 # so without this it went on advising `--offset` and, after #738, advised
@@ -1318,7 +1276,6 @@ _TEXT_ONLY_SLICE_FLAGS = frozenset({"--lines"})
 # wrong about effect -- in both directions, before and after the refusal.
 _JSON_ONLY_SLICE_FLAGS: dict[tuple[str, ...], frozenset[str]] = {
     ("xrefs",): frozenset({"--offset"}),
-    ("evidence", "xrefs"): frozenset({"--offset"}),
 }
 
 
@@ -1357,7 +1314,7 @@ def _derive_slice_hint(
     reused_window = [flag for flag in windows if flag in used]
 
     # Paging comes FIRST, and `--offset` is what marks it: `--limit` alone is a
-    # CAP (`evidence function`), and `--count` on a paged command is a MODE, not a
+    # CAP, and `--count` on a paged command is a MODE, not a
     # window -- `function list --count` narrows the ANSWER, it does not shrink the
     # output, so a window hint there would be advice that does not bound anything.
     if "--offset" in accepted:
@@ -1461,8 +1418,6 @@ def _spill_next_step_hint(
         # bridge-side and return a dict envelope rather than a bare list, #59).
         elif paged:
             core = "rerun with --limit/--offset to page through the results"
-        elif stem == "function-evidence":
-            core = "rerun with --limit N or --address-window A:B to bound the read"
         else:
             core = "rerun with --out <path> to write it to a file"
     if artifact_path is None or "--out" not in core:
@@ -1492,14 +1447,6 @@ def _require_nonempty_instance(args: argparse.Namespace) -> None:
 
 def blank_selector(value: Any) -> bool:
     """Whether *value* is PRESENT but says nothing -- ``""`` or whitespace.
-
-    One spelling of the question, because two of them drifted and shipped a
-    hole. `_resolve_target` asked it with `.strip()` while `batch apply`'s
-    manifest fill asked it with plain truthiness, so a whitespace ambient
-    value was "not a selector" to the resolver and "a selector" to the fill:
-    it was dropped from the request envelope and then written into the
-    manifest payload, where it reached the bridge on a DESTRUCTIVE op --
-    exactly the forwarding the reference promises never happens.
 
     `None` is absence, not blankness, and answers False: the callers that
     care about "no selector at all" test that separately, because absence is
@@ -1663,11 +1610,10 @@ def _mutation_exit_code(result: Any, summary: Callable[[Any], Any]) -> int:
     # view back, `bn save` before closing): the summary had nothing to count
     # (no `results[]` rows and no own counters, #684), or a field it counts FROM
     # arrived in a shape no value reads out of and was refused and disclosed by
-    # name rather than fabricated as a zero (#619). The second cause reaches
-    # here through an op's OWN summary -- `_go_rename_summary` DERIVES
-    # `measured` from whether its six counters read, it does not assert it --
-    # so "this op counts through its own counters" is not the same claim as
-    # "this op is measured". *summary* is the transform this call actually
+    # name rather than fabricated as a zero (#619). The second cause can reach
+    # here through an op's OWN summary, which DERIVES `measured` from whether
+    # its counters read rather than asserting it -- so "this op counts through
+    # its own counters" is not the same claim as "this op is measured". *summary* is the transform this call actually
     # renders/spills with, so the op is classified by the counters it really
     # reports through rather than by a generic recompute over rows it does not
     # populate.
@@ -2158,7 +2104,7 @@ def _mutate(
     the verification-aware exit code -- and differs only in its op, param dict,
     and stem. This bakes in that tail and, when *preview* is supplied, injects the
     ``preview`` param so handlers don't each repeat ``"preview": bool(args.preview)``.
-    Extra keyword args (e.g. ``bridge_writes_output``) pass through to ``_call``.
+    Extra keyword args pass through to ``_call``.
     """
     # Escaped failure statuses map to exit 3 only on mutation paths. Local
     # semantic refusals enter through _mutation_preflight before reaching here;
@@ -2198,8 +2144,8 @@ def _mutate(
         op,
         params,
         require_target=require_target,
-        # A mutation with a richer detail view of its own (e.g. `go rename`'s
-        # per-candidate breakdown) supplies it via *detail_renderer*; the compact
+        # A mutation with a richer detail view of its own (e.g. `project link`)
+        # supplies it via *detail_renderer*; the compact
         # status line stays shared so #645's default is identical everywhere.
         # #1036 item 5: the compact status names the save that persists a
         # committed dirty change, routed like this invocation (resolved lazily:
@@ -2324,7 +2270,7 @@ def _contextualize_diagnostic_hints(
         return re.sub(r"`bn ([^`]+)`", route, text)
 
     # `summary`/`warnings` are decompile's warning prose (#1045 review): its
-    # printed `bn proto get 0x…` / `bn evidence table …` advice needs this
+    # printed `bn proto get 0x…` / `bn read …` advice needs this
     # call's routing to run with several targets open.
     prose_keys = {"error", "hints", "note", "detail", "next_action",
                   "summary", "warnings"}
@@ -2365,7 +2311,6 @@ def _call(
     stem: str,
     result_exit_code: Callable[[Any], int] | None = None,
     result_transform: Callable[[Any], Any] | None = None,
-    bridge_writes_output: bool = False,
     spawn_missing_named: bool = False,
     regex_hint_query: str | None = None,
     regex_fallback_query: str | None = None,
@@ -2560,7 +2505,7 @@ def _call(
     spilled = _render_result(
         result,
         fmt=fmt,
-        out_path=None if bridge_writes_output else args.out,
+        out_path=args.out,
         stem=stem,
         spill_label=page_label or op.replace("_", " "),
         spill_context=spill_context,
@@ -3052,10 +2997,6 @@ def build_parser() -> argparse.ArgumentParser:
             "  Where does a value come from or go?\n"
             "    dataflow   per-function def/use, possible values, and local call graph\n"
             "\n"
-            "  C++ classes and raw structure?\n"
-            "    class      C++ class hierarchy: vtables, bases, methods (from RTTI/symbols)\n"
-            "    evidence   raw vtable/pointer tables, protobuf, .init_array\n"
-            "\n"
             "  Finding a function?\n"
             "    function list    enumerate, filter, or count functions\n"
             "    function search  match by name or regex\n"
@@ -3197,15 +3138,14 @@ def _apply_sticky_defaults(args: argparse.Namespace) -> None:
     """Fill unset --instance / --target from the environment or sticky state.
 
     Both sources are AMBIENT: the caller did not name this selector on the
-    command line. `_sticky_target` marks exactly that one fact, and it has
-    exactly three readers -- a bare destructive `close` nulls an ambient
-    target so it cannot be silently steered; `--all-instances` does not treat
-    one as the explicit choice that suppresses the multi-target auto-survey
-    (`--all-targets` surveys unconditionally and never consults the marker);
-    and `batch apply` lets one FILL a manifest that named no target but never
-    OVERRIDE one that did. The environment must therefore be filled HERE and
-    marked the same way; resolving it as an argparse default made it arrive
-    unmarked and walk straight past all three (#676 item 11).
+    command line. `_sticky_target` marks exactly that one fact -- a bare
+    destructive `close` nulls an ambient target so it cannot be silently
+    steered, and `--all-instances` does not treat one as the explicit choice
+    that suppresses the multi-target auto-survey (`--all-targets` surveys
+    unconditionally and never consults the marker). The environment must
+    therefore be filled HERE and marked the same way; resolving it as an
+    argparse default made it arrive unmarked and walk straight past those
+    readers (#676 item 11).
 
     An EMPTY ambient value is marked too -- it is still a value nobody typed
     -- and additionally recorded in `_empty_ambient_target`, because it is
@@ -3215,8 +3155,7 @@ def _apply_sticky_defaults(args: argparse.Namespace) -> None:
     so a command that must resolve one hits `_implicit_target`, which
     refuses rather than letting the single-open auto-pick stand in for a
     broken default, and a command that says what to act on some other way
-    (`bn load <path>`, `close --all`, a manifest carrying its own target,
-    the `--all-*` surveys) resolves nothing and is untouched. Marking here
+    (`bn load <path>`, `close --all`, the `--all-*` surveys) resolves nothing and is untouched. Marking here
     and judging there is what keeps that list a CONSEQUENCE rather than an
     exemption table this function would have to be taught. The record also
     names the source in the refusal, since the export and the pin are

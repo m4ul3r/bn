@@ -220,7 +220,7 @@ def _struct_field_delete(args: argparse.Namespace) -> int:
          prefer_when="after `types declare` defines a struct, bind it to the address "
                      "of a recovered global/table (e.g. `cmd_entry[257]` at 0x460000) "
                      "through the verified mutation path instead of `py exec`",
-         see_also=("types declare", "struct field set", "batch apply"),
+         see_also=("types declare", "struct field set"),
          args=[
              preview_arg("Apply the type, capture diffs, then revert without committing"),
              *mutation_output_args(),

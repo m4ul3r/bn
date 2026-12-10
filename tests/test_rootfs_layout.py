@@ -349,7 +349,6 @@ def test_scan_libraries_missing_dir_is_ignored(tmp_path: Path) -> None:
     assert cands == [] and notes == []
 
 
-
 def test_absolute_firmware_file_and_directory_aliases(tmp_path: Path) -> None:
     root = tmp_path / "rootfs"
     real = _elf(root, "usr/lib/libsample.so.1")

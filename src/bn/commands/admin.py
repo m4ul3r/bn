@@ -325,12 +325,6 @@ def _doctor(args: argparse.Namespace) -> int:
         "engine_source_build_id": source_engine_id,
         "engine_install_build_id": install_engine_id,
         "instances": instances,
-        # #1039 item 2: the value the bn-kernel bootstrap needs as `skill_dir`
-        # after a kernel reset, from the default skill roots `skill install` uses.
-        "bn_kernel_skill_dirs": _current_skill_dirs(
-            [root / "bn-kernel" for root in _default_skill_install_roots()],
-            cli.skills_source_dir() / "bn-kernel",
-        ),
     }
     cli._emit_result(args, result, text_renderer=_render_doctor_text, stem="doctor")
     # #620(c): a doctor report that never fails exit code hides unreachable
@@ -1092,10 +1086,6 @@ def _skill_install(args: argparse.Namespace) -> int:
             and all(row["allowed"] for row in force_plan)
             else None
         ),
-        "bn_kernel_skill_dirs": _current_skill_dirs(
-            [dest for source, dest in install_plan if source.name == "bn-kernel"],
-            skills_root / "bn-kernel",
-        ),
     }
     if explicit_refusal:
         result.update(ok=False, error="Skill install refused; no destinations changed.")
@@ -1212,23 +1202,6 @@ def _forced_install_args(args: argparse.Namespace, *command: str) -> list[str]:
         argv.extend(["--out", str(args.out)])
     argv.append("--force")
     return argv
-
-
-def _current_skill_dirs(dests: list[Path], source: Path) -> list[str]:
-    """Absolute install entries among `dests` that hold this build of `source`.
-
-    A link to `source` or a copy matching it, in either mode; a stale link into
-    an older checkout or a foreign directory is excluded, as its files are not
-    this build's. The path is the install entry itself (`_install_path`), so it
-    reads the same from any working directory -- the bn-kernel bootstrap needs
-    exactly this value as `skill_dir` after a kernel reset (#1039 item 2)."""
-    dirs: list[str] = []
-    for dest in dests:
-        entry = str(_install_path(dest))
-        state = _existing_install_state(source, dest, mode="symlink")
-        if entry not in dirs and state is not None and state[0] in ("up_to_date", "other_mode"):
-            dirs.append(entry)
-    return dirs
 
 
 def _default_skill_install_roots() -> list[Path]:

@@ -160,7 +160,6 @@ def test_relabeled_reviewer_is_refused_the_same_typo_guard_as_self_accept_1074(l
     assert second["reviews"][-1]["reviewer"] == "reviewer-2"
 
 
-
 @pytest.mark.parametrize("author, reviewer", [
     ("analyst", "Analyst"),
     ("analyst", "ANALYST"),
@@ -218,7 +217,6 @@ def test_acceptance_uses_declared_author_of_current_claim_revision(ledger):
     assert accepted["review_state"] == "accepted"
     history = ledger.api.project_finding_history(ledger.bridge, first["id"])
     assert history["items"][0]["author"] == "analyst"
-
 
 
 def test_active_reviewer_votes_and_freshness_are_independent(ledger):
@@ -382,7 +380,6 @@ def test_literal_dot_folder_does_not_alias_reserved_finding_history(ledger):
     assert unrelated.get_path_in_project() == f"/./.bn-findings/{first['id']}/000001.json"
     assert ledger.api.project_finding_show(ledger.bridge, first["id"])["integrity"] == first["integrity"]
     assert [row["id"] for row in ledger.api.project_finding_list(ledger.bridge)["items"]] == [first["id"]]
-
 
 
 @pytest.mark.parametrize("changes", [{"rationale": ""}, {"evidence": []}, {"replacement": "F-" + "0" * 32}, {"unknown": True}])

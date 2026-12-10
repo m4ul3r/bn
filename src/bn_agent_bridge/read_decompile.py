@@ -59,6 +59,7 @@ from ._shared import (  # noqa: F401
     _lookup_named_type,
     _named_type_references,
     _parse_address,
+    is_imported_function,
 )
 from .bridge_state import require_analysis
 from .read_listing import _analysis_state_fields
@@ -83,7 +84,7 @@ def _warning_row(code: str, summary: str, detail: str, **extra: Any) -> dict[str
 
 
 def _stub_warning_row(func, detail: str, forced: bool) -> dict[str, Any]:
-    """Wrap `il_format._analysis_stub_warning`'s sentence (shared with `bundle`)."""
+    """Wrap `il_format._analysis_stub_warning`'s sentence."""
     try:
         raw = func.analysis_skip_reason
         reason = getattr(raw, "name", None) or str(raw)
@@ -169,12 +170,82 @@ def _annotate_containment(ctx, result, identifier, func) -> None:
         result["resolved_from"] = meta
 
 
+def _function_thunk_summary(ctx, bv, func) -> dict[str, Any]:
+    """Is *func* a PLT/GOT trampoline candidate, and where does it branch?
+
+    A candidate starts in a PLT section, or is a small (<= 3 LLIL) body whose
+    jump/tail call/call lands on an EXTERNAL target (#673): a branch to a LOCAL
+    defined function -- an `.init_array` constructor tail-calling a helper --
+    is no stub FOR that function, so it records `target` but stays a
+    non-candidate (#704) and also suppresses the pseudo-C `/* tailcall */`
+    fallback, which has no target check of its own."""
+    sections = ctx._sections_at(bv, int(func.start))
+    if any("plt" in str(section.get("name", "")).lower() for section in sections):
+        return {
+            "is_candidate": True,
+            "reason": "function starts in a PLT/import trampoline section",
+            "target": None,
+            "sections": sections,
+        }
+    llil = [
+        insn
+        for insn in il_format._iter_llil_instructions(func)
+        if il_format._il_op_name(insn) not in {"LLIL_NOP", "LLIL_UNDEF"}
+    ]
+    result: dict[str, Any] = {
+        "is_candidate": False,
+        "reason": None,
+        "target": None,
+        "sections": sections,
+    }
+    if not llil or len(llil) > 3:
+        return result
+    saw_local_tailcall_target = False
+    for insn in llil:
+        op_name = il_format._il_op_name(insn)
+        if op_name not in {"LLIL_JUMP", "LLIL_TAILCALL", "LLIL_CALL", "LLIL_CALL_STACK_ADJUST"}:
+            continue
+        dest_value = il_format._llil_constant_value(getattr(insn, "dest", None))
+        target = None if dest_value is None else ctx._normalize_code_pointer(bv, dest_value)
+        if target is None:
+            continue
+        callee_fn = None
+        if dest_value is not None:
+            getter = getattr(bv, "get_function_at", None)
+            callee_fn = getter(int(dest_value)) if callable(getter) else None
+        if callee_fn is not None and not is_imported_function(callee_fn):
+            saw_local_tailcall_target = True
+            if result["target"] is None:
+                result["target"] = target
+            continue
+        result.update(
+            {
+                "is_candidate": True,
+                "reason": f"small function with {op_name.lower()} to another address",
+                "target": target,
+            }
+        )
+        return result
+    if saw_local_tailcall_target:
+        return result
+    try:
+        text = il_format._decompile_text(bv, func)
+    except Exception:
+        text = ""
+    if "/* tailcall */" in text:
+        result.update(
+            {
+                "is_candidate": True,
+                "reason": "small function rendered as a pseudo-C tailcall",
+            }
+        )
+    return result
+
+
 def _thunk_veneer_warning(ctx, bv, func) -> dict[str, Any] | None:
     """A `thunk/veneer -> <target>` warning when *func* is a PLT/GOT trampoline
-    (#446), reusing `evidence function`'s detector so the signal is consistent.
-    None when it is not a thunk."""
-    from . import read_evidence  # lazy: read_evidence -> il_format, not this module
-    summary = read_evidence._function_thunk_summary(ctx, bv, func)
+    (#446). None when it is not a thunk."""
+    summary = _function_thunk_summary(ctx, bv, func)
     if not summary.get("is_candidate"):
         return None
     target = summary.get("target") if isinstance(summary.get("target"), dict) else None
@@ -267,10 +338,6 @@ def _annotation_entries(func, comments: dict) -> list[tuple[tuple[str, int], str
     function's own documentation comment. The keys are the ones
     ``TargetManager.note_session_annotations`` records, so a session-written
     comment is recognised by location AND body (#977).
-
-    Shared with ``bridge._bundle_function``, which renders the same text through
-    its own call path: #752 was precisely those two paths disagreeing about what
-    counts as an annotation, so the rule lives in one place.
     """
     function_comment = str(getattr(func, "comment", "") or "")
     # #861: cheap insurance, NOT a reproduced hazard. Against BN 6.1
@@ -299,8 +366,7 @@ def _redact_function_annotations(ctx, bv, func, comments: dict, text: str
                                  ) -> tuple[str, dict[str, Any]]:
     """The default (#740) decompile redaction for *func*, exempting the
     comments this bridge wrote (#977). Returns the text and the
-    ``annotation_summary`` counts. Shared by ``decompile`` and ``bundle
-    function`` so the two renderings cannot disagree (#752)."""
+    ``annotation_summary`` counts."""
     entries = _annotation_entries(func, comments)
     try:
         ledger = ctx.targets.session_annotations(bv)
@@ -1504,10 +1570,8 @@ def _unresolved_jump_warning(func, row: dict[str, Any], inline: bool) -> dict[st
     readings with how to check each. It never says which one this is.
 
     The jump-table half is honest rather than complete (#1000 review rounds
-    5-6): every step below was run as printed on a run-time-filled `.bss`
-    table, a static absolute table, a 4-byte relative table and stack-built
-    label arrays, and each says when it does not help. None is promised to
-    find the targets."""
+    5-6): each step says when it does not help, and none is promised to find
+    the targets."""
     where = hex(row["address"])
     try:
         cc = getattr(func, "calling_convention", None)
@@ -1523,20 +1587,15 @@ def _unresolved_jump_warning(func, row: dict[str, Any], inline: bool) -> dict[st
             "jump reads from -- references to its base address only, so a store to a later "
             "entry may be missing; when it is filled at run time (a `.bss` table) its "
             "writes are where the target addresses are stored")
-        # #1033 item 9: a base-relative int32 table (the common PIC switch
-        # shape) reads as implausible 8-byte values without `--decode`.
         steps.append(
-            f"`bn evidence table {hex(table)}` reads that data's current bytes as absolute "
-            f"pointers, and `bn evidence table {hex(table)} --decode relative-int32 --base "
-            f"{hex(table)}` as signed 4-byte offsets added to {hex(table)} (a table whose "
-            "offsets count from another base needs that base instead); either names "
-            "targets only for a static table, and a table filled at run time reads as zeros")
+            f"`bn read {hex(table)} 64` dumps that data's current bytes, to read as absolute "
+            "pointers or as signed 4-byte offsets from its base; either names targets only "
+            "for a static table, and a table filled at run time reads as zeros")
     steps.append(
         "stores in this decompile that write code or table addresses into what the jump "
         "reads may name the targets or their table; "
-        "a table a store names is read with `bn evidence table <address>`, or with "
-        "`bn evidence table <address> --decode relative-int32 --base <address>` when its "
-        "entries are 4-byte offsets from its base. "
+        "a table a store names is read with `bn read <address> 64` (raise the length "
+        "to cover its entries). "
         "For a `data_<hex>` placeholder, use its hexadecimal address; "
         "resolve a symbol with `bn xrefs <symbol>` (its header gives `<address>`)")
     detail = (
@@ -1956,8 +2015,8 @@ def _decompile(
         "comments": comments if include_annotations else {},
         "annotation_summary": annotation_summary,
         # `warnings` keeps the one shape every read op uses -- a list of
-        # sentences, each the full detail -- so a reader of `il`, `bundle`,
-        # `evidence` or an older decompile is unaffected (#1000 review).
+        # sentences, each the full detail -- so a reader of `il` or an older
+        # decompile is unaffected (#1000 review).
         # `warning_rows` is the same list, in order, as `{code, summary,
         # detail, ...}` with the structured facts; text mode prints from it.
         "warnings": [row["detail"] for row in warnings],

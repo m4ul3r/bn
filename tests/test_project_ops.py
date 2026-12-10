@@ -1032,7 +1032,6 @@ def test_project_delete_refuses_a_provider_of_a_saved_database_unless_forced_107
     assert manager.get_links()["targets"] == {}
 
 
-
 @pytest.mark.parametrize("folder", [
     ".bn-findings", "/.bn-findings/F-example", "//.bn-findings//",
     # #1074 item 2: `.` and empty components carry no meaning in a
@@ -1117,7 +1116,6 @@ def test_project_import_refuses_a_slash_in_the_name(po, populated, tmp_path, nam
     with pytest.raises(RuntimeError, match="name must be a single path component.*--folder"):
         po.project_import(_bridge_with_rows(manager, []), str(source), name=name)
     assert project.files == files and project.folders == folders
-
 
 
 @pytest.mark.parametrize("folder", ["./usr//bin/", "usr/./bin", "/usr/bin/", "usr/bin"])

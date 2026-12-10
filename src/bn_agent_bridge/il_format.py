@@ -11,7 +11,7 @@ binaryninja + ``._shared`` + the ``vars`` module. It must NOT import ``bridge``,
 from __future__ import annotations
 
 import re
-from typing import Any, NamedTuple
+from typing import Any
 
 try:
     import binaryninja as bn
@@ -363,8 +363,7 @@ def _select_local_hlil_node(insn) -> Any | None:
     # maps to MULTIPLE HighLevelILCall roots -- the neighbor's included. Scope to the
     # roots at THIS call's address; if none match and the fold is ambiguous (>1 root),
     # return None so the caller emits a null statement rather than describing another
-    # call. A single unmatched root (the common, unambiguous case) is kept as-is. The
-    # sibling argument path already scopes this way (read_evidence `_call_arguments`).
+    # call. A single unmatched root (the common, unambiguous case) is kept as-is.
     call_addr = int(getattr(insn, "address", 0) or 0)
     matched = [r for r in roots if int(getattr(r, "address", -1) or -1) == call_addr]
     roots = matched or ([] if len(roots) > 1 else roots)
@@ -584,8 +583,6 @@ _VARIADIC_FORMAT_FAMILY: dict[str, tuple[int, bool]] = {
     "syslog_chk": (2, False),
 }
 
-# Scanf/printf length modifiers to skip before the conversion specifier.
-_FORMAT_LENGTH_MODS = set("hlLqjzt")
 
 
 def _normalize_libc_name(name: str) -> str:
@@ -640,12 +637,10 @@ def _variadic_determination(callee_fn) -> bool | None:
     attribute is not a ``BoolWithConfidence`` but a stated bool (a declared
     signature, a test fake), and a stated value is a determination.
 
-    Used by the call-evidence arity witness (#882).
-    ``is_variadic`` in ``read_call_evidence`` stays
-    the two-state :func:`_function_is_variadic`: for a diagnostic that only
-    reports what the prototype SAYS (#558) and for `arity_mismatch` (#704), "not
-    marked variadic" is the right reading. A caller that contradicts or
-    re-diagnoses the prototype may not guess.
+    A diagnostic that only reports what the prototype SAYS (#558) uses the
+    two-state :func:`_function_is_variadic` instead, where "not marked
+    variadic" is the right reading. A caller that contradicts or re-diagnoses
+    the prototype may not guess.
     """
     func_type = getattr(callee_fn, "type", None)
     if func_type is None:
@@ -665,93 +660,6 @@ def _variadic_determination(callee_fn) -> bool | None:
         return bool(getattr(flag, "value", flag))
     except Exception:  # noqa: BLE001 - an unreadable flag determined nothing
         return None
-
-
-def _extract_format_literal(text: str) -> str | None:
-    """Pull the C string body out of a rendered format argument like ``"%d %s"``
-    (BN renders resolved string constants quoted). Returns None when *text* is not
-    a simple double-quoted literal."""
-    stripped = str(text or "").strip()
-    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-        return stripped[1:-1]
-    return None
-
-
-class FormatSpec(NamedTuple):
-    """One ``%`` conversion of a printf/scanf format string.
-
-    ``width`` is the literal maximum field width, or None when none is written
-    (a scanf ``%s``/``%[`` with no width reads an unbounded token);
-    ``allocates`` is the scanf ``m`` modifier (the callee allocates the
-    destination, so no width is needed); ``positional`` is a POSIX ``%n$``
-    spec, whose argument is not the next one in order."""
-    conv: str
-    width: int | None
-    suppressed: bool
-    allocates: bool
-    positional: bool
-
-
-def _format_specs(fmt: str, *, is_scanf: bool) -> list[FormatSpec]:
-    """Tokenize the conversion specifiers of a printf/scanf format string.
-    ``%%`` is skipped; a scanf ``%*`` (assignment suppression) is reported with
-    ``suppressed``. Heuristic (width ``%*`` in printf and exotic specifiers are
-    not modeled)."""
-    specs: list[FormatSpec] = []
-    i, n = 0, len(fmt)
-    while i < n:
-        if fmt[i] != "%":
-            i += 1
-            continue
-        i += 1
-        if i >= n:
-            break
-        if fmt[i] == "%":          # literal %%
-            i += 1
-            continue
-        positional = False
-        start = i
-        while i < n and fmt[i].isdigit():
-            i += 1
-        if is_scanf and i < n and fmt[i] == "$" and i > start:
-            positional = True
-            i += 1
-            start = i
-        suppressed = is_scanf and i < n and fmt[i] == "*"
-        if suppressed:
-            i += 1
-            start = i
-        while i < n and fmt[i].isdigit():
-            i += 1
-        width = int(fmt[start:i]) if i > start and fmt[start:i].isdigit() else None
-        allocates = is_scanf and i < n and fmt[i] == "m"
-        if allocates:
-            i += 1
-        while i < n and (fmt[i].isdigit() or fmt[i] in _FORMAT_LENGTH_MODS):
-            i += 1
-        if i >= n:
-            break
-        conv = fmt[i]
-        if conv == "[":            # scanf scanset %[...] / %[^...]
-            i += 1
-            if i < n and fmt[i] == "^":
-                i += 1
-            if i < n and fmt[i] == "]":   # ] as the first member is literal
-                i += 1
-            while i < n and fmt[i] != "]":
-                i += 1
-            i += 1
-        else:
-            i += 1
-        specs.append(FormatSpec(conv, width, suppressed, allocates, positional))
-    return specs
-
-
-def _count_format_conversions(fmt: str, *, is_scanf: bool) -> int:
-    """Count the argument-consuming conversion specifiers in a printf/scanf format
-    string -- used only to estimate an expected argument count, never asserted
-    as fact."""
-    return sum(1 for spec in _format_specs(fmt, is_scanf=is_scanf) if not spec.suppressed)
 
 
 def _format_hlil_tree(ins, indent=0, *, _else_prefix=False, addresses: bool = True):

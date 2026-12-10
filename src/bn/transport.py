@@ -41,7 +41,6 @@ from .paths import (
 from .proc_identity import PinUnavailable, identity_verdict, pin_process
 from .socket_evidence import path_has_bound_socket
 from .target_hint import instance_id_option, instance_option, positional_selector
-from .wire_limits import batch_apply_max_bytes
 
 
 class BridgeError(RuntimeError):
@@ -82,9 +81,8 @@ TRANSIENT_SOCKET_ERRNOS = {
     errno.ENOENT,
 }
 
-# Normal CLI requests retain the public 600-second ceiling. bn-kernel applies
-# its tighter 120-second default explicitly at the Session/Client boundary.
-# BN_REQUEST_TIMEOUT overrides either path; 0/none/off/empty disables it.
+# Normal CLI requests retain the public 600-second ceiling.
+# BN_REQUEST_TIMEOUT overrides it; 0/none/off/empty disables it.
 DEFAULT_REQUEST_TIMEOUT = 600.0
 # Full analysis operations keep a larger default; BN_REQUEST_TIMEOUT still wins.
 REFRESH_REQUEST_TIMEOUT = 3600.0
@@ -166,7 +164,7 @@ def _resolve_timeout(
         )
 
     # Validate and apply the environment override even when a caller supplied a
-    # timeout. This keeps CLI and native/kernel backends consistent and prevents
+    # timeout. This keeps every caller consistent and prevents
     # a malformed global setting from being hidden by an explicit default.
     if text in ("", "none", "off"):
         return None
@@ -1679,23 +1677,8 @@ def _send_request_to_instance(
         payload["no_wait"] = True
 
     encoded = (json.dumps(payload) + "\n").encode("utf-8")
-    if op == "batch_apply":
-        # The manifest alone cannot predict the wire size: the request id,
-        # resolved bridge identity and JSON-escaped target join it here. Check
-        # the actual line before opening a socket, so an oversized batch gets
-        # a structured local refusal instead of the bridge's bare error.
-        max_bytes = batch_apply_max_bytes()
-        if max_bytes is not None and len(encoded) > max_bytes:
-            raise BridgeError(
-                f"batch apply request is {len(encoded)} bytes, over the "
-                f"{max_bytes}-byte limit; no request was sent",
-                status="invalid_request",
-                requested={"request_bytes": len(encoded),
-                           "max_request_bytes": max_bytes},
-                observed={"request_sent": False},
-            )
     # BN_REQUEST_TIMEOUT is one end-to-end budget, applied exactly once. A caller
-    # that already resolved it (send_request, or a paginating Client.collect) hands
+    # that already resolved it (send_request) hands
     # down the *remaining* slice; re-resolving here would restore the full env
     # value and let a multi-page collection run for a multiple of its own budget.
     if not resolved:
@@ -1874,14 +1857,12 @@ def unwrap_result(response: Any, op: str) -> Any:
     through that path the `KeyError` was unreachable. This is the caller-side
     half of the same guarantee, and it is not redundant -- it is what makes the
     guarantee a property of this package rather than of one caller's transport,
-    which is why it lives HERE, beside that check, rather than in `cli.py`: the
-    `Client` surface cannot import `cli` (`bn/__init__` imports `client`, so
-    that edge closes a cycle) and ten shipped sites in `client.py`,
-    `commands/admin.py` and `commands/misc.py` sat outside the rule while it
+    which is why it lives HERE, beside that check, rather than in `cli.py`: ten
+    shipped sites in `commands/admin.py` and `commands/misc.py` sat outside the rule while it
     was CLI-private -- one of them, `target list`, raising the documented
     `KeyError` and another diagnosing a valid selector as unknown off a missing
     envelope. Every place that reads a `result` off a reply goes through here:
-    `cli.py`, `client.py`, `commands/admin.py` and `commands/misc.py` are swept
+    `cli.py`, `commands/admin.py` and `commands/misc.py` are swept
     by `test_no_bridge_reply_is_indexed_for_its_result_outside_the_unwrap_helper`.
     """
     if not isinstance(response, dict) or "result" not in response:
@@ -2065,7 +2046,7 @@ class _SignalUnwind:
 
     A handler that fires once its owner's frame is no longer running -- left
     installed because a KeyboardInterrupt unwound the owner before `restore()`
-    ran, which a host that catches it (a REPL, a `Client` user) survives --
+    ran, which a host that catches it (a REPL) survives --
     restores the dispositions and re-delivers, so such a host still dies of its
     SIGTERM/SIGHUP instead of silently ignoring it. The next spawn in that host
     ADOPTS such a leftover rather than reading it as the host's own handler:
@@ -2396,10 +2377,10 @@ def send_request(
     # default without overriding an explicit BN_REQUEST_TIMEOUT (#321).
     #
     # `resolved=True` means the caller already applied BN_REQUEST_TIMEOUT once and
-    # `timeout` is the *remaining* slice of that single end-to-end budget (see
-    # Client.collect). Re-resolving it -- here, in choose_instance's share, or in
-    # _send_request_to_instance -- would hand every page a fresh copy of the full
-    # env value, so a collection could run for a multiple of its declared budget
+    # `timeout` is the *remaining* slice of that single end-to-end budget.
+    # Re-resolving it -- here, in choose_instance's share, or in
+    # _send_request_to_instance -- would hand every call a fresh copy of the full
+    # env value, so the request could run for a multiple of its declared budget
     # and the child bridge's cancellation would be scheduled off the wrong number.
     if not resolved:
         timeout = _resolve_timeout(timeout, default=default_timeout)

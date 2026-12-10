@@ -27,12 +27,10 @@ EXPECTED_READ = {
     # like `decompile_batch` for the same reason.
     "function_info_batch",
     "il", "structured_il", "defuse", "resolved_calls", "possible_values",
-    "disasm", "function_evidence", "xrefs", "xrefs_any", "field_xrefs", "pointer_table",
-    "call_descriptors", "hidden_surface", "resolve_virtual_call",
-    "message_lens", "init_arrays", "types", "type_info",
-    "strings", "imports", "list_exports", "bundle_function", "get_comment", "list_comments",
-    "sections", "read", "class_list", "class_show", "go_functions", "orient_digest",
-    "list_tag_types", "get_tags", "list_tags",
+    "disasm", "xrefs", "xrefs_any", "field_xrefs",
+    "types", "type_info",
+    "strings", "imports", "list_exports", "get_comment", "list_comments",
+    "sections", "read",
     # The three read-only py_exec programs bn-lens ran, promoted to
     # first-class read ops so they stop taking the exclusive writer lock.
     "cfg", "data_vars", "data_symbols",
@@ -68,17 +66,13 @@ EXPECTED_WRITE = {
 # of truth (`REGISTRY.read_locked_ops()`/`write_locked_ops()`).
 EXPECTED_SELF_MANAGED = {
     "cancel_request", "load_binary", "load_binary_async", "load_status",
-    "go_rename", "shutdown", "refresh", "write_gate_status",
+    "shutdown", "refresh", "write_gate_status",
     # #628: every binder that routes through bridge._mutation() -- all of them
     # reanalyze inside their own body -- plus standalone function creation/deletion.
     "function_create", "function_delete", "rename_symbol", "set_comment", "delete_comment",
     "set_prototype", "local_rename", "local_retype", "data_retype",
     "struct_field_set", "struct_field_rename", "struct_field_delete",
-    "types_declare", "batch_apply", "tag_add", "tag_remove",
-    "tag_type_create", "tag_type_remove",
-    # #993 item 3: holds the write gate across its read-locked plan and the
-    # bridge._mutation() that applies it.
-    "class_apply_types",
+    "types_declare",
     # Project ops that run work outside the exclusive lock and take the write
     # gate themselves: `project_load` loads a view (like `load_binary`) and
     # `project_sync_libs` runs library discovery before its import phase.
@@ -207,7 +201,7 @@ def test_escalation_exists_only_for_force_analysis(op_registry):
 # change. `close_binary` is absent on purpose -- it refuses the ambiguous case
 # in `_resolve_sole_target_for_close`, which also names its `all=true` escape.
 EXPECTED_DESTRUCTIVE = {
-    "save_database", "py_exec", "batch_apply", "go_rename", "function_delete", "project_link",
+    "save_database", "py_exec", "function_delete", "project_link",
 }
 
 
@@ -216,21 +210,3 @@ def test_the_destructive_ops_are_exactly_these(op_registry):
     destructive = {n for n in REGISTRY.names() if REGISTRY.spec(n).destructive}
     assert destructive == EXPECTED_DESTRUCTIVE
 
-
-def test_a_selector_reader_without_the_destructive_flag_is_refused(op_registry):
-    """A selector reader exists to feed the destructive gate, so declaring one
-    on a non-destructive op is dead code that reads like a guard: rejected at
-    import time rather than silently ignored."""
-    reg = op_registry.OpRegistry()
-    with pytest.raises(ValueError, match="selector reader without destructive"):
-        @reg.op("b", lock="write", selector=lambda params, target: target)
-        def _b(bridge, params, target): return 1
-
-
-def test_batch_apply_is_the_only_op_declaring_a_selector_reader(op_registry):
-    """The reader exists because batch_apply resolves its manifest's `target`
-    in preference to the request's, so the gate and the binder must read one
-    decider (#736 review). Any other op adding one is a policy change."""
-    REGISTRY = op_registry.REGISTRY
-    with_reader = {n for n in REGISTRY.names() if REGISTRY.spec(n).selector is not None}
-    assert with_reader == {"batch_apply"}

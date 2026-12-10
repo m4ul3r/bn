@@ -93,8 +93,6 @@ def test_proto_get_renders_prototype_text(fake_transport, capsys):
     assert capsys.readouterr().out == "int32_t sub_401000(int32_t arg1)\n"
 
 
-
-
 @pytest.mark.parametrize("mangled", [False, True])
 def test_proto_get_selects_display_or_raw_declarator(fake_transport, capsys, mangled):
     raw = "_ZN2ns3Cls3runEi"

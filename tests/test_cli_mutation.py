@@ -138,66 +138,6 @@ def test_struct_field_set_summary_names_replaced_members():
     assert "replaced" not in _render_mutation_summary_text(plain)
 
 
-def test_class_apply_types_summary_states_the_plan():
-    """#993 item 3: `class apply-types` reports what it planned beside the op
-    counts -- the vptr's table type, the instance struct's fate, and the methods
-    it did not retype, counted by why (#1040.1: a stripped class can skip dozens,
-    so the text counts them and the JSON keeps every row)."""
-    from bn.formatters import _mutation_summary, _render_mutation_summary_text
-    plan = {"class": "demo::Widget", "vtable_type": "demo::Base::demo::Widget::VTable",
-            "instance_struct": "declared", "size": None, "size_source": "unavailable",
-            "retyped_methods": [{"address": "0x401200", "name": "demo::Widget::run",
-                                 "variable": "this", "status": "verified"}],
-            "skipped_methods": [{"address": "0x401260", "name": "demo::Widget::make",
-                                 "reason": "thunk"},
-                                {"address": "0x401280", "name": "sub_401280", "reason": "thunk"},
-                                {"address": "0x4012a0", "name": "sub_4012a0",
-                                 "reason": "inherited: also a slot of a base's vtable"}]}
-    summary = _mutation_summary({"success": True, "committed": True, "rolled_back": False,
-                                 "class_apply_types": plan,
-                                 "results": [{"op": "types_declare", "status": "verified",
-                                              "defined_types": {"demo::Widget": "struct demo::Widget"}},
-                                             {"op": "local_retype", "status": "verified"}]})
-    assert summary["class_apply_types"] == plan
-    text = _render_mutation_summary_text(summary)
-    assert ("\nclass: demo::Widget  vptr: struct `demo::Base::demo::Widget::VTable`*  "
-            "instance struct: declared (size unknown: only the vptr is declared)") in text
-    assert "\nthis retyped: 1 method(s)\n" in text
-    assert ("\nskipped: 3 method(s) -- 2 thunk; 1 inherited: also a slot of a base's vtable "
-            "(`--format json` lists each)") in text
-    assert "sub_401280" not in text
-    sized = _render_mutation_summary_text(_mutation_summary({
-        "success": True, "committed": True, "rolled_back": False,
-        "class_apply_types": {**plan, "size": "0x20", "skipped_methods": []},
-        "results": [{"op": "types_declare", "status": "verified"}]}))
-    assert "instance struct: declared (size 0x20)" in sized and "\nskipped:" not in sized
-    # The count is what each retype's row says happened: an already-typed
-    # `this` is `noop`, not "retyped"; a skipped row's check is printed.
-    rerun = _render_mutation_summary_text(_mutation_summary({
-        "success": True, "committed": True, "rolled_back": False,
-        "class_apply_types": {**plan, "instance_struct": "vptr_retyped",
-                              "vptr_member_before": {"field_name": "vptr", "field_type": "void*"},
-                              "retyped_methods": [{"address": "0x401200", "name": "a", "status": "noop"},
-                                                  {"address": "0x401220", "name": "b",
-                                                   "status": "verified"}],
-                              "skipped_methods": [{"address": "0x401300", "name": "c",
-                                                   "reason": "no parameter named `this`",
-                                                   "check": "bn proto get 0x401300"}]},
-        "results": [{"op": "struct_field_set", "status": "verified"},
-                    {"op": "local_retype", "status": "noop"}, {"op": "local_retype", "status": "verified"}]}))
-    assert "instance struct: vptr_retyped (was void* vptr)" in rerun
-    assert "\nthis retyped: 1 method(s), already typed: 1\n" in rerun
-    assert "read its prototype: `bn proto get 0x401300`" in rerun
-    # A rolled-back run's retypes are `reverted`: none of them is "retyped".
-    reverted = _render_mutation_summary_text(_mutation_summary({
-        "success": False, "committed": False, "rolled_back": True,
-        "class_apply_types": {**plan, "retyped_methods": [
-            {"address": "0x401200", "name": "a", "status": "reverted"}]},
-        "results": [{"op": "local_retype", "status": "reverted"},
-                    {"op": "local_retype", "status": "invalid_request", "message": "bad"}]}))
-    assert "\nthis retyped: 0 method(s), not applied: 1" in reverted
-
-
 def test_rolled_back_declare_names_the_library_imports_it_kept():
     """#993 review round 2: a rolled-back live declare keeps the library types
     it imported, and the result said nothing. A committed declare's imports
@@ -217,7 +157,6 @@ def test_rolled_back_declare_names_the_library_imports_it_kept():
     preview = _mutation_summary({"success": True, "committed": False, "preview": True,
                                  "rolled_back": True, "results": landed})
     assert preview["kept_library_imports"] == ["rusage", "timeval"]
-
 
 
 def test_mutation_summary_failed_revert_is_still_dirty():
@@ -273,7 +212,7 @@ def test_mutation_summary_flags_empty_results_as_unmeasured_not_zero():
     # with an empty `results[]` on an otherwise-successful envelope. Rendering
     # that as `changed=0 verified=0 noop=0 failed=0 dirty_after=False` reads as
     # a CONFIRMED no-op to an agent, which closes without saving and silently
-    # discards whatever the op actually did (the #683 `go_rename` regression).
+    # discards whatever the op actually did (the #683 regression).
     # The generic summary must flag this as unmeasured instead of asserting a
     # zero-change measurement it never actually took.
     #
@@ -356,826 +295,29 @@ def test_unmeasured_envelope_is_truthy_dirty_after_unlike_confirmed_noop():
     assert closes_without_saving(unmeasured) != closes_without_saving(clean_noop)
 
 
-def test_go_rename_summary_emits_compact_status(fake_transport, capsys):
-    # #408 review: go rename is a bulk mutation, so --summary is accepted and emits
-    # the same compact status object as the single-op mutations.
-    # A REAL go_rename envelope: `kind` set, `results` empty, counts in go_*.
-    # The old fixture here had no `kind` and a results[] full of verified rows --
-    # a shape the bridge never emits -- so it exercised the fall-through branch
-    # and would have passed against a sabotaged transform.
-    fake_transport({"go_rename": {"ok": True, "result": {
-        "kind": "go_rename", "success": True, "committed": True, "preview": False,
-        "results": [], "go_renamed_candidates": 12, "go_committed_count": 12,
-        "go_verified_count": 12, "go_failed_count": 0, "skipped_user_named": 0,
-        "affected_functions": [{"name": "sub_401000"}] * 12}}})
-    rc = bn.cli.main(["go", "rename", "--target", "active", "--summary", "--format", "json"])
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["kind"] == "mutation_summary"
-    assert out["changed_count"] == 12 and out["committed"] is True
-    assert "results" not in out and "affected_functions" not in out   # compacted
-
-
-def test_go_rename_summary_reads_its_own_counters():
-    # REGRESSION: `go_rename` reports through go_* counters and leaves `results`
-    # EMPTY. Routing it through the generic `_mutation_summary` -- which derives
-    # every count from `results[]` -- rendered a run that renamed 1783 functions
-    # as `changed=0 verified=0 noop=0 failed=0 dirty_after=False`.
-    #
-    # `dirty_after=False` is the dangerous half: a caller reads "nothing changed",
-    # closes without saving, and silently discards every recovered name. Verified
-    # live against a real Go binary before the fix.
-    from bn.formatters import _go_rename_summary
-    live = _go_rename_summary({
-        "kind": "go_rename", "success": True, "committed": True, "preview": False,
-        "results": [],                      # empty on success; FAILURE rows land here
-        "go_renamed_candidates": 1783, "go_committed_count": 1783,
-        "go_verified_count": 1783, "go_failed_count": 0,
-        "skipped_user_named": 1, "defined_count": 1784,
-    })
-    assert live["changed_count"] == 1783 and live["verified_count"] == 1783
-    assert live["noop_count"] == 1          # already-user-named: skipped, not failed
-    assert live["failed_count"] == 0
-    assert live["dirty_after"] is True      # 1783 renames ARE unsaved state
-
-    # A preview commits nothing, so the actionable count is what WOULD change and
-    # the DB stays clean.
-    prev = _go_rename_summary({
-        "kind": "go_rename", "success": True, "committed": False, "preview": True,
-        "results": [], "rolled_back": True,
-        "go_renamed_candidates": 1783, "go_committed_count": 0,
-        "go_verified_count": 1783, "go_failed_count": 0, "skipped_user_named": 1,
-    })
-    assert prev["changed_count"] == 1783 and prev["dirty_after"] is False
-
-    # A preview whose revert FAILED leaves state behind. Real bridge shape:
-    # every rename verified (zero failure rows -- the bridge's results[] always
-    # equals the failure rows), the revert then failed, and the ONLY
-    # explanation is the top-level message (the exact fallback the gate-on-
-    # not-success comment in _go_rename_summary defends).
-    stuck = _go_rename_summary({
-        "kind": "go_rename", "success": False, "committed": False, "preview": True,
-        "results": [], "rolled_back": False,
-        "message": "Preview rollback failed; the view may be partially renamed",
-        "go_renamed_candidates": 5, "go_committed_count": 0,
-        "go_verified_count": 5, "go_failed_count": 0, "skipped_user_named": 0,
-    })
-    assert stuck["dirty_after"] is True and stuck["failed_count"] == 0
-    assert stuck["first_error"] == (
-        "Preview rollback failed; the view may be partially renamed")
-
-    # `results` is NOT always empty here -- it carries the failure rows -- and the
-    # `unsupported` early return puts its ONLY explanation in results[0].message
-    # with no top-level `message`. A `failed=1` summary must never lose the reason.
-    unsupported = _go_rename_summary({
-        "kind": "go_rename", "success": False, "committed": False, "preview": False,
-        "rolled_back": True,
-        "results": [{"op": "rename_symbol", "status": "unsupported",
-                     "message": "BinaryView does not support get_function_at"}],
-        "go_renamed_candidates": 5, "go_verified_count": 0,
-        "go_failed_count": 1, "go_committed_count": 0,
-    })
-    assert unsupported["first_error"] == "BinaryView does not support get_function_at"
-    assert unsupported["failed_count"] == 1
-
-    # Partial failure whose rollback SUCCEEDED: everything reverted, so clean --
-    # but the reason still has to survive into the compact line.
-    reverted = _go_rename_summary({
-        "kind": "go_rename", "success": False, "committed": False, "preview": False,
-        "rolled_back": True,
-        "results": [{"op": "rename_symbol", "status": "verification_failed",
-                     "message": "Live rename readback disagreed"}],
-        "go_renamed_candidates": 9, "go_verified_count": 4,
-        "go_failed_count": 1, "go_committed_count": 0, "skipped_user_named": 0,
-    })
-    assert reverted["dirty_after"] is False
-    assert reverted["first_error"] == "Live rename readback disagreed"
-
-    # Partial failure whose rollback FAILED: renames are live in the view. This is
-    # the shape that must never read clean (cf. #656 on the bridge side).
-    stuck_partial = _go_rename_summary({
-        "kind": "go_rename", "success": False, "committed": False, "preview": False,
-        "rolled_back": False, "message": "Rollback failed; the view may be partially renamed",
-        "results": [{"op": "rename_symbol", "status": "verification_failed",
-                     "message": "Live rename failed"}],
-        "go_renamed_candidates": 9, "go_verified_count": 4,
-        "go_failed_count": 1, "go_committed_count": 0,
-    })
-    assert stuck_partial["dirty_after"] is True
-
-    # Anything that is not a go_rename envelope falls through untouched.
-    other = _go_rename_summary({"success": True, "committed": True,
-                                "results": [{"status": "verified"}]})
-    assert other["changed_count"] == 1
-
-
-def test_go_rename_summary_never_claims_reverted_renames_landed():
-    # The MIRROR IMAGE of the bug this transform fixes: a LIVE run that failed and
-    # was fully reverted has committed=False, so reporting the candidate count as
-    # `changed` claims 1783 renames landed when nothing did. `changed` must always
-    # describe what is live in the view on return, never the plan.
-    from bn.formatters import _go_rename_summary
-    reverted = _go_rename_summary({
-        "kind": "go_rename", "success": False, "committed": False, "preview": False,
-        "rolled_back": True,
-        "results": [{"op": "rename_symbol", "status": "verification_failed",
-                     "message": "readback disagreed"}],
-        "go_renamed_candidates": 1783, "go_verified_count": 499,
-        "go_failed_count": 1, "go_committed_count": 0, "skipped_user_named": 1,
-    })
-    assert reverted["changed_count"] == 0        # NOT 1783 -- nothing landed
-    assert reverted["dirty_after"] is False
-    assert reverted["first_error"] == "readback disagreed"
-
-
-def test_go_rename_summary_reports_failure_with_no_failure_rows():
-    # A revert that fails AFTER every rename verified produces ZERO failure rows,
-    # so go_failed_count is 0 and its only explanation is the top-level message.
-    # Gating first_error on `failed` would drop it while the view is left
-    # partially renamed -- the worst combination.
-    from bn.formatters import _go_rename_summary
-    stuck = _go_rename_summary({
-        "kind": "go_rename", "success": False, "committed": False, "preview": True,
-        "rolled_back": False, "results": [],
-        "message": "Preview rollback failed; the view may be partially renamed",
-        "go_renamed_candidates": 1783, "go_verified_count": 1783,
-        "go_failed_count": 0, "go_committed_count": 0, "skipped_user_named": 1,
-    })
-    assert stuck["failed_count"] == 0
-    assert stuck["dirty_after"] is True
-    assert stuck["first_error"] == "Preview rollback failed; the view may be partially renamed"
-
-
-def test_go_rename_preview_counts_match_the_detail_renderer():
-    # A preview reports what WOULD land (the verified rows), not the candidate
-    # count -- candidates over-report every entry the apply skipped because the
-    # function changed underneath it, and would disagree with the detail
-    # renderer's own "N would rename".
-    from bn.formatters import _go_rename_summary, _render_go_rename_text
-    envelope = {
-        "kind": "go_rename", "success": True, "committed": False, "preview": True,
-        "rolled_back": True, "results": [], "go_renamed_candidates": 10,
-        "go_verified_count": 7, "go_failed_count": 0, "go_committed_count": 0,
-        "skipped_user_named": 3, "skipped_changed_during_apply": 3,
-    }
-    assert _go_rename_summary(envelope)["changed_count"] == 7
-    assert "7 would rename" in _render_go_rename_text(envelope)
-
-
 def test_mutation_summary_transforms_are_idempotent():
-    # The shipped compact transforms are no-ops on their OWN output, so a caller
+    # The generic compact transform is a no-op on its OWN output, so a caller
     # that applies one twice cannot re-zero the counts. This property is no
     # longer LOAD-BEARING for the CLI -- `_call` now evaluates `spill_status`
     # against the raw result (#693 item 4, pinned by
     # `test_a_non_idempotent_summary_transform_is_applied_once_per_call`), so a
     # future transform is allowed to be non-idempotent -- but the guard it covers
     # is still what makes a direct double application safe.
-    from bn.formatters import _go_rename_summary, _mutation_summary
-    go = {"kind": "go_rename", "success": True, "committed": True, "preview": False,
-          "results": [], "go_renamed_candidates": 1783, "go_committed_count": 1783,
-          "go_verified_count": 1783, "go_failed_count": 0, "skipped_user_named": 1}
-    assert _go_rename_summary(_go_rename_summary(go)) == _go_rename_summary(go)
+    from bn.formatters import _mutation_summary
     plain = {"success": True, "committed": True, "results": [{"status": "verified"}]}
     assert _mutation_summary(_mutation_summary(plain)) == _mutation_summary(plain)
     assert _mutation_summary(_mutation_summary(plain))["changed_count"] == 1
 
 
-# ---------------------------------------------------------------------------
-# #693 round 2 -- the go-rename payloads below come from the PRODUCER, never
-# from a hand-written dict.
-#
-# Round 1's blocker was exactly a hand-built shape: an empty `results` list
-# beside a NONZERO `go_failed_count`. `_apply_go_renames_chunked` builds both
-# from the one `failed_rows` list (`"results": failed_rows` beside
-# `"go_failed_count": len(failed_rows)`), so that pair cannot occur -- and the
-# assertions written on it rode the pre-existing rows-contradict fail-safe
-# rather than the new failed-revert rule, so they passed on base. These helpers
-# run the real bridge function against a fake BinaryView and hand ITS output to
-# the CLI seam, so every payload below is one the bridge really emits and the
-# live names are the ground truth a `changed_count` claim is judged against.
-# ---------------------------------------------------------------------------
-
-
-class _GoRenameFn:
-    """A view function whose rename can be made not to TAKE, which is how the
-    producer's readback check (`observed != new_name`) fails."""
-
-    def __init__(self, name: str, *, rename_sticks: bool = True) -> None:
-        self._name = name
-        self._rename_sticks = rename_sticks
-
-    @property
-    def name(self) -> str:
-        return self._name
-
-    @name.setter
-    def name(self, value: str) -> None:
-        if self._rename_sticks:
-            self._name = value
-
-
-class _GoRenameBV:
-    """The view the producer renames through.
-
-    The apply loop looks each address up once and the rollback looks it up
-    again, so "the SECOND lookup of this address returns None" is how a
-    rollback fails while the rename it could not undo stays LIVE. It is the
-    same seam `tests/test_bridge_mutation.py` drives for the bridge's own
-    dirty-marking, reused here to SOURCE the CLI's payloads."""
-
-    def __init__(self, functions, lose_on_rollback=()):
-        self._functions = dict(functions)
-        self._lookups: dict[int, int] = {}
-        self._lost = set(lose_on_rollback)
-
-    def get_function_at(self, addr):
-        seen = self._lookups.get(addr, 0) + 1
-        self._lookups[addr] = seen
-        if seen > 1 and addr in self._lost:
-            return None
-        return self._functions.get(addr)
-
-
-_GO_RENAME_ADDRS = (0x401000, 0x402000)
-
-
-def _go_rename_produced(monkeypatch, *, preview, readback_fails=(),
-                        lose_on_rollback=(), skipped_user_named=3,
-                        skipped_already_named=0, skipped_interior_pc=0):
-    """Run the REAL `go rename` producer; return (payload, live names).
-
-    The dict is `_apply_go_renames_chunked`'s own output -- the exact envelope
-    the CLI receives over the wire -- and the name map is what the view
-    actually holds when it returns, which is what makes an assertion about
-    `changed_count` checkable instead of self-referential."""
-    from _bridge_fakes import _load_bridge
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    monkeypatch.setattr(instance.targets, "mark_dirty", lambda bv: None)
-    functions = {addr: _GoRenameFn(f"sub_{addr:x}",
-                                   rename_sticks=addr not in readback_fails)
-                 for addr in _GO_RENAME_ADDRS}
-    candidates = [{"address": addr, "before_name": f"sub_{addr:x}",
-                   "new_name": f"main.f{index}"}
-                  for index, addr in enumerate(_GO_RENAME_ADDRS)]
-    payload = instance._apply_go_renames_chunked(
-        _GoRenameBV(functions, lose_on_rollback), candidates, preview=preview,
-        skipped_user_named=skipped_user_named,
-        skipped_already_named=skipped_already_named,
-        skipped_interior_pc=skipped_interior_pc,
-        # The scan's FOUR buckets partition `defined_count` (bridge #818):
-        # candidate / user-named / already carries the Go name / no function
-        # STARTS at the pcln address.
-        defined_count=(len(candidates) + skipped_user_named
-                       + skipped_already_named + skipped_interior_pc))
-    return payload, {addr: fn.name for addr, fn in functions.items()}
-
-
-@pytest.mark.parametrize("preview", [False, True])
-@pytest.mark.parametrize(
-    "names,interior,expected_defined,expected_noop,expected_already,expected_interior", [
-        ({}, False, 0, 0, 0, 0),
-        ({0x401000: "parse_record"}, False, 1, 1, 0, 0),
-        ({0x401000: "main.f0"}, False, 1, 0, 1, 0),
-        ({}, True, 3, 0, 0, 3),
-        ({0x401000: "main.f0", 0x402000: "parse_record"}, True, 3, 1, 1, 1),
-    ], ids=["undefined", "user-named", "already-named", "interior", "mixed"])
-def test_go_rename_zero_candidates_is_measured_on_every_cli_face(
-        monkeypatch, fake_transport, capsys, preview, names, interior,
-        expected_defined, expected_noop, expected_already, expected_interior):
-    """#883: scan real synthetic pcln data, then render the producer's no-op."""
-    from test_read_go import (
-        _ContainmentOnlyGoBV, _GoBV, _build_pclntab_many, _ctx, _fake_functions,
-    )
-
-    blob = _build_pclntab_many(3)
-    bv = _ContainmentOnlyGoBV(blob) if interior else _GoBV(blob)
-    functions, get_function_at = _fake_functions(names)
-    monkeypatch.setattr(bv, "get_function_at", get_function_at)
-    _bridge, instance = _ctx(monkeypatch, bv)
-    payload = instance._go_rename(None, preview=preview)
-    assert {addr: fn.name for addr, fn in functions.items()} == names
-    assert payload["defined_count"] == expected_defined
-
-    fake_transport({"go_rename": {"ok": True, "result": payload}})
-    argv = ["go", "rename", "--target", "active"] + (["--preview"] if preview else [])
-    assert bn.cli.main(argv) == 0
-    text = capsys.readouterr().out
-    assert "changed=0" in text and "verified=0" in text and "failed=0" in text
-    assert f"noop={expected_noop}" in text and "dirty_after=False" in text
-    assert f"skipped_already_named={expected_already}" in text
-    assert f"skipped_interior_pc={expected_interior}" in text
-
-    assert bn.cli.main([*argv, "--format", "json", "--summary"]) == 0
-    summary = json.loads(capsys.readouterr().out)
-    assert summary["ok"] is True and summary["measured"] is True
-    assert summary["committed"] is False and summary["dirty_after"] is False
-    assert summary["changed_count"] == summary["verified_count"] == summary["failed_count"] == 0
-    assert summary["noop_count"] == summary["op_count"] == expected_noop
-    assert summary["first_error"] is None
-    assert summary["go_rename"] == {
-        "candidates": 0,
-        "skipped_user_named": expected_noop,
-        "skipped_already_named": expected_already,
-        "skipped_interior_pc": expected_interior,
-        "skipped_changed_during_apply": 0,
-    }
-
-    assert bn.cli.main([*argv, "--format", "json"]) == 0
-    detail = json.loads(capsys.readouterr().out)
-    assert detail["ok"] is True and detail["committed"] is False
-    assert detail["go_renamed_candidates"] == detail["go_verified_count"] == 0
-    assert detail["go_committed_count"] == detail["go_failed_count"] == 0
-    assert sum(detail.get(key, 0) for key in (
-        "skipped_user_named", "skipped_already_named", "skipped_interior_pc",
-    )) == expected_defined
-
-
-@pytest.mark.parametrize("preview,readback_fails,lose_on_rollback,changed,dirty", [
-    (False, (), (), 2, True),
-    (True, (), (), 2, False),
-    (False, (0x402000,), (), 0, False),
-    (True, (0x402000,), (), 0, False),
-    (False, (0x402000,), (0x401000,), None, True),
-    (True, (), (0x401000,), None, True),
-])
-def test_go_rename_summary_reconciles_scan_skips_without_changing_rollback(
-        monkeypatch, preview, readback_fails, lose_on_rollback, changed, dirty):
-    from bn.formatters import _go_rename_summary
-
-    payload, _live = _go_rename_produced(
-        monkeypatch, preview=preview, readback_fails=readback_fails,
-        lose_on_rollback=lose_on_rollback, skipped_user_named=3,
-        skipped_already_named=2, skipped_interior_pc=4)
-    summary = _go_rename_summary(payload)
-    assert summary["measured"] is True
-    assert summary["op_count"] == 5
-    assert summary["noop_count"] == 3
-    assert summary["go_rename"]["skipped_already_named"] == 2
-    assert summary["go_rename"]["skipped_interior_pc"] == 4
-    assert summary["changed_count"] == changed
-    assert summary["dirty_after"] is dirty
-    assert summary["verified_count"] == payload["go_verified_count"]
-    assert summary["failed_count"] == payload["go_failed_count"]
-
-
-@pytest.mark.parametrize("counter", ["skipped_already_named", "skipped_interior_pc"])
-@pytest.mark.parametrize("bogus", ["unknown", {"count": 2}])
-@pytest.mark.parametrize("readback_fails,exit_code", [((), 4), ((0x402000,), 3)])
-def test_go_rename_unreadable_scan_skips_preserve_failure_precedence(
-        monkeypatch, counter, bogus, readback_fails, exit_code):
-    from bn.formatters import _add_mutation_ok, _go_rename_summary
-
-    payload, _live = _go_rename_produced(
-        monkeypatch, preview=False, readback_fails=readback_fails,
-        skipped_already_named=2, skipped_interior_pc=4)
-    payload[counter] = bogus
-    summary = _go_rename_summary(payload)
-    assert summary["measured"] is False and summary["ok"] is False
-    assert summary["dirty_after"] is True
-    for key in ("changed_count", "verified_count", "noop_count", "failed_count"):
-        assert summary[key] is None
-    assert summary["go_rename"][counter] is None
-    assert _add_mutation_ok(payload)["ok"] is False
-    assert bn.cli._mutation_exit_code(payload, _go_rename_summary) == exit_code
-
-
-@pytest.mark.parametrize("counter,key,missing", [
-    ("go_renamed_candidates", "candidates", False),
-    ("skipped_user_named", "skipped_user_named", False),
-    ("skipped_already_named", "skipped_already_named", False),
-    ("skipped_interior_pc", "skipped_interior_pc", False),
-    ("skipped_changed_during_apply", "skipped_changed_during_apply", False),
-    ("go_renamed_candidates", "candidates", True),
-    ("skipped_user_named", "skipped_user_named", True),
-])
-def test_go_rename_unknown_disclosure_stays_unknown_in_text(
-        monkeypatch, fake_transport, capsys, tmp_path, counter, key, missing):
-    from bn.formatters import _go_rename_summary
-
-    payload, _ = _go_rename_produced(monkeypatch, preview=False)
-    if missing:
-        payload.pop(counter)
-    else:
-        payload[counter] = "unknown"
-    assert _go_rename_summary(payload)["go_rename"][key] is None
-    fake_transport({"go_rename": {"ok": True, "result": payload}})
-    argv = ["go", "rename", "--target", "active"]
-    expected_exit = 0 if missing else 4
-
-    assert bn.cli.main(argv) == expected_exit
-    text = capsys.readouterr().out
-    assert f"{key}=?" in text and f"{key}=0" not in text
-
-    monkeypatch.setenv("BN_SPILL_TOKENS", "1")
-    assert bn.cli.main([*argv, "--verbose"]) == expected_exit
-    spilled = capsys.readouterr().out
-    assert f"{key}=?" in spilled and f"{key}=0" not in spilled
-
-    output = tmp_path / "summary.txt"
-    assert bn.cli.main([*argv, "--summary", "--out", str(output)]) == expected_exit
-    written = output.read_text(encoding="utf-8")
-    assert f"{key}=?" in written and f"{key}=0" not in written
-
-
-def test_a_go_rename_whose_revert_failed_does_not_report_changed_zero(monkeypatch):
-    """#693 item 1: `changed` is what is LIVE, and a failed revert leaves an
-    UNKNOWN nonzero subset of the renames live. Reporting `changed_count: 0`
-    there is a claim the state cannot support, and on this op a 0 is the "nothing
-    changed, do not save" verdict a control loop acts on -- the #683 harm
-    reached from the one state where the view is KNOWN to be modified.
-
-    The count is therefore `null` (unknown), beside `rolled_back: false` and the
-    fail-safe `dirty_after: true`; `measured` stays `true`, because the counters
-    and the failure row DID read -- what is unknown is the live delta, not the
-    measurement. Every FACE has to carry it: the JSON key, the default text line
-    (which drops `rolled_back` entirely and so has to name the state in its
-    word), and the `--verbose` detail view, which may not state a confident `0`
-    where the compact face of the identical payload states `changed=None`."""
-    from bn.formatters import (_go_rename_summary, _render_go_rename_text,
-                               _render_mutation_summary_text)
-
-    # The producer's own output for "a rename failed and the revert that
-    # followed did not complete", plus the names the view is LEFT holding.
-    stuck, live = _go_rename_produced(
-        monkeypatch, preview=False,
-        readback_fails=(0x402000,), lose_on_rollback=(0x401000,))
-    assert stuck["rolled_back"] is False and stuck["committed"] is False
-    assert stuck["go_verified_count"] == 1 and stuck["go_failed_count"] == 1
-    # The ground truth every count below is judged against: one rename is LIVE.
-    assert live[0x401000] == "main.f0", live
-
-    summary = _go_rename_summary(dict(stuck))
-    assert summary["changed_count"] is None, summary          # UNKNOWN, not 0
-    assert summary["measured"] is True, summary               # the counters read
-    assert summary["dirty_after"] is True, summary
-    assert summary["rolled_back"] is False
-    # The counts that ARE known stay reported: nulling them would lose the one
-    # fact a remediation pass needs.
-    assert summary["verified_count"] == 1 and summary["failed_count"] == 1
-
-    compact = _render_mutation_summary_text(summary)
-    assert "changed=None" in compact and "changed=0" not in compact, compact
-    assert "mutation: rollback failed" in compact, compact
-    detail = _render_go_rename_text(dict(stuck))
-    assert "rollback failed" in detail, detail
-    assert "reverted" not in detail, detail
-    # The DETAIL view may not state a count either: "0 renamed" beside the
-    # compact face's `changed=None` is one payload's two views disagreeing,
-    # and a rename really is live (asserted from the producer above).
-    assert "0 renamed" not in detail, detail
-    assert "unknown number of the renames this run applied are still live" in detail, detail
-    # ...and the counts it CAN support are stated, so the reworded line is not
-    # a vaguer replacement for the numbers it dropped (#693 r3).
-    assert "(1 verified, 1 failed, 3 skipped)" in detail, detail
-
-    # Anti-vacuity, BOTH directions, from the SAME producer: the identical run
-    # whose revert COMPLETED is a measured zero that is not dirty -- so the null
-    # above is the state's answer and not a constant this summary always emits.
-    reverted, reverted_live = _go_rename_produced(
-        monkeypatch, preview=False, readback_fails=(0x402000,))
-    assert reverted["rolled_back"] is True
-    assert reverted_live == {0x401000: "sub_401000", 0x402000: "sub_402000"}
-    clean = _go_rename_summary(dict(reverted))
-    assert clean["changed_count"] == 0 and clean["measured"] is True, clean
-    assert clean["dirty_after"] is False, clean
-    assert "mutation: rolled back" in _render_mutation_summary_text(clean)
-    assert "0 renamed" in _render_go_rename_text(dict(reverted))
-
-    # ...and the PREVIEW whose revert failed is the same live state: a preview
-    # that could not be reverted really renamed the view, so it may not report a
-    # plan either. THIS is the shape round 1's hand-built dict could not reach --
-    # no failure row AND a zero failure counter -- so nothing below can be
-    # satisfied by the rows-contradict/unmeasured fail-safe.
-    preview_stuck, preview_live = _go_rename_produced(
-        monkeypatch, preview=True, lose_on_rollback=(0x401000,))
-    assert preview_stuck["results"] == [] and preview_stuck["go_failed_count"] == 0
-    assert preview_stuck["rolled_back"] is False and preview_stuck["success"] is False
-    assert preview_live[0x401000] == "main.f0", preview_live   # really live
-    preview_summary = _go_rename_summary(dict(preview_stuck))
-    assert preview_summary["changed_count"] is None, preview_summary
-    assert preview_summary["measured"] is True, preview_summary   # NOT the fail-safe
-    assert preview_summary["dirty_after"] is True, preview_summary
-    preview_detail = _render_go_rename_text(dict(preview_stuck))
-    assert "0 would rename" not in preview_detail, preview_detail
-    assert "unknown number of the renames this run applied are still live" in preview_detail, (
-        preview_detail)
-    assert "(2 verified, 0 failed, 3 skipped)" in preview_detail, preview_detail
-    # No apply failure happened here (`go_failed_count: 0`, `results: []`), so
-    # this view may not name one, and may not send the reader to a list of
-    # failures that does not exist -- at a view its own banner says may be left
-    # modified.
-    assert "before the failure" not in preview_detail, preview_detail
-    assert "fix the failure(s) below" not in preview_detail, preview_detail
-
-
-def test_a_failed_preview_whose_revert_also_failed_still_lists_its_failure(monkeypatch):
-    """#693 r3: a failed preview revert is NOT always row-free.
-
-    The bridge computes `rolled_back` whenever the run was a preview OR
-    something failed, so `rolled_back: false` on a preview has TWO shapes: no
-    failure row at all (every rename verified, only the revert failed), and a
-    populated `results[]` (a rename failed AND the revert that followed did not
-    complete). Round 2 wrote the first as a universal into the public reference
-    and into the renderer's own comment, which is the same defect class this PR
-    exists to fix -- a claim the producer does not support -- and a reader who
-    trusts it stops parsing `results[]` on exactly the state that HAS rows.
-
-    This cell is the state's coverage: the unknown-count line is right for it
-    (the revert left renames live), and the failure row must still be listed
-    and counted beside it."""
-    from bn.formatters import _go_rename_summary, _render_go_rename_text
-
-    both, live = _go_rename_produced(
-        monkeypatch, preview=True,
-        readback_fails=(0x402000,), lose_on_rollback=(0x401000,))
-    # The shape the round-2 reference said could not occur.
-    assert both["preview"] is True and both["rolled_back"] is False
-    assert both["go_failed_count"] == 1 and len(both["results"]) == 1
-    assert live[0x401000] == "main.f0", live          # a rename is still live
-
-    summary = _go_rename_summary(dict(both))
-    assert summary["changed_count"] is None and summary["measured"] is True, summary
-    assert summary["failed_count"] == 1 and summary["dirty_after"] is True, summary
-
-    detail = _render_go_rename_text(dict(both))
-    assert "unknown number of the renames this run applied are still live" in detail, detail
-    assert "(1 verified, 1 failed, 3 skipped)" in detail, detail
-    # The row is listed under the line, which is why the reference may not tell
-    # a reader there is nothing there.
-    assert "failed: main.f1 @ 0x402000 (verification_failed)" in detail, detail
-
-
-def test_a_failed_preview_does_not_report_its_verified_rows_as_would_land(monkeypatch):
-    """#693 item 2: `go rename` is all-or-nothing, so a FAILED preview's rows that
-    verified before the failure are not "what would land" -- running that same
-    state live commits zero. The compact summary reported them as `changed`, in
-    the PREVIEW state a caller reads as "this is the plan", and the detail view
-    stated them as `N would rename` on the one line that claims those counts.
-
-    Both faces must report 0 instead, with the verified rows named as what they
-    are: how far the apply got. A preview that SUCCEEDED is unaffected -- it is
-    the only one whose verified rows are the plan."""
-    from bn.formatters import (_go_rename_summary, _render_go_rename_text,
-                               _render_mutation_summary_text)
-
-    failed, live = _go_rename_produced(
-        monkeypatch, preview=True, readback_fails=(0x402000,))
-    assert failed["preview"] is True and failed["rolled_back"] is True
-    assert failed["go_verified_count"] == 1 and failed["go_failed_count"] == 1
-    # The revert COMPLETED, so nothing is live -- which is what makes 0 the
-    # honest answer here and `null` the honest answer in the sibling test.
-    assert live == {0x401000: "sub_401000", 0x402000: "sub_402000"}
-
-    summary = _go_rename_summary(dict(failed))
-    assert summary["changed_count"] == 0, summary      # nothing would land
-    assert summary["verified_count"] == 1, summary     # ...how far it got is kept
-    assert summary["measured"] is True and summary["dirty_after"] is False
-    detail = _render_go_rename_text(dict(failed))
-    assert "0 would rename" in detail, detail
-    assert "1 verified before the failure" in detail, detail
-    assert "1 would rename" not in detail, detail
-    assert "changed=1" not in _render_mutation_summary_text(summary)
-
-    # The anti-vacuity partner, from the same producer: a preview that reported
-    # no failure IS the plan.
-    clean, clean_live = _go_rename_produced(monkeypatch, preview=True)
-    assert clean["success"] is True and clean["go_failed_count"] == 0
-    assert clean_live == {0x401000: "sub_401000", 0x402000: "sub_402000"}
-    exact = _go_rename_summary(dict(clean))
-    assert exact["changed_count"] == 2, exact
-    assert "2 would rename" in _render_go_rename_text(dict(clean))
-
-
-def test_a_failed_preview_missing_its_verified_counter_stays_unmeasured(monkeypatch):
-    """#693 r2: the item-2 fix narrowed `elif preview:` to `elif preview and
-    run_ok:`, which changed the VALUE a failed preview reports (0, not the rows
-    that verified) but also dropped `go_verified_count` as that branch's
-    MEASUREMENT SOURCE -- a failed preview fell through to the `else`, whose
-    `source is None` asks for no counter at all.
-
-    So an envelope that states no verified counter went from the #684 fail-safe
-    (`measured: false`, every derived count `null`, `dirty_after: true`, exit 4)
-    to a fabricated `verified_count: 0` beside `measured: true` and
-    `dirty_after: false` -- the summary claiming a measurement it never made,
-    over the one counter this state's own detail line still prints as "N
-    verified before the failure". The value change was the intent; switching
-    off the fail-safe was not. The source is required for every preview again.
-
-    The missing counter is a VERSION-SKEW envelope, so it cannot come from
-    today's producer -- that is the finding. The payload is therefore the
-    producer's own output with the one key deleted, and the counterpart that
-    keeps it is pure producer."""
-    from bn.formatters import _go_rename_summary
-
-    failed, _ = _go_rename_produced(
-        monkeypatch, preview=True, readback_fails=(0x402000,))
-    assert failed["rolled_back"] is True and failed["go_failed_count"] == 1
-    assert "go_verified_count" in failed          # today's bridge always states it
-
-    skewed = {key: value for key, value in failed.items()
-              if key != "go_verified_count"}
-    summary = _go_rename_summary(dict(skewed))
-    assert summary["measured"] is False, summary
-    assert summary["changed_count"] is None, summary
-    assert summary["verified_count"] is None, summary   # never a fabricated 0
-    assert summary["dirty_after"] is True, summary      # the #684 fail-safe
-
-    # The counterpart, straight from the producer: the counter IS stated, so the
-    # same failed preview is measured and reports the plan of zero.
-    stated = _go_rename_summary(dict(failed))
-    assert stated["measured"] is True and stated["changed_count"] == 0, stated
-    assert stated["verified_count"] == 1, stated
-
-
-def test_a_live_failed_revert_missing_its_verified_counter_stays_unmeasured(monkeypatch):
-    """#693 r4: the same hole as r2's, one rung down and in the LIVE direction.
-
-    Round 2 named `go_verified_count` on the preview rung and left the rung
-    below sourceless, on the reason that `changed = 0` is established by the
-    revert rather than by a counter. True of `changed` -- but on a revert that
-    did NOT complete the builder overrides that 0 to `None` anyway, so the
-    counts this summary still STATES (`verified_count`, `noop_count`,
-    `failed_count`) are the only numbers a remediation pass has, and
-    `_count_field` answers 0 for an absent key. A LIVE failed revert whose
-    envelope omits the counter therefore reported `verified_count: 0` beside
-    `measured: true` and beside `changed_count: null` -- while the detail view,
-    which falls back to `candidates - failure rows`, printed `1 verified` for
-    the SAME payload. Two faces, two different fabricated numbers, in the one
-    state where the caller has already been told the live delta is unknown.
-
-    A revert that COMPLETED keeps the sourceless rung: nothing landed, the
-    revert establishes it, and that contract is pinned by
-    `test_a_go_rename_summary_with_no_counters_is_not_a_measured_noop`.
-
-    Version skew again, so the payload is the producer's own output with the
-    one key deleted; the counterpart that keeps it is pure producer."""
-    from bn.formatters import _go_rename_summary, _render_go_rename_text
-
-    live, _ = _go_rename_produced(
-        monkeypatch, preview=False,
-        readback_fails=(0x402000,), lose_on_rollback=(0x401000,))
-    assert live["preview"] is False and live["rolled_back"] is False
-    assert "go_verified_count" in live          # today's bridge always states it
-
-    skewed = {key: value for key, value in live.items()
-              if key != "go_verified_count"}
-    summary = _go_rename_summary(dict(skewed))
-    assert summary["measured"] is False, summary
-    assert summary["verified_count"] is None, summary   # never a fabricated 0
-    assert summary["failed_count"] is None, summary
-    assert summary["dirty_after"] is True, summary
-    # The detail view's own figure on that envelope is `candidates - failure
-    # rows`, not something the envelope reported -- which is both why the
-    # compact face may not call it a measurement and why a confident 0 there
-    # would have disagreed with the text a reader sees.
-    assert "1 verified" in _render_go_rename_text(dict(skewed))
-
-    # Anti-vacuity: with the counter stated, the same run is measured.
-    stated = _go_rename_summary(dict(live))
-    assert stated["measured"] is True and stated["verified_count"] == 1, stated
-
-    # ...and the neighbouring rung keeps its sourceless `changed`: a revert
-    # that COMPLETED establishes "nothing landed" without a counter. What it
-    # does NOT establish is how many rows verified first -- see
-    # `test_a_completed_revert_states_no_count_its_envelope_never_stated`.
-    reverted, _ = _go_rename_produced(
-        monkeypatch, preview=False, readback_fails=(0x402000,))
-    assert reverted["rolled_back"] is True
-    completed = _go_rename_summary(
-        {key: value for key, value in reverted.items()
-         if key != "go_verified_count"})
-    assert completed["measured"] is True and completed["changed_count"] == 0, completed
-
-
-def test_a_completed_revert_states_no_count_its_envelope_never_stated(monkeypatch):
-    """#693 r6: `measured` covers the counter `changed` is read from -- and the
-    summary STATES two more.
-
-    A live run that failed and reverted CLEANLY takes the sourceless rung:
-    nothing landed, and the REVERT establishes that, so no counter is needed
-    for `changed`. The rung still states `verified_count` and `noop_count`
-    though, `_count_field` answers 0 for an absent key, and 0 on this op is the
-    "nothing happened, do not save" verdict #683 discarded a rename batch to.
-    So a version-skewed envelope omitting `go_verified_count` reported
-    `verified_count: 0` beside `measured: true` -- while `--verbose` on the
-    SAME payload derived `candidates - failure rows` and printed a different,
-    non-zero figure. A revert establishes what LANDED, never how many rows
-    verified before the failure, and a count the envelope never stated is not
-    a zero.
-
-    `failed_count` is deliberately NOT in this rule: the failure ROWS answer
-    the same question, `rows_contradict` refuses when the two disagree, and an
-    empty `results[]` beside an absent counter is a zero the rows establish.
-    """
-    from bn.formatters import _go_rename_summary, _render_go_rename_text
-
-    reverted, live_names = _go_rename_produced(
-        monkeypatch, preview=False, readback_fails=(0x402000,))
-    assert reverted["rolled_back"] is True and reverted["committed"] is False
-    # Ground truth: the revert really did put every name back.
-    assert set(live_names.values()) == {f"sub_{addr:x}"
-                                        for addr in _GO_RENAME_ADDRS}
-    assert reverted["go_verified_count"] == 1, reverted
-    assert reverted["skipped_user_named"] == 3, reverted
-
-    no_verified = {key: value for key, value in reverted.items()
-                   if key != "go_verified_count"}
-    summary = _go_rename_summary(dict(no_verified))
-    assert summary["measured"] is True, summary        # the revert measured `changed`
-    assert summary["changed_count"] == 0, summary      # ...and nothing landed
-    assert summary["verified_count"] is None, summary  # never a fabricated 0
-    assert summary["dirty_after"] is False, summary    # the view really is clean
-    # The detail view still DERIVES a figure here (candidates - failure rows).
-    # The compact face refusing is what stops the two from stating different
-    # numbers for one payload.
-    detail = _render_go_rename_text(dict(no_verified))
-    assert "1 would have" in detail, detail
-
-    no_skipped = {key: value for key, value in reverted.items()
-                  if key != "skipped_user_named"}
-    assert _go_rename_summary(dict(no_skipped))["noop_count"] is None
-
-    # Anti-vacuity: a STATED counter is still reported as its number.
-    stated = _go_rename_summary(dict(reverted))
-    assert stated["verified_count"] == 1 and stated["noop_count"] == 3, stated
-
-    # `failed_count` stays a number when the ROWS establish it...
-    clean, _ = _go_rename_produced(monkeypatch, preview=False)
-    assert clean["results"] == [] and clean["committed"] is True
-    rows_say_zero = _go_rename_summary(
-        {key: value for key, value in clean.items() if key != "go_failed_count"})
-    assert rows_say_zero["measured"] is True, rows_say_zero
-    assert rows_say_zero["failed_count"] == 0, rows_say_zero
-    # ...and the summary refuses when the rows CONTRADICT the absent counter.
-    rows_disagree = _go_rename_summary(
-        {key: value for key, value in reverted.items() if key != "go_failed_count"})
-    assert rows_disagree["measured"] is False, rows_disagree
-
-
-def test_go_rename_revert_failure_reaches_stdout_as_unknown_not_zero(
-        monkeypatch, fake_transport, capsys):
-    """The same states end to end, because the default and `--verbose` views are
-    separate code paths and #693's harm is a CLIENT reading a summary key: the
-    live failed-revert run must print an unknown `changed`, the failed preview
-    must not print a plan, and the preview whose REVERT failed must print
-    neither a plan nor a zero."""
-    stuck, live = _go_rename_produced(
-        monkeypatch, preview=False,
-        readback_fails=(0x402000,), lose_on_rollback=(0x401000,))
-    assert live[0x401000] == "main.f0", live
-    fake_transport({"go_rename": {"ok": True, "result": dict(stuck)}})
-    # Exit 3: a failed mutation's code is not reclassified by how its counts read.
-    assert bn.cli.main(["go", "rename", "--target", "active"]) == 3
-    out = capsys.readouterr().out
-    assert "changed=None" in out and "changed=0" not in out, out
-    assert "rollback failed" in out, out
-
-    fake_transport({"go_rename": {"ok": True, "result": dict(stuck)}})
-    assert bn.cli.main(["go", "rename", "--target", "active", "--verbose"]) == 3
-    verbose = capsys.readouterr().out
-    assert "reverted" not in verbose, verbose
-    assert "0 renamed" not in verbose, verbose
-    assert "unknown number of the renames this run applied are still live" in verbose, verbose
-
-    # The bridge-reachable failed PREVIEW: no failure row, a zero failure
-    # counter, and the renames really live.
-    preview_stuck, preview_live = _go_rename_produced(
-        monkeypatch, preview=True, lose_on_rollback=(0x401000,))
-    assert preview_live[0x401000] == "main.f0", preview_live
-    fake_transport({"go_rename": {"ok": True, "result": dict(preview_stuck)}})
-    assert bn.cli.main(["go", "rename", "--target", "active", "--verbose"]) == 3
-    stuck_preview = capsys.readouterr().out
-    assert "0 would rename" not in stuck_preview, stuck_preview
-    assert "unknown number of the renames this run applied are still live" in stuck_preview, (
-        stuck_preview)
-
-    # ...and the failed preview that DID revert, the one state a plan of zero is
-    # the correct answer for.
-    reverted_preview, _ = _go_rename_produced(
-        monkeypatch, preview=True, readback_fails=(0x402000,))
-    fake_transport({"go_rename": {"ok": True, "result": dict(reverted_preview)}})
-    assert bn.cli.main(["go", "rename", "--target", "active", "--verbose"]) == 3
-    failed_preview = capsys.readouterr().out
-    assert "0 would rename" in failed_preview, failed_preview
-    assert "1 would rename" not in failed_preview, failed_preview
-
-
 def test_a_generic_mutation_whose_revert_failed_reports_changed_unknown(monkeypatch):
     """#693 round 2: "a revert that failed makes `changed_count` unknown" is
     stated of the ONE compact-status schema in
-    `skills/bn/reference/mutating.md`, but it shipped implemented in
-    `_go_rename_summary` ALONE -- the `results[]`-derived sibling that serves
-    every other mutation still stated a confident integer for the identical
-    live state. A documented rule one of the two callers does not obey is the
-    drift `_build_mutation_summary` was extracted to stop, so the rule now
-    lives in the shared builder beside the `dirty_after` clause that reads the
-    same two fields.
+    `skills/bn/reference/mutating.md`, so the rule lives in the shared builder
+    beside the `dirty_after` clause that reads the same two fields.
 
     Driven from the GENERIC producer (`mutation_engine._mutation` with its
-    non-journaled restore refusing), because the whole point is that this state
-    is bridge-reachable on ops that have nothing to do with `go rename`: the
-    message the producer itself writes is "the view may be left modified"."""
+    non-journaled restore refusing): the message the producer itself writes is
+    "the view may be left modified"."""
     from _bridge_fakes import _FakeMutationBV, _load_bridge, _mutation_with_stubs
     from bn.formatters import _mutation_summary, _render_mutation_summary_text
 
@@ -1264,56 +406,6 @@ def test_a_non_idempotent_summary_transform_is_applied_once_per_call(
     # Anti-vacuity for the mechanism: the transform was handed the bridge's
     # payload every time, never the summary it produced.
     assert calls and all("passes" not in call for call in calls), calls
-
-
-def test_go_rename_default_text_reports_real_counts(fake_transport, capsys):
-    # End-to-end through the CLI: the DEFAULT (compact) render must not zero out.
-    fake_transport({"go_rename": {"ok": True, "result": {
-        "kind": "go_rename", "success": True, "committed": True, "preview": False,
-        "results": [], "go_renamed_candidates": 1783, "go_committed_count": 1783,
-        "go_verified_count": 1783, "go_failed_count": 0, "skipped_user_named": 1}}})
-    assert bn.cli.main(["go", "rename", "--target", "active"]) == 0
-    out = capsys.readouterr().out
-    assert "changed=1783" in out and "dirty_after=True" in out
-    assert "changed=0" not in out
-
-
-def test_go_rename_full_json_carries_top_level_ok(fake_transport, capsys):
-    # #604: `go rename` hand-rolled its _call tail with `result_transform=None`, so
-    # the full (--verbose) JSON came back WITHOUT the top-level `ok` every other
-    # mutation emits under the #447 envelope contract. Routing it through _mutate
-    # -- which applies _add_mutation_ok on the detail path -- lands that key.
-    fake_transport({"go_rename": {"ok": True, "result": {
-        "kind": "go_rename", "success": True, "committed": True, "preview": False,
-        "results": [], "go_renamed_candidates": 3, "go_committed_count": 3,
-        "go_verified_count": 3, "go_failed_count": 0, "skipped_user_named": 0,
-        "affected_functions": [{"name": "sub_401000"}] * 3}}})
-    rc = bn.cli.main(["go", "rename", "--target", "active", "--verbose", "--format", "json"])
-    assert rc == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is True                      # the #447 key that was missing
-    assert out["committed"] is True
-    assert out["go_committed_count"] == 3         # --verbose keeps the full payload
-
-
-def test_go_rename_defaults_to_compact_status(fake_transport, capsys):
-    # #645 applies to go rename too: the compact status is the DEFAULT, detail is
-    # opt-in. It hand-rolled its own tail before, so --verbose/--diffs parsed but
-    # did nothing -- and go rename is the mutation most likely to emit a huge
-    # payload, since it renames every candidate in the binary.
-    fake_transport({"go_rename": {"ok": True, "result": {
-        "kind": "go_rename", "success": True, "committed": True, "preview": False,
-        "results": [], "go_renamed_candidates": 40, "go_committed_count": 40,
-        "go_verified_count": 40, "go_failed_count": 0, "skipped_user_named": 0,
-        "affected_functions": [{"name": "sub_401000"}] * 40}}})
-    # No flags at all: renders the compact TEXT status line, not a payload dump.
-    # (An explicit --format json is itself an opt-in to detail under #645, so it
-    # is deliberately not the way to observe the default.)
-    rc = bn.cli.main(["go", "rename", "--target", "active"])
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "mutation:" in out and "changed=40" in out
-    assert "affected_functions" not in out and "sub_401000" not in out
 
 
 def test_symbol_rename_summary_emits_compact_status(fake_transport, capsys):
@@ -1429,19 +521,15 @@ def test_mutation_summary_flag_still_accepted_645(fake_transport, capsys):
 
 
 def test_mutation_result_never_spills_to_an_envelope_645(fake_transport, capsys, monkeypatch):
-    """#645: a spilled 38-op batch put the SPILL ENVELOPE on stdout, so `json.loads`
-    raised and the agent could not confirm a batch that HAD committed. That is a
+    """#645: a spilled mutation result put the SPILL ENVELOPE on stdout, so `json.loads`
+    raised and the agent could not confirm a mutation that HAD committed. That is a
     correctness problem, not a cost one: an atomic write whose outcome is unreadable
     desyncs the agent's model of the BNDB from the BNDB. stdout must always carry the
     parseable status; the detail goes to the artifact."""
-    import io
-
-    fake_transport({"batch_apply": _big_batch_result()})
+    fake_transport({"set_comment": _big_batch_result()})
     monkeypatch.setenv("BN_SPILL_TOKENS", "500")
-    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
-        {"ops": [{"op": "set_comment", "address": hex(0x401000 + i * 4), "comment": "x"}
-                 for i in range(200)]})))
-    rc = bn.cli.main(["batch", "apply", "--target", "active", "--format", "json", "-"])
+    rc = bn.cli.main(["comment", "set", "--target", "active", "--format", "json",
+                      "0x401000", "x"])
     captured = capsys.readouterr()
     assert rc == 0
     payload = json.loads(captured.out)          # would raise on a spill envelope
@@ -1538,40 +626,6 @@ def test_symbol_rename_printable_name_reaches_verified_state(monkeypatch, capsys
     assert fn.name == name
 
 
-def test_batch_control_symbol_name_refuses_before_sibling_write(monkeypatch, tmp_path, capsys):
-    from _bridge_fakes import _FakeFunction, _FakeMutationBV, _load_bridge
-
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    fn = _FakeFunction(0x401000, "parse_record")
-    bv = _FakeMutationBV(functions=[fn])
-    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-
-    def send(op, *, params=None, target=None, **kwargs):
-        response = instance.dispatch({"op": op, "params": params, "target": target})
-        if not response["ok"]:
-            # Match send_request's structured-error boundary, not just its wire.
-            raise bn.cli.BridgeError(
-                response["error"], status=response.get("status"),
-                requested=response.get("requested"), observed=response.get("observed"),
-            )
-        return response
-
-    monkeypatch.setattr(bn.cli, "send_request", send)
-    manifest = tmp_path / "changes.json"
-    manifest.write_text(json.dumps({"ops": [
-        {"op": "set_comment", "function": hex(fn.start), "comment": "must not land"},
-        {"op": "rename_symbol", "identifier": hex(fn.start), "new_name": "bad\nname"},
-    ]}), encoding="utf-8")
-    rc = bn.cli.main(["batch", "apply", "--target", "fixture", str(manifest), "--format", "json"])
-    assert rc == 3
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "invalid_request"
-    assert fn.name == "parse_record"
-    assert fn.comment == ""
-    assert bv.events == []
-
-
 @pytest.mark.parametrize("bad_name", ["", "   "])
 def test_local_rename_rejects_empty_new_name(fake_transport, capsys, bad_name):
     """An empty/whitespace-only new name is refused client-side (exit 3) before
@@ -1606,8 +660,6 @@ def test_symbol_rename_uses_implicit_target_when_single_target_is_open(fake_tran
     assert rc == 0
     assert [call["op"] for call in calls] == ["list_targets", "rename_symbol"]
     assert calls[1]["target"] == "123:1:7"  # implicit resolution pins the target_id (#690 R3)
-
-
 
 
 def test_function_create_builds_payload_explicit_json(fake_transport, capsys):
@@ -2014,58 +1066,6 @@ def test_a_spilled_mutation_status_keeps_the_save_hint_1036(
     captured = capsys.readouterr()
     assert "spill" in (captured.out + captured.err).lower()
     assert "next: `bn -t 123:1:7 save` to persist it" in captured.out, captured.out
-
-
-def test_render_target_line_shows_symbol_and_string_for_mapped_targets():
-    # ILX #4: mapped non-function targets should surface symbol/string + section,
-    # not just bare hex.
-    from bn import formatters
-
-    vtable = {
-        "raw": "0x3f418",
-        "normalized": "0x3f418",
-        "function": None,
-        "status": "mapped",
-        "context": {
-            "symbol": {"name": "_ZTVN17service_framework7IPCBoolE", "type": "ExternalSymbol"},
-            "sections": [{"name": ".extern"}],
-        },
-    }
-    line = formatters._render_target_line(vtable)
-    assert "_ZTVN17service_framework7IPCBoolE @ 0x3f418" in line
-    assert "[.extern, ExternalSymbol]" in line
-
-    rodata_string = {
-        "raw": "0x2a407",
-        "normalized": "0x2a407",
-        "function": None,
-        "status": "mapped",
-        "context": {
-            "string": {"value": "N19androidauto_service17AndroidAutoClientE", "encoding": "ascii"},
-            "sections": [{"name": ".rodata"}],
-        },
-    }
-    line = formatters._render_target_line(rodata_string)
-    assert '"N19androidauto_service17AndroidAutoClientE"' in line
-    assert "[.rodata]" in line
-
-    truncated_string = {
-        "raw": "0x427840",
-        "normalized": "0x427840",
-        "function": None,
-        "status": "mapped",
-        "context": {
-            "string": {
-                "value": "Usage: %s [OPTION]...\n" + ("A" * 16),
-                "encoding": "ascii",
-                "truncated": True,
-            },
-            "sections": [{"name": ".rodata"}],
-        },
-    }
-    line = formatters._render_target_line(truncated_string)
-    assert '"Usage: %s [OPTION]...\\nAAAAAAAAAAAAAAAA"' in line
-    assert "[.rodata, truncated]" in line
 
 
 def test_callsites_threads_limit_and_offset(fake_transport):
@@ -2545,71 +1545,6 @@ def test_invariant_guard_unmeasured_mutation_failure_still_exits_three(monkeypat
     assert rc == 3
 
 
-def test_invariant_guard_op_with_its_own_summary_is_measured_and_exits_zero(monkeypatch, capsys):
-    """#715: "no `results[]` rows" is NOT the exit-4 rule -- `measured: false`
-    is. `go rename` reports its work through its own counters and registers a
-    compact summary that counts them, so an empty `results[]` (that array holds
-    only its FAILURE rows) is a fully measured clean run: exit 0.
-
-    The exit code must therefore be derived with the transform THIS call renders
-    with, not with a generic recompute; a recompute would see no rows, call the
-    run unmeasured and exit 4 on a successful bulk rename.
-    """
-    def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None, spawn_missing_named=False):
-        assert op == "go_rename"
-        return {"ok": True, "result": {"kind": "go_rename", "preview": False,
-                                       "success": True, "committed": True,
-                                       "rolled_back": False,
-                                       "go_renamed_candidates": 1783,
-                                       "go_committed_count": 1783,
-                                       "go_verified_count": 1783,
-                                       "go_failed_count": 0,
-                                       "skipped_user_named": 4,
-                                       "results": []}}
-
-    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
-
-    rc = bn.cli.main(["go", "rename", "--target", "active"])
-
-    assert rc == 0
-    # The exit code agrees with the status line: this run WAS measured.
-    assert "warning: unmeasured" not in capsys.readouterr().out
-
-
-def test_a_non_finite_wire_counter_is_refused_like_any_other_unreadable_counter(
-        monkeypatch, capsys):
-    """JSON puts no bound on a numeric literal: `1e999` decodes to
-    `float("inf")` (and `json.dumps` round-trips it as `Infinity`), and
-    `int(inf)` is an `ArithmeticError` rather than the `TypeError`/`ValueError`
-    a string-shaped counter raises.
-
-    The read refuses it instead of raising, so the two unreadable shapes no
-    longer diverge: a verdict exists (this mutation committed, reported no
-    failure, and could not be measured), the field is disclosed by name, and the
-    run is the documented exit 4 -- exactly as for the string-shaped counter in
-    `test_a_refused_counter_is_a_disclosed_unmeasured_run_not_a_bridge_error`.
-    Raising cost the whole render for one field's arithmetic, which is the
-    fabricated-verdict harm inverted.
-    """
-    def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None, spawn_missing_named=False):
-        return {"ok": True, "result": {"kind": "go_rename", "preview": False,
-                                       "success": True, "committed": True,
-                                       # what `1e999` on the wire decodes to
-                                       "go_renamed_candidates": float("inf"),
-                                       "results": []}}
-
-    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
-
-    rc = bn.cli.main(["go", "rename", "--target", "active", "--verbose"])
-
-    assert rc == 4
-    captured = capsys.readouterr()
-    assert "Traceback" not in captured.err, captured.err
-    assert "malformed or newer than this CLI" not in captured.err, captured.err
-    # The unreadable field is named rather than swallowed.
-    assert "go_renamed_candidates" in captured.out, captured.out
-
-
 # The two shapes a counter can arrive in that no count reads out of -- `"many"`,
 # which no parse reads, and `float("inf")` (what `1e999` decodes to), whose
 # `int()` is an `ArithmeticError`. BOTH are refused by the read: the count is
@@ -2620,54 +1555,6 @@ def test_a_non_finite_wire_counter_is_refused_like_any_other_unreadable_counter(
 # cleanly, neither of which is the skewed field. Exit 3 for both, which is also
 # the precedence this contract documents: a failure wins over an unmeasured run,
 # 3 before 4.
-@pytest.mark.parametrize("counter", ["many", float("inf")],
-                         ids=["unparseable", "non-finite"])
-@pytest.mark.parametrize("extra", [[], ["--verbose"], ["--summary"],
-                                   ["--format", "json"], ["--format", "ndjson"],
-                                   ["--out"]],
-                         ids=["default", "verbose", "summary", "json", "ndjson", "out"])
-def test_a_failing_mutation_with_an_unreadable_counter_is_still_a_clean_exit(
-        monkeypatch, capsys, tmp_path, extra, counter):
-    """A FAILING result short-circuits before the summary transform is ever run,
-    so the exit-code guard never sees it -- and `_call` then feeds that same
-    transform to the renderer AND to the spill-status builder. Every one of
-    those steps must survive an unreadable counter on every format: the process
-    must leave with a documented code, never a traceback (exit 1) after the exit
-    code was already decided.
-
-    Parametrized over every output path, and asserting the exact code, on
-    purpose: the first cut covered only the default format and accepted `2 or
-    3`, so it stayed green while three machine formats still crashed.
-
-    The refused counter is **3**, not 2. The earlier expectation rested on "a
-    status parsed out of a response that does not parse", and that premise is
-    false here: the response parses, one counter does not, and the counter is
-    not what the failure verdict rests on. `_mutation_reports_failure` reads
-    `success` and the row statuses -- both clean -- so the CLI KNOWS this
-    mutation failed and was reverted. Reporting that as "I could not determine
-    the outcome" would discard a hard fact, and would hand a `$?`-only consumer
-    the code it also gets for an unreachable bridge, inviting a retry of a
-    request that deterministically fails. It is also the precedence this
-    contract already documents: a failure wins over an unmeasured run, 3 before
-    4.
-    """
-    def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None, spawn_missing_named=False):
-        return {"ok": True, "result": {"kind": "go_rename", "preview": False,
-                                       "success": False, "committed": False,
-                                       "go_renamed_candidates": counter,
-                                       "results": [{"status": "verification_failed"}]}}
-
-    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
-    argv = [*extra, str(tmp_path / "detail.json")] if extra == ["--out"] else extra
-
-    rc = bn.cli.main(["go", "rename", "--target", "active", *argv])
-
-    assert rc == 3, rc
-    captured = capsys.readouterr()
-    assert "Traceback" not in captured.err, captured.err
-    # The classification survived the delivery step, so the code the
-    # classifier chose is the code the process leaves with.
-    assert "malformed or newer than this CLI" not in captured.err, captured.err
 
 
 @pytest.mark.parametrize("rows", [5, True, "verified", {"a": 1},
@@ -2885,7 +1772,7 @@ _RESULT_ROW_KEY_NAME = "_RESULT_ROW_KEY"
 _CALL_DATA_PARAMS = frozenset({
     "args", "op", "params", "require_target", "allow_implicit_target",
     "page_label", "paged_spill", "stem",
-    "bridge_writes_output", "spawn_missing_named", "regex_hint_query",
+    "spawn_missing_named", "regex_hint_query",
     "regex_fallback_query", "offset_hint_identifier", "op_default_timeout",
     "stamp_instance", "contextual_hints", "route_rendered_commands",
 })
@@ -4290,16 +3177,16 @@ def test_unclassifiable_mutation_result_advice_is_actionable(monkeypatch, capsys
     classes that still reach this message. EVERY counter shape a read cannot
     use -- parsing and arithmetic alike -- is refused, disclosed and classified
     instead; see
-    `test_a_refused_counter_is_a_disclosed_unmeasured_run_not_a_bridge_error`.
+    `test_a_refused_counter_is_disclosed_and_unmeasured_on_the_compact_path`.
     """
     def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None, spawn_missing_named=False):
-        return {"ok": True, "result": {"kind": "go_rename", "preview": False,
-                                       "success": True, "committed": True,
+        return {"ok": True, "result": {"success": True, "committed": True,
                                        "results": [{"status": ["verification_failed"]}]}}
 
     monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
 
-    rc = bn.cli.main(["go", "rename", "--target", "active", "--format", "json"])
+    rc = bn.cli.main(["comment", "set", "--target", "active", "--format", "json",
+                      "0x401000", "x"])
     captured = capsys.readouterr()
 
     # The advertised escape hatch really is closed on this path ...
@@ -4311,47 +3198,6 @@ def test_unclassifiable_mutation_result_advice_is_actionable(monkeypatch, capsys
     assert "bn doctor" in captured.err, captured.err
 
 
-def test_a_refused_counter_is_a_disclosed_unmeasured_run_not_a_bridge_error(
-        monkeypatch, capsys):
-    """A result the bridge delivered, that did not fail, and whose own counter
-    arrived in a shape no count reads out of is exit **4**, not 2.
-
-    This used to be 2, and only because the read RAISED: the CLI produced no
-    verdict, so "I could not determine the outcome" was all it had. The read now
-    refuses that counter and discloses it by name, which means a verdict DOES
-    exist -- this mutation committed, reported no failure, and could not be
-    measured -- and that verdict is exactly what exit 4 says. Calling it 2
-    instead would hand a `$?`-only consumer the same code it gets for an
-    unreachable bridge, an unresolvable target and a refused flag, every one of
-    which means *nothing was written*; the caller would then close without
-    saving and discard a rename batch that had committed, which is the #683 harm
-    this op exists to prevent. 4's instruction -- read the view back and `bn
-    save` -- is the one that matches what happened.
-
-    Nothing diagnostic is lost in the move: the field that could not be read is
-    named in the payload, where a machine consumer can act on it, instead of in
-    a stderr string.
-    """
-    def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None, spawn_missing_named=False):
-        return {"ok": True, "result": {"kind": "go_rename", "preview": False,
-                                       "success": True, "committed": True,
-                                       # a counter this CLI can refuse but not read
-                                       "go_renamed_candidates": "many",
-                                       "results": []}}
-
-    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
-
-    rc = bn.cli.main(["go", "rename", "--target", "active", "--verbose"])
-
-    assert rc == 4
-    captured = capsys.readouterr()
-    # No traceback, and no claim that the outcome could not be determined.
-    assert "Traceback" not in captured.err, captured.err
-    assert "malformed or newer than this CLI" not in captured.err, captured.err
-    # The unreadable field is named rather than swallowed.
-    assert "go_renamed_candidates" in captured.out, captured.out
-
-
 def test_a_refused_counter_is_disclosed_and_unmeasured_on_the_compact_path(
         monkeypatch, capsys):
     """Same guarantee on the compact default path, where the transform is also
@@ -4359,14 +3205,14 @@ def test_a_refused_counter_is_disclosed_and_unmeasured_on_the_compact_path(
     itself has to carry the verdict, so it must state the unknown counts as
     unknown and the fail-safe `dirty_after`, not a fabricated zero."""
     def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None, spawn_missing_named=False):
-        return {"ok": True, "result": {"kind": "go_rename", "preview": False,
-                                       "success": True, "committed": True,
-                                       "go_renamed_candidates": "many",
-                                       "results": []}}
+        return {"ok": True, "result": {"status": "verified", "success": True,
+                                       "committed": True, "preview": False,
+                                       "linked": "many", "relinked": 0, "rebound": 0,
+                                       "already_linked": 0, "unresolved": []}}
 
     monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
 
-    rc = bn.cli.main(["go", "rename", "--target", "active"])
+    rc = bn.cli.main(["project", "link", "--target", "active"])
 
     assert rc == 4
     out = capsys.readouterr().out
@@ -4408,11 +3254,13 @@ def test_exit_2_is_reserved_for_a_mutation_result_that_yields_no_verdict(
     in `formatters.py`, outside this PR's fence, so it is named here rather than
     silently absent.
     """
-    from bn.formatters import _go_rename_summary, _mutation_summary
+    from bn.formatters import _mutation_summary, _project_link_summary
     from bn.transport import BridgeError
 
     ok = {"success": True, "committed": True}
-    go = {"kind": "go_rename", "preview": False, "success": True, "committed": True}
+    link = {"status": "verified", "success": True, "committed": True, "preview": False,
+            "linked": 7, "relinked": 0, "rebound": 0, "already_linked": 0,
+            "unresolved": []}
 
     # A verdict exists -- so the code is the verdict, never 2.
     classifiable = {
@@ -4430,19 +3278,13 @@ def test_exit_2_is_reserved_for_a_mutation_result_that_yields_no_verdict(
                          "results": [{"status": "verification_failed"}]},
                         _mutation_summary, 3),
         "row-status-refused": ({**ok, "results": [{"status": 5}]}, _mutation_summary, 4),
-        "counter-refused": ({**go, "go_renamed_candidates": "many", "results": []},
-                            _go_rename_summary, 4),
+        "counter-refused": ({**link, "linked": "many"}, _project_link_summary, 4),
         "counter-refused-non-finite":
-            ({**go, "go_renamed_candidates": float("inf"), "results": []},
-             _go_rename_summary, 4),
+            ({**link, "linked": float("inf")}, _project_link_summary, 4),
         "counter-refused-while-failing":
-            ({**go, "success": False, "committed": False,
-              "go_renamed_candidates": "many",
-              "results": [{"status": "verification_failed"}]}, _go_rename_summary, 3),
-        "counters-read-clean":
-            ({**go, "go_renamed_candidates": 7, "go_committed_count": 7,
-              "go_verified_count": 7, "go_failed_count": 0, "results": []},
-             _go_rename_summary, 0),
+            ({**link, "success": False, "committed": False, "linked": "many",
+              "status": "verification_failed"}, _project_link_summary, 3),
+        "counters-read-clean": (link, _project_link_summary, 0),
     }
     for name, (result, summary, expected) in classifiable.items():
         assert bn.cli._mutation_exit_code(result, summary) == expected, name
@@ -4557,10 +3399,10 @@ _UNREADABLE_ROW_STATUS = {"kind": "verification_failed"}
 
 @pytest.mark.parametrize("argv,result", [
     pytest.param(
-        ["go", "rename", "--target", "active"],
-        {"kind": "go_rename", "success": True, "committed": True,
-         "go_renamed_candidates": 1, "go_committed_count": 1,
-         "go_verified_count": 1, "results": [{"status": _UNREADABLE_ROW_STATUS}]},
+        ["project", "link", "--target", "active"],
+        {"status": "verified", "success": True, "committed": True,
+         "linked": 1, "relinked": 0, "rebound": 0, "already_linked": 0,
+         "unresolved": [], "results": [{"status": _UNREADABLE_ROW_STATUS}]},
         id="own-summary-op",
     ),
     pytest.param(
@@ -4588,7 +3430,7 @@ def test_an_unhashable_result_row_status_is_a_clean_bridge_error(
     advertisement, and it exists because the `generic-summary-op` one ALONE was
     vacuous: `symbol rename` renders through `_mutation_summary`, which raises on
     the same unreadable row by itself, so exit 2 arrived with the coercion in
-    place as readily as without it. `go rename` registers its own summary over
+    place as readily as without it. `project link` registers its own summary over
     its own counters and never reads `results[]` on a success, so
     `_mutation_reports_failure` is the ONLY reader of the row: coercing it made
     this command exit 0 and print `committed changed=1 ... failed=0` over a row
@@ -4619,74 +3461,6 @@ def test_comment_get_empty_comment_shows_placeholder(monkeypatch, capsys):
 
     assert rc == 0
     assert capsys.readouterr().out == "(no comment)\n"
-
-
-def test_batch_apply_stdin_forwards_preview_flag(monkeypatch, fake_transport):
-    import io
-
-    monkeypatch.setattr(
-        "sys.stdin",
-        io.StringIO('{"ops": [{"op": "set_comment", "address": "0x1000", "comment": "x"}]}'),
-    )
-    calls = fake_transport(
-        {"batch_apply": {"ok": True, "result": {"preview": True, "success": True, "committed": False, "results": [{"status": "verified"}]}}}
-    )
-
-    rc = bn.cli.main(["batch", "apply", "--preview", "-"])
-
-    assert rc == 0
-    assert calls[-1]["params"]["preview"] is True
-
-
-def test_a_batch_create_with_a_malformed_address_is_a_structured_exit_3_927(monkeypatch, capsys):
-    """#927 round 4: `{"ops":[{"op":"function_create","address":"not_an_address"}]}`
-    exited 2 with a bare `ok:false` error -- the split-host baseline parsed
-    the address before the transaction opened, outside the apply handler
-    that turns an op's rejection into a row. Driven through the REAL
-    mocked engine with the dispatch envelope the bridge would send: the
-    baseline records nothing for the operand, the handler rejects it, and
-    the batch is the rolled-back exit-3 result with a failure row."""
-    import io
-    from _bridge_fakes import _FakeFunctionCreateBV, _FakeSegment, _load_bridge
-
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    bv = _FakeFunctionCreateBV(
-        segments={0x1000: _FakeSegment(readable=True, executable=True)},
-        memory={0x1000: b"\x55\x48\x89\xe5"},
-    )
-    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-    monkeypatch.setattr(instance.targets, "resolve", lambda selector: bv)
-    monkeypatch.setattr(instance.targets, "mark_dirty", lambda view: None)
-
-    def fake_send_request(op, *, params=None, target=None, timeout=30.0, instance_id=None,
-                          spawn_missing_named=False):
-        assert op == "batch_apply"
-        try:
-            result = instance._mutation(target, bool(params.get("preview")), params["ops"])
-        except Exception as exc:  # the dispatch() envelope for an escaped failure
-            return {"ok": False, "error": str(exc), "status": getattr(exc, "status", None)}
-        return {"ok": True, "result": result}
-
-    monkeypatch.setattr(bn.cli, "send_request", fake_send_request)
-    manifest = '{"ops": [{"op": "function_create", "address": "not_an_address"}]}'
-
-    monkeypatch.setattr("sys.stdin", io.StringIO(manifest))
-    rc = bn.cli.main(["batch", "apply", "--target", "active", "--format", "json", "-"])
-    assert rc == 3
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["success"] is False and payload["rolled_back"] is True
-    assert [r["status"] for r in payload["results"]] == ["unsupported"]
-    assert "not_an_address" in payload["results"][0]["message"]
-
-    monkeypatch.setattr("sys.stdin", io.StringIO(manifest))
-    rc = bn.cli.main(["batch", "apply", "--target", "active", "--format", "json", "--summary", "-"])
-    assert rc == 3
-    summary = json.loads(capsys.readouterr().out)
-    assert summary["ok"] is False and summary["success"] is False
-    assert summary["failed_count"] == 1 and summary["dirty_after"] is False
-    assert "not_an_address" in summary["first_error"]
-    assert bv.get_function_at(0x1000) is None
 
 
 def test_rename_alias_maps_to_symbol_rename(fake_transport):
@@ -4781,16 +3555,6 @@ def test_comment_get_requires_a_locator(capsys):
     rc = bn.cli.main(["comment", "get", "--target", "active"])
     assert rc == 2  # neither address nor --function -> a clear error
     assert "needs a location" in capsys.readouterr().err
-
-
-def test_tag_add_rejects_function_with_data_scope(capsys):
-    # --data-scope is address-based and can't be combined with --function; the
-    # CLI rejects the contradiction up front (invalid_request, exit 3) before any
-    # bridge round-trip, parity with the function/address "not both" check.
-    rc = bn.cli.main(["tag", "add", "--target", "active", "--function", "main",
-                      "--type", "Important", "--data-scope"])
-    assert rc == 3
-    assert "data-scope" in capsys.readouterr().err.lower()
 
 
 def test_render_mutation_text_set_prototype_shows_landed_signature():
@@ -4941,8 +3705,6 @@ def test_blast_radius_line_caps_names_and_orders_reflowed_first():
     assert "(+7 more)" in line  # 12 referenced - 5 shown
 
 
-
-
 # --- #291.1: comment set accepts a positional address (alias for --address) ---
 
 
@@ -5032,14 +3794,6 @@ def test_comment_set_requires_address_or_function(fake_transport):
     ["struct", "field", "rename", "Example", "old", ""],
     ["types", "declare"],
     ["types", "declare", "struct Example;", "--stdin"],
-    ["tag", "add", "--type", "Important"],
-    ["tag", "add", "--function", "example", "--type", "Important", "--data-scope"],
-    ["tag", "add", "0x1000", "--type", "Important", "--function", "example"],
-    ["tag", "add", "0x1000", "--type", "Important", "--address", "0x2000"],
-    ["tag", "remove"],
-    ["tag", "remove", "--type", "Important"],
-    ["tag", "remove", "0x1000", "--type", "Important", "--function", "example"],
-    ["tag", "remove", "0x1000", "--id", "example", "--address", "0x2000"],
 ])
 def test_operation_preflight_refusals_are_structured_without_sending(
         fake_transport, capsys, argv):
@@ -5067,9 +3821,6 @@ def test_comment_presend_refusal_keeps_failure_across_output_modes(fake_transpor
     ["comment", "get"],
     ["comment", "get", "0x1000", "--function", "example"],
     ["comment", "get", "0x1000", "--address", "0x2000"],
-    ["tag", "get"],
-    ["tag", "get", "0x1000", "--function", "example"],
-    ["tag", "get", "0x1000", "--address", "0x2000"],
 ])
 def test_shared_locator_read_refusals_keep_exit_two(fake_transport, capsys, argv):
     calls = fake_transport()
@@ -5182,26 +3933,6 @@ def test_data_retype_verification_failure_exits_3_649(fake_transport):
                      "message": "type did not land"}]}}})
     rc = bn.cli.main(["data", "retype", "--target", "active", "0x460000", "uint32_t"])
     assert rc == 3
-
-
-@pytest.mark.parametrize("already,interior", [(0, 0), (2, 4)])
-def test_go_rename_op_count_does_not_double_count_apply_time_skips(already, interior):
-    # The wire `skipped_user_named` FOLDS apply-time "changed underneath us"
-    # skips in (bridge: skipped_total = skipped_user_named + skipped_during_apply)
-    # while those same rows stay inside go_renamed_candidates -- summing the two
-    # wire counters therefore counted every apply-time skip twice: 10 candidates
-    # + 2 scan-time user-named functions is 12 distinct functions, not 15.
-    from bn.formatters import _go_rename_summary
-    summary = _go_rename_summary({
-        "kind": "go_rename", "success": True, "committed": True, "preview": False,
-        "results": [], "go_renamed_candidates": 10, "go_committed_count": 7,
-        "go_verified_count": 7, "go_failed_count": 0,
-        "skipped_user_named": 5, "skipped_changed_during_apply": 3,
-        "skipped_already_named": already, "skipped_interior_pc": interior,
-    })
-    assert summary["op_count"] == 12
-    assert summary["noop_count"] == 5
-    assert summary["changed_count"] == 7
 
 
 def test_comment_list_defaults_to_page_limit_100(fake_transport):

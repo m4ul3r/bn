@@ -555,7 +555,7 @@ def test_no_wait_write_refuses_busy_instead_of_queueing_behind_refresh(monkeypat
     assert instance._write_gate.locked() is False
 
 
-def _exclusive_write_parked(bridge, instance, op="batch_apply"):
+def _exclusive_write_parked(bridge, instance, op="set_comment"):
     """Hold the write gate AND the exclusive target lock as request *op* would."""
     holding = threading.Event()
     release = threading.Event()
@@ -600,7 +600,7 @@ def test_read_queued_behind_an_exclusive_write_is_reported_and_refusable(monkeyp
             {"op": "list_targets", "params": {}, "id": "read-0", "no_wait": True})
         assert time.monotonic() - started < 1.0
         assert refused["ok"] is False
-        assert refused["error"].startswith("busy: batch_apply in progress (started ")
+        assert refused["error"].startswith("busy: set_comment in progress (started ")
         assert "list_targets needs to read the open views" in refused["error"]
 
         reader.start()
@@ -608,7 +608,7 @@ def test_read_queued_behind_an_exclusive_write_is_reported_and_refusable(monkeyp
         while not status("read-1")["waiting"]:
             assert time.monotonic() < deadline, "queued read never reported as waiting"
             time.sleep(0.01)
-        assert status("read-1")["holder"]["op"] == "batch_apply"
+        assert status("read-1")["holder"]["op"] == "set_comment"
         assert "r" not in reads
     finally:
         release.set()
@@ -724,8 +724,8 @@ def test_exclusive_holder_is_cleared_on_release(monkeypatch):
     finished write in every later refusal and waiting notice."""
     bridge = _load_bridge(monkeypatch)
     lock = bridge.BinaryNinjaBridge()._target_lock
-    with bridge._gate_request_context("batch_apply", "w-1", False), lock.write():
-        assert lock.read_status("r-1")["holder"]["op"] == "batch_apply"
+    with bridge._gate_request_context("set_comment", "w-1", False), lock.write():
+        assert lock.read_status("r-1")["holder"]["op"] == "set_comment"
     assert lock.read_status("r-1") == {"waiting": False, "holder": None}
 
 
@@ -1061,84 +1061,6 @@ def test_target_info_reconciles_import_symbol_and_function_counts(monkeypatch):
         "import_symbol_count": "rows returned by imports",
         "imported_function_count": "callable imported function targets",
     }
-
-
-def test_target_info_and_orient_digest_agree_on_existing_annotations_793(monkeypatch):
-    """#793: `target info` published NO annotation key while `evidence orient`
-    published `existing_annotations`, so the same cached view read annotated on
-    one surface and pristine on the other -- and `target info` is the command
-    every agent runs first. Both now publish the same block, from one builder
-    (`read_listing._existing_annotations`), counts and provenance hint included.
-    """
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    bv = _FakeBV(comments={0x401000: "inherited note"})
-    bv.file = types.SimpleNamespace(filename="/proj/shared.bndb")
-    monkeypatch.setattr(instance.targets, "resolve", lambda selector: bv)
-    monkeypatch.setattr(instance.targets, "refresh", lambda: [])
-    monkeypatch.setattr(instance.targets, "resolve_with_snapshot",
-                        lambda selector: (bv, []))
-    monkeypatch.setattr(bridge.read_misc, "_imports",
-                        lambda ctx, sel, **k: {"kind": "imports_summary", "total_symbols": 0})
-    monkeypatch.setattr(bridge.read_misc, "_strings",
-                        lambda ctx, sel, **k: {"kind": "strings", "items": [], "total": 0})
-    monkeypatch.setattr(bridge.read_misc, "_sections",
-                        lambda ctx, sel, **k: {"items": [], "total": 0})
-    monkeypatch.setattr(bridge.read_listing, "_list_functions",
-                        lambda ctx, sel, **k: {"total": 0})
-
-    info = instance._target_info("active")
-    digest = instance._orient_digest("active")
-
-    assert info["existing_annotations"]["comments"] == 1
-    assert info["existing_annotations"]["opened_from_database"] is True
-    assert info["existing_annotations"]["restored_from_cache"] is False
-    assert "predate this run" in info["existing_annotations"]["provenance_hint"]
-    # The agreement IS the fix: one builder, one answer, whichever surface asks.
-    assert digest["existing_annotations"] == info["existing_annotations"]
-
-
-def test_orient_digest_emits_the_annotation_block_once_883(monkeypatch):
-    """#883 item 2: agreement is not enough -- the block must be emitted ONCE.
-
-    `_target_info` publishes the block and the digest used to republish the SAME
-    dict under `target`, so `evidence orient --format json` carried two
-    byte-identical copies: on the view this was measured on, 2469 + 2469 compact
-    bytes of an 11398-byte payload (43%), and the reviewer's denser view hit 63%
-    of 15152. Trunk carried only the top-level copy. Asserting the two surfaces
-    AGREE (the #793 test above) passes under the duplication, so this pins the
-    shape itself: the block is BUILT once, so the nested copy is pure waste, and
-    the digest is the only surface that has a second place to put it.
-    """
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    bv = _FakeBV(comments={0x401000: "inherited note", 0x401020: "second note"})
-    bv.file = types.SimpleNamespace(filename="/proj/shared.bndb")
-    monkeypatch.setattr(instance.targets, "resolve", lambda selector: bv)
-    monkeypatch.setattr(instance.targets, "refresh", lambda: [])
-    monkeypatch.setattr(instance.targets, "resolve_with_snapshot",
-                        lambda selector: (bv, []))
-    monkeypatch.setattr(bridge.read_misc, "_imports",
-                        lambda ctx, sel, **k: {"kind": "imports_summary", "total_symbols": 0})
-    monkeypatch.setattr(bridge.read_misc, "_strings",
-                        lambda ctx, sel, **k: {"kind": "strings", "items": [], "total": 0})
-    monkeypatch.setattr(bridge.read_misc, "_sections",
-                        lambda ctx, sel, **k: {"items": [], "total": 0})
-    monkeypatch.setattr(bridge.read_listing, "_list_functions",
-                        lambda ctx, sel, **k: {"total": 0})
-
-    digest = instance._orient_digest("active")
-
-    # The block is still there, at the path the digest has always documented...
-    assert digest["existing_annotations"]["comments"] == 2
-    # ...and NOT a second time under `target`, which is where the duplicate sat.
-    assert "existing_annotations" not in digest["target"]
-    # ...while `target info` -- where the block is that op's OWN answer, not a
-    # repeated one -- keeps publishing it.
-    assert instance._target_info("active")["existing_annotations"]["comments"] == 2
-    # The payload carries the block once, stated over the encoded digest: a
-    # `target` copy could only come back through that key name.
-    assert json.dumps(digest).count('"existing_annotations"') == 1
 
 
 def test_target_info_annotation_counts_degrade_but_stay_present_793(monkeypatch):
@@ -1490,7 +1412,6 @@ def test_cancel_reaches_a_request_the_retired_gui_bridge_admitted(monkeypatch):
     assert "bridge identity mismatch" in stale["error"]
 
 
-
 def test_py_exec_non_serializable_result_falls_back_to_repr(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
@@ -1835,7 +1756,6 @@ def test_load_binary_no_sibling(monkeypatch, tmp_path):
     assert result["path"] == str(raw)
     assert result["notes"] == []
     bridge._headless_views.clear()
-
 
 
 def test_detached_load_job_exposes_pollable_progress(monkeypatch, tmp_path):
@@ -2825,8 +2745,6 @@ def test_the_export_note_says_a_plain_save_would_be_refused_1036(monkeypatch, tm
     assert "still writes" not in text
 
 
-
-
 def test_cache_bndb_path_is_deterministic_and_content_keyed(monkeypatch, tmp_path):
     # The save and load sides must agree on the cache location for the same
     # bytes; two binaries with the same basename but different content must
@@ -3349,7 +3267,6 @@ def test_source_verdict_is_keyed_on_the_file_session_not_the_wrapper(monkeypatch
     instance.targets.refresh()
     assert bridge._source_verdict(views[0]) is None
     assert bridge._source_verified == {}
-
 
 
 def test_save_certifies_the_bytes_the_view_loaded_not_the_file_on_disk(monkeypatch, tmp_path):
@@ -4334,7 +4251,7 @@ def test_dispatch_envelope_carries_multiline_target_hint(monkeypatch):
 @pytest.mark.parametrize("selector", [None, "active"])
 def test_destructive_op_refuses_a_bare_target_while_several_are_open(monkeypatch, selector):
     """#688: `resolve()` keeps a count-free focused-tab convenience for
-    None/""/"active", so a raw bare-target save/batch_apply/py_exec acted on
+    None/""/"active", so a raw bare-target save/py_exec acted on
     whichever tab had focus. The gate is declared in the op registry and
     enforced in dispatch, so every destructive op inherits it."""
     bridge = _load_bridge(monkeypatch)
@@ -4348,8 +4265,7 @@ def test_destructive_op_refuses_a_bare_target_while_several_are_open(monkeypatch
     for op_name, params in (
         ("save_database", {}),
         ("py_exec", {"script": "1"}),
-        ("batch_apply", {"operations": []}),
-        ("go_rename", {}),
+        ("function_delete", {"address": "0x401000"}),
     ):
         resp = instance.dispatch({"op": op_name, "params": params, "target": selector})
         assert resp["ok"] is False, (op_name, resp)
@@ -4379,14 +4295,13 @@ def test_destructive_op_still_resolves_the_sole_open_target(monkeypatch):
 @pytest.mark.parametrize("op_name,params", [
     ("save_database", {}),
     ("py_exec", {"script": "1"}),
-    ("batch_apply", {"ops": []}),
-    ("go_rename", {}),
+    ("function_delete", {"address": "0x401000"}),
 ])
 @pytest.mark.parametrize("empty", ["", "   "])
 def test_destructive_op_refuses_an_explicitly_empty_selector(monkeypatch, op_name, params, empty):
     """An unset shell variable must never resolve to the focused view. The
-    refusal is the gate's, not each handler's: `py_exec` and `go_rename` have
-    no empty-selector check of their own, so theirs fell through to the
+    refusal is the gate's, not each handler's: `py_exec` has no empty-selector
+    check of its own, so it fell through to the
     focused-tab convenience (#736 review round 2). One open target, so this
     cannot pass on the count check."""
     bridge = _load_bridge(monkeypatch)
@@ -4432,7 +4347,8 @@ def test_a_bare_destructive_request_is_pinned_to_the_sole_target_id(monkeypatch)
         return {"results": []}
 
     monkeypatch.setattr(instance, "_mutation", _capture)
-    resp = instance.dispatch({"op": "batch_apply", "params": {"ops": []}, "target": None})
+    resp = instance.dispatch({"op": "function_delete", "params": {"address": "0x401000"},
+                              "target": None})
     assert resp["ok"] is True, resp
     # Not None and not "active": the handler can no longer re-decide which
     # view a bare request meant.
@@ -4480,50 +4396,6 @@ def test_a_pin_is_not_forgeable_and_shadows_no_advertised_selector(monkeypatch):
     # ordinary selector semantics, never identity-only matching.
     assert isinstance(beta_selector, str)
     assert not isinstance(beta_selector, bridge.PinnedTarget)
-    bridge._headless_views.clear()
-
-
-def test_the_destructive_gate_judges_the_selector_the_handler_will_use(monkeypatch):
-    """#736 review: the gate read the request's top-level target while
-    `batch_apply` resolves its MANIFEST's in preference. Two readers of one
-    precedence disagreed, which cost both directions -- a legal manifest-only
-    target was refused while several were open, and a top-level selector waved
-    a manifest `"active"` through onto the focused tab."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    bv1 = _FakeFileBV("/corpus/libparse.so.bndb", session_id="1")
-    bv2 = _FakeFileBV("/corpus/svcmain.bndb", session_id="2")
-    _register_views(bridge, bv1, bv2)
-    monkeypatch.setattr(bridge, "_active_binary_view", lambda: bv1)
-
-    seen = []
-
-    def _capture(target, preview, operations):
-        seen.append(target)
-        return {"results": []}
-
-    monkeypatch.setattr(instance, "_mutation", _capture)
-
-    # Legal: the manifest names a concrete target, the request omits one.
-    resp = instance.dispatch({
-        "op": "batch_apply",
-        "params": {"ops": [], "target": "svcmain.bndb"},
-        "target": None,
-    })
-    assert resp["ok"] is True, resp
-    assert seen == ["svcmain.bndb"]
-
-    # Bypass: a concrete top-level selector, an `"active"` manifest. What runs
-    # is the manifest's, so that is what must be judged.
-    resp = instance.dispatch({
-        "op": "batch_apply",
-        "params": {"ops": [], "target": "active"},
-        "target": "libparse.so.bndb",
-    })
-    assert resp["ok"] is False, resp
-    assert "batch_apply needs an explicit target when multiple targets are open (2)" \
-        in resp["error"]
-    assert seen == ["svcmain.bndb"]        # nothing further reached the engine
     bridge._headless_views.clear()
 
 
@@ -5021,8 +4893,7 @@ def test_single_mutation_binder_ignores_injected_op(endpoint, monkeypatch):
     """#525: a single-mutation endpoint builds its manifest with the literal op
     spread LAST (`{**params, "op": endpoint}`), so a caller-supplied
     `params["op"]` can never redirect the operation (e.g. a set_comment request
-    carrying `params={"op":"delete_comment"}` must still run set_comment). Only
-    batch_apply legitimately trusts manifest ops."""
+    carrying `params={"op":"delete_comment"}` must still run set_comment)."""
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     captured: dict = {}
@@ -5095,42 +4966,6 @@ def test_dispatch_passes_boolean_fn_pointer_scan_unchanged(monkeypatch):
     )
 
     assert seen == [False, False, True]
-
-
-def test_dispatch_rejects_non_boolean_go_functions_flags(monkeypatch):
-    # Raw JSON params must be real booleans: "summary"/"count_only": "false" is
-    # truthy under bool() and would silently return the wrong (summary/count)
-    # shape. Reject string booleans as invalid_request (#413).
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-
-    for flag in ("summary", "count_only"):
-        for bad in ("false", "true", 0, 1, "", "yes"):
-            with pytest.raises(bridge.OperationFailure) as exc:
-                instance._dispatch_on_main("go_functions", {flag: bad}, None)
-            assert exc.value.status == "invalid_request"
-
-
-def test_dispatch_passes_boolean_go_functions_flags_unchanged(monkeypatch):
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    seen: list[tuple[bool, bool]] = []
-
-    def fake_go_functions(target, *, offset=0, limit=None, count_only=False, summary=False):
-        seen.append((count_only, summary))
-        return {"target": target, "items": []}
-
-    monkeypatch.setattr(instance, "_go_functions", fake_go_functions)
-
-    instance._dispatch_on_main("go_functions", {}, None)
-    instance._dispatch_on_main(
-        "go_functions", {"count_only": True, "summary": False}, None
-    )
-    instance._dispatch_on_main(
-        "go_functions", {"count_only": False, "summary": True}, None
-    )
-
-    assert seen == [(False, False), (True, False), (False, True)]
 
 
 def test_dispatch_forwards_strings_max_length_and_probable_format(monkeypatch):
@@ -5307,27 +5142,6 @@ def test_serialize_error_never_triages_an_operation_failure_825(monkeypatch):
     except Exception as raised:  # noqa: BLE001
         rendered = bridge._serialize_error(raised)
     assert rendered == "Symbol not found: bar"
-
-
-def test_wire_byte_ceiling_is_one_number_not_two_769(monkeypatch):
-    # THE anti-drift assertion for #769. The CLI refuses an oversized manifest
-    # early ONLY because the bridge would refuse it on arrival, so the two
-    # ceilings must be the same number. A client-side copy guessed LOW would
-    # reject requests the bridge accepts -- the duplicated-constant shape
-    # #777 and #890 were filed for, where the copies drift apart silently.
-    bridge = _load_bridge(monkeypatch)
-    from bn import wire_limits
-
-    assert bridge.MAX_REQUEST_BYTES == wire_limits.MAX_REQUEST_BYTES
-    assert wire_limits.batch_apply_max_bytes() == bridge.MAX_REQUEST_BYTES
-
-    # And it is genuinely shared rather than coincidentally equal: the bridge
-    # module must not carry its own assignment of the constant.
-    import inspect
-    source = inspect.getsource(bridge)
-    assert "MAX_REQUEST_BYTES = " not in source, (
-        "bridge.py reassigns MAX_REQUEST_BYTES; it must import it from "
-        "wire_limits so the CLI preflight and the handler cannot drift")
 
 
 def test_dispatch_error_discloses_prototype_user_type_residue(monkeypatch):
@@ -7763,7 +7577,6 @@ def test_close_binary_bare_close_refuses_on_incomplete_view_enumeration(monkeypa
     assert not view_a.closed
 
 
-
 def test_close_binary_rejects_non_string_target_and_path(monkeypatch, tmp_path):
     # #690 r3: raw clients can send any JSON type. A non-string target must be
     # a clean refusal, not a destructive close via view_id coercion
@@ -7804,23 +7617,6 @@ def test_close_binary_binder_rejects_params_nested_target(monkeypatch, tmp_path)
     assert response["ok"] is False
     assert "top level" in response["error"]
     assert not bv.closed
-    bridge._headless_views.clear()
-
-
-def test_batch_apply_binder_rejects_empty_manifest_target(monkeypatch, tmp_path):
-    # #690 r4: {"target": ""} in a raw batch_apply manifest must error, not
-    # collapse by truthiness into the focused-tab convenience.
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    _hermetic_registry(instance, tmp_path)
-    bv = _FakeFileBV("/proj/alpha.so", session_id="11")
-    _register_views(bridge, bv)
-
-    for bad in ("", "   ", 7):
-        response = instance.dispatch(
-            {"op": "batch_apply", "params": {"target": bad, "ops": []}, "id": "r1"})
-        assert response["ok"] is False, bad
-        assert "target" in response["error"], bad
     bridge._headless_views.clear()
 
 
@@ -8685,8 +8481,6 @@ def test_every_close_refusal_suggestion_runs_as_printed_996(
             assert closed == [filename or closes], (line, closed)
     finally:
         bridge._headless_views.clear()
-
-
 
 
 @pytest.mark.parametrize("argv", [

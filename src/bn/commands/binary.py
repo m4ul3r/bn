@@ -462,8 +462,7 @@ def _target_info(args: argparse.Namespace) -> int:
         "target_info",
         {"selector": args.target, "verbose": bool(args.verbose)},
         require_target=True,
-        # #793: `target info` and `evidence orient` describe the same view, so the
-        # text view carries the annotation counts/provenance block too.
+        # #793: the text view carries the annotation counts/provenance block too.
         text_renderer=_render_target_info_text_with_annotations,
         stem="target-info",
         stamp_instance=True,

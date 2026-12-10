@@ -144,7 +144,6 @@ def test_send_request_uses_registry_and_socket(tmp_path, monkeypatch):
         server.server_close()
 
 
-
 def test_send_request_rejects_foreign_response_identity(tmp_path, monkeypatch):
     import bn.transport as transport
 
@@ -1011,7 +1010,6 @@ def test_invalid_timeout_is_rejected_before_choosing_an_instance(monkeypatch, tm
         send_request("list_targets")
     # Fresh cache stays empty: nothing was spawned.
     assert list_instances() == []
-
 
 
 def test_stopped_bridge_fails_before_opening_socket(monkeypatch, tmp_path):
@@ -3312,7 +3310,6 @@ def test_send_request_to_instance_does_not_re_resolve_a_preresolved_budget(
     assert 0.2 < fake_socket.timeouts[0] <= 0.25
 
 
-
 def test_send_request_to_instance_refuses_non_dict_params_853(tmp_path, monkeypatch):
     # #853: a non-None, non-dict `params` must be refused at the client side
     # rather than silently coerced to {}, mirroring the bridge-side guard added
@@ -3328,93 +3325,6 @@ def test_send_request_to_instance_refuses_non_dict_params_853(tmp_path, monkeypa
             transport._send_request_to_instance(
                 instance, "ping", params=bad_params, connect_retries=1
             )
-
-
-@pytest.mark.parametrize(
-    ("instance_id", "selector"),
-    [("i" * 80, "alpha"), ("i", "é" * 20)],
-    ids=("long-instance-id", "unicode-selector"),
-)
-def test_batch_apply_checks_exact_wire_bytes_before_send_769(
-        tmp_path, monkeypatch, instance_id, selector):
-    import bn.transport as transport
-
-    instance = _make_instance(tmp_path)
-    instance.pid = 12345
-    instance.instance_id = instance_id
-    instance.instance_token = "t" * 36
-    monkeypatch.setattr(transport, "_process_state", lambda pid: "S")
-    monkeypatch.setattr(
-        transport.uuid, "uuid4",
-        lambda: "00000000-0000-0000-0000-000000000000",
-    )
-
-    params = {"ops": [], "target": selector, "preview": True}
-    identity = {"instance_id": instance_id, "pid": 12345, "token": "t" * 36}
-    wire = (json.dumps({
-        "id": "00000000-0000-0000-0000-000000000000",
-        "op": "batch_apply", "params": params,
-        "_bridge_identity": identity, "target": selector,
-    }) + "\n").encode("utf-8")
-    opened: list[str] = []
-    sent: list[bytes] = []
-
-    class FakeSocket:
-        def __enter__(self):
-            opened.append("socket")
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def settimeout(self, _timeout):
-            pass
-
-        def connect(self, _path):
-            pass
-
-        def sendall(self, data):
-            sent.append(data)
-
-        def shutdown(self, _how):
-            pass
-
-        def recv(self, _size):
-            if sent and not getattr(self, "_replied", False):
-                self._replied = True
-                return json.dumps({
-                    "ok": True, "result": {}, "bridge_identity": identity,
-                }).encode("utf-8")
-            return b""
-
-    monkeypatch.setattr(transport.socket, "socket", lambda *_a, **_k: FakeSocket())
-
-    # One byte over the limit is refused before socket creation, with enough
-    # evidence for the mutation caller to report invalid_request at exit 3.
-    monkeypatch.setattr(transport, "batch_apply_max_bytes", lambda: len(wire) - 1,
-                        raising=False)
-    with pytest.raises(BridgeError) as exc:
-        transport._send_request_to_instance(
-            instance, "batch_apply", params=params, target=selector,
-            timeout=1.0, connect_retries=1, resolved=True,
-        )
-    assert exc.value.status == "invalid_request"
-    assert exc.value.requested == {
-        "request_bytes": len(wire), "max_request_bytes": len(wire) - 1,
-    }
-    assert exc.value.observed == {"request_sent": False}
-    assert opened == sent == []
-
-    # A line exactly at the limit is allowed; the bytes actually sent must be
-    # the same line whose length the refusal above measured.
-    monkeypatch.setattr(transport, "batch_apply_max_bytes", lambda: len(wire),
-                        raising=False)
-    response = transport._send_request_to_instance(
-        instance, "batch_apply", params=params, target=selector,
-        timeout=1.0, connect_retries=1, resolved=True,
-    )
-    assert response["ok"] is True
-    assert sent == [wire]
 
 
 # --------------------------------------------------------------------------

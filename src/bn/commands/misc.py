@@ -5,22 +5,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ..cli import (_OUT_FORMAT_BY_SUFFIX, _call, _effective_limit, _int_or_hex, _mutate,
-                   _mutation_exit_code, _mutation_preflight, _non_negative_int, _out_path_is_process_local, _pick,
-                   _positive_int, _refuse_count_only_slices, arg, blank_selector, command,
-                   decode_json_input, mangled_arg, mutex, mutation_output_args, preview_arg,
-                   read_text_input)
+from ..cli import (_call, _effective_limit, _int_or_hex, _non_negative_int, _pick,
+                   _positive_int, _refuse_count_only_slices, arg, command,
+                   mangled_arg, mutex, read_text_input)
 from ..formatters import (
     _discloses,
     _field_skewed,
     _nonnegative_count,
     _render_data_symbols_text,
     _render_data_vars_text,
-    _render_function_bundle_text,
-    _render_go_functions_text,
-    _render_go_functions_summary_text,
-    _render_go_rename_text,
-    _go_rename_summary,
     _render_imports_summary_text,
     _render_mangled_name_address_list_text,
     _render_name_address_list_text,
@@ -36,7 +29,6 @@ from ..formatters import (
     _stated_count,
 )
 from ..transport import BridgeError, unwrap_result
-from ..wire_limits import MAX_OPS_ENV, batch_apply_max_ops
 
 
 @_discloses
@@ -226,11 +218,6 @@ def _sections_count_text(value: Any) -> str:
     return _plain_count_text("Total sections", value)
 
 
-@_discloses
-def _go_functions_count_text(value: Any) -> str:
-    return _plain_count_text("Go functions", value)
-
-
 @command("imports", help="List imports", target=True, paged=True,
          fanout=True,
          args=[arg("--summary", action="store_true", default=False,
@@ -254,8 +241,7 @@ def _imports(args: argparse.Namespace) -> int:
     query = getattr(args, "query", None)
     regex = bool(getattr(args, "regex", False))
     if args.count:
-        # #767: --summary and the paging flags vanished silently here while
-        # `go functions` refused the same combination at the parser; refuse by
+        # #767: --summary and the paging flags vanished silently here; refuse by
         # name instead of returning a number the flags did not shape.
         _refuse_count_only_slices(args, command="imports")
         return _call(
@@ -479,155 +465,6 @@ def _data_symbols(args: argparse.Namespace) -> int:
     )
 
 
-@command("go", "functions",
-         fanout=True,
-         help="Recover Go function names from .gopclntab (Go 1.18/1.20+) — names the wall of sub_*",
-         target=True, paged=True,
-         prefer_when="a Go-compiled binary loads as a wall of sub_* (.gopclntab present); recover "
-                     "the real pkg.Func names BN's default analysis doesn't consume",
-         see_also=("function list", "sections"),
-         mutex_groups=[
-             mutex(False,
-                   arg("--count", action="store_true", default=False,
-                       help="Show the recovered Go function count instead of listing"),
-                   arg("--summary", action="store_true", default=False,
-                       help="Show recovered/defined/renamable counts + pclntab status (decide whether to `go rename`)")),
-         ],
-         estimable=True)
-def _go_functions(args: argparse.Namespace) -> int:
-    if args.count:
-        _refuse_count_only_slices(args, command="go functions")
-        return _call(
-            args, "go_functions", {"count_only": True},
-            require_target=True,
-            text_renderer=_go_functions_count_text,
-            stem="go-functions-count",
-        )
-    if args.summary:
-        # #899 review: the sibling one MODE over, missed by a table keyed on
-        # COMMANDS -- `go functions` was already listed for `--count`, so a
-        # second aggregate on the same command was structurally invisible to
-        # the coverage. Same shape as `imports --summary`: one object, so the
-        # paging flags cannot apply.
-        _refuse_count_only_slices(args, command="go functions", mode="--summary")
-        return _call(
-            args, "go_functions", {"summary": True},
-            require_target=True,
-            text_renderer=_render_go_functions_summary_text,
-            stem="go-functions-summary",
-        )
-    return _call(
-        args,
-        "go_functions",
-        {"offset": args.offset, "limit": _effective_limit(args)},
-        require_target=True,
-        text_renderer=_render_go_functions_text,
-        page_label="go_functions",
-        paged_spill=True,
-        stem="go-functions",
-    )
-
-
-@command("go", "rename",
-         help="Apply recovered Go names from .gopclntab to the database "
-              "(renames auto-named sub_*/nullsub_* only — never your manual names)",
-         target=True, fmt="json",
-         prefer_when="after `go functions` shows the recovered names, apply them so the "
-                     "Go binary is navigable; safe to re-run (idempotent, skips named functions)",
-         see_also=("go functions",),
-         args=[preview_arg("Apply the renames, capture diffs, then revert without committing"),
-               *mutation_output_args()])
-def _go_rename(args: argparse.Namespace) -> int:
-    # #408 review: go rename is a bulk mutation (success/committed/results +
-    # _mutation_exit_code), so it honors --summary like the other mutations.
-    #
-    # It routes through _mutate rather than hand-rolling the tail so #645's
-    # compact-by-default applies here too. Hand-rolling meant --verbose/--diffs
-    # parsed but did nothing, and go rename is the mutation MOST likely to emit a
-    # huge payload -- it renames every candidate in the binary. Going through
-    # _mutate also lands the #447 top-level `ok` on the full JSON (#604), which
-    # the hand-rolled `result_transform=None` path omitted.
-    return _mutate(
-        args,
-        "go_rename",
-        {},
-        preview=bool(args.preview),
-        require_target=True,
-        detail_renderer=_render_go_rename_text,
-        summary_transform=_go_rename_summary,
-        stem="go-rename",
-    )
-
-
-def _resolved_out_format(args: argparse.Namespace) -> str:
-    """``cli._resolve_output_format``'s decision without its stderr side effects.
-
-    The real resolver PRINTS the inference note (or the disagreement warning),
-    and ``_call`` invokes it again a few lines below, so calling it here would
-    emit the note twice. Its precedence -- an explicit ``--format`` wins,
-    otherwise a recognised ``--out`` suffix is inferred -- is mirrored instead,
-    and the two are pinned together over every ``--format`` x ``--out`` suffix
-    combination by
-    ``tests/test_cli_misc.py::test_bundle_delegation_format_tracks_the_cli_resolver``
-    so the copies cannot drift (#670).
-    """
-    out = getattr(args, "out", None)
-    fmt = getattr(args, "format", "text")
-    if out is None:
-        return fmt
-    inferred = _OUT_FORMAT_BY_SUFFIX.get(Path(str(out)).suffix.lower())
-    if inferred is None or getattr(args, "_format_explicit", False):
-        return fmt
-    return inferred
-
-
-@command("bundle", "function", help="Export a function bundle", fmt="json", target=True,
-         args=[arg("identifier"),
-               arg("--include-annotations", action="store_true", default=False,
-                   help="Include inherited comment bodies in the bundle's "
-                        "decompilation (default: redact, matching bn decompile)")],
-         estimable=True)
-def _bundle_function(args: argparse.Namespace) -> int:
-    # #665: `--out` is already absolute here (`_resolve_out_path`), so the
-    # bridge writes it where the CALLER meant. The one destination the bridge
-    # must NOT be handed is a process-local fd path -- `--out /proc/self/fd/<n>`
-    # (the bn-kernel CLI backend's artifact contract) or `--out /dev/stdout`.
-    # Those resolve in whichever process opens them, so the bridge would write
-    # into its own fd <n> and the caller would read zero bytes behind an
-    # ok/bytes/sha256 envelope. Write those in THIS process instead: with
-    # `out_path=None` the bridge returns the bundle itself.
-    #
-    # #670: the bridge-side writer sees only the `--out` SUFFIX, so it cannot
-    # honor an explicit --format that disagrees with it -- it would write NDJSON
-    # for `--format json --out x.ndjson` while this CLI prints "writing json".
-    # Delegate only when the format resolved here is the one the bridge would
-    # actually emit for that path.
-    #
-    # `bridge_format` asks the question the BRIDGE asks (`_write_json_artifact`
-    # keys off the literal `.ndjson` suffix), not the one the CLI's suffix MAP
-    # answers. Reading it off the map instead would claim ndjson for any future
-    # ndjson-mapped suffix the bridge still writes as JSON, which is exactly the
-    # note/bytes contradiction #670 reported.
-    out_suffix = Path(str(args.out)).suffix.lower() if args.out else ""
-    bridge_format = "ndjson" if out_suffix == ".ndjson" else "json"
-    bridge_writes = (
-        bool(args.out)
-        and not _out_path_is_process_local(args.out)
-        and _resolved_out_format(args) == bridge_format
-    )
-    return _call(
-        args,
-        "bundle_function",
-        {"identifier": args.identifier,
-         "out_path": str(args.out) if bridge_writes else None,
-         "include_annotations": bool(args.include_annotations)},
-        require_target=True,
-        text_renderer=_render_function_bundle_text,
-        stem="function-bundle",
-        bridge_writes_output=bridge_writes,
-    )
-
-
 @command("read", help="Read raw bytes at an address", target=True,
          args=[
              arg("address", nargs="?",
@@ -777,7 +614,7 @@ def _py_exec(args: argparse.Namespace) -> int:
         raise BridgeError("py exec: pass code positionally OR with --code, not both")
     inline = flag if flag is not None else pos
     if inline == "-":
-        # Standardize the stdin idiom with `batch apply -`: a positional/`--code`
+        # Standard stdin idiom: a positional/`--code`
         # value of "-" reads the script from stdin, alongside the explicit
         # --stdin flag (#312).
         script = sys.stdin.read()
@@ -819,189 +656,4 @@ def _py_exec(args: argparse.Namespace) -> int:
         require_target=True,
         text_renderer=_render_py_exec_text,
         stem="py-exec",
-    )
-
-
-def _batch_target_from_cli(args: argparse.Namespace,
-                           manifest: dict[str, Any]) -> str | None:
-    """The CLI selector this invocation may apply to *manifest*, if any.
-
-    An EXPLICIT ``-t`` is the per-invocation selector and WINS over a manifest
-    ``"target"`` (#366). An AMBIENT one -- the sticky pin or an exported
-    ``BN_TARGET``, both filled and marked by ``cli._apply_sticky_defaults`` --
-    is not that: nobody named it on this command line, and ``batch_apply`` is
-    a DESTRUCTIVE op. It may only FILL a manifest that named no target of its
-    own; a manifest that DID name one keeps that choice, including when #227
-    drops an instance-id placeholder for single-open resolution (#676 item 11).
-
-    A BLANK value is not a selector at all and can fill nothing. This asked
-    that with plain truthiness, which is true of ``"   "``: the resolver read
-    a whitespace ambient value as the absence of a selector and kept it out
-    of the request envelope, while this fill read the same value as a
-    selector and wrote it into the manifest -- so it reached the bridge in
-    the PAYLOAD of a destructive op, the one place the reference promises a
-    blank value never goes. One shared predicate handles blankness; the
-    caller must also decide once before it changes the manifest.
-    """
-    cli_target = getattr(args, "target", None)
-    if cli_target is None or blank_selector(cli_target):
-        return None
-    if getattr(args, "_sticky_target", False) and manifest.get("target"):
-        return None
-    return cli_target
-
-
-@command("batch", "apply", help="Apply a JSON manifest", fmt="json", target=True,
-         args=[
-             preview_arg("Apply the whole batch, capture diffs, then revert without committing"),
-             *mutation_output_args(),
-             arg("manifest", type=Path,
-                 help=(
-                     "JSON manifest source: a file path, or \"-\" to read from stdin. "
-                     "A quoted heredoc on stdin is the recommended form -- the quoted "
-                     "delimiter makes the whole payload literal, so comments with quotes, "
-                     "apostrophes, $, or parens need no escaping:\n"
-                     "  bn batch apply - <<'BN_EOF'\n"
-                     "  {\"ops\": [{\"op\": \"set_comment\", \"address\": \"0x1000\", "
-                     "\"comment\": \"len isn't checked\"}]}\n"
-                     "  BN_EOF\n"
-                     "Manifest shape: {\"target\": <selector>, \"ops\": [<op>, ...]}. "
-                     "Each op is an object with an \"op\" kind plus its fields, e.g. "
-                     "{\"op\": \"rename_symbol\", \"identifier\": \"sub_1000\", \"new_name\": \"parse\"} "
-                     "or {\"op\": \"set_comment\", \"address\": \"0x1000\", \"comment\": \"...\"}. "
-                     "Kinds: rename_symbol, set_comment, delete_comment, set_prototype, "
-                     "local_rename, local_retype, data_retype, struct_field_set, "
-                     "struct_field_rename, struct_field_delete, types_declare, function_create, "
-                     "function_delete, tag_add, tag_remove, tag_type_create, tag_type_remove. "
-                     "function_delete requires address and must be the only op: it has no "
-                     "clean undo, and --preview refuses before writing. Other batches "
-                     "retain their rollback-on-failure contract. "
-                     "Required fields: the bn skill's reference/mutating.md, "
-                     "'Batch op kinds and required fields'. A missing required field is "
-                     "reported as status 'invalid_request' naming the field.\n"
-                     "Ceilings: a manifest over 5000 ops, or whose serialized request exceeds "
-                     "the bridge's hard 32 MiB wire limit, is refused before anything is "
-                     "sent. A large batch holds the write lock for the whole run and reverts "
-                     "as ONE unit. BN_BATCH_APPLY_MAX_OPS=<n> raises the op limit (0 disables); "
-                     "BN_BATCH_APPLY_MAX_BYTES=<n> may set a LOWER byte limit (0 restores the "
-                     "hard limit). File and FIFO input also has a 64 MiB source-file cap."
-                 )),
-         ])
-def _batch_apply(args: argparse.Namespace) -> int:
-    # "-" reads the manifest from stdin (standard CLI convention), enabling the
-    # quoted-heredoc form that needs no escaping for free-text comments (#104). A
-    # literal file named "-" can still be passed as "./-".
-    from_stdin = str(args.manifest) == "-"
-    if from_stdin:
-        source = "<stdin>"
-        try:
-            raw = sys.stdin.read()
-        except OSError as exc:
-            raise BridgeError(f"Could not read manifest from stdin: {exc}") from None
-        if not raw.strip():
-            raise BridgeError(
-                'No manifest on stdin. Pipe a JSON object {"target": <selector>, '
-                '"ops": [<op>, ...]}, e.g. via a quoted heredoc: '
-                "bn batch apply - <<'BN_EOF' ... BN_EOF"
-            )
-    else:
-        source = f"file {args.manifest}"
-        # #864: same shared reader as the other --file shapes; a FIFO manifest
-        # blocked here forever with no envelope.
-        raw = read_text_input(args.manifest, what="Manifest file")
-    # #864: and the same shared decoder, so a body the parser cannot take --
-    # malformed, nested past its stack, or too large to build -- is refused
-    # here rather than escaping as a traceback the way a `RecursionError` did.
-    manifest = decode_json_input(raw, refusal=f"Invalid JSON in manifest ({source})")
-    # The manifest must be a JSON object {"target": <sel>, "ops": [...]}. A bare
-    # array (an easy mistake) would otherwise crash client-side in _call's
-    # dict(params) -- and `manifest["preview"]` below assumes a dict. Validate
-    # shape here and raise a clean BridgeError (#48).
-    if not isinstance(manifest, dict):
-        raise BridgeError(
-            f"Manifest ({source}) must be a JSON object "
-            f'{{"target": <selector>, "ops": [<op>, ...]}}, got a '
-            f"{type(manifest).__name__}. (A bare list of ops should be wrapped as "
-            f'{{"ops": [...]}}.)'
-        )
-    # #227: a fan-out agent can put its -i/--instance id in the manifest
-    # "target". That id names the bridge, not a binary, so drop the placeholder
-    # and let the bridge resolve its single open target. Decide which CLI
-    # selector may apply BEFORE dropping it: reasking afterwards would let an
-    # ambient BN_TARGET/pin fill the new vacancy and redirect the whole batch.
-    manifest_named_target = bool(manifest.get("target"))
-    cli_target = _batch_target_from_cli(args, manifest)
-    inst = getattr(args, "instance", None)
-    if inst and manifest.get("target") == inst:
-        manifest.pop("target", None)
-    with _mutation_preflight(args):
-        if not isinstance(manifest.get("ops"), list):
-            raise BridgeError(
-                f'Manifest ({source}) must have an "ops" array (the list of '
-                f"operations to apply)."
-            )
-        # #769: the op ceiling is checked here before the request. The byte
-        # ceiling is checked on the actual serialized envelope in transport,
-        # after instance/target resolution but before a socket send. A local
-        # estimate cannot account exactly for the selected bridge identity.
-        max_ops = batch_apply_max_ops()
-        op_count = len(manifest["ops"])
-        if max_ops is not None and op_count > max_ops:
-            raise BridgeError(
-                f"Manifest ({source}) has {op_count} operations, over the "
-                f"{max_ops} limit. A batch this size holds the write lock for "
-                f"the whole run and reverts as ONE unit, so a single failure "
-                f"discards every sibling. Split it, or raise/disable the "
-                f"ceiling with {MAX_OPS_ENV}=<n> (0 disables)."
-            )
-    # #690 r4: an explicit-but-empty manifest target (an unset shell variable
-    # templated into the file) is an error -- it must not ride the focused-tab
-    # convenience bridge-side, and a sticky pin must not silently paper over it.
-    manifest_target = manifest.get("target")
-    if blank_selector(manifest_target):
-        raise BridgeError(
-            f'Manifest ({source}) target is empty: set a selector from '
-            '`bn target list`, or drop the "target" key to use the single '
-            "open target"
-        )
-    # Accept -t/--target like every other target-required mutate command (#308).
-    # An EXPLICIT CLI -t WINS over a manifest "target" (#366): it is the explicit
-    # per-invocation selector, so a fan-out agent that copies the documented
-    # {"target":"active"} example but passes a correct -t isn't sabotaged by the
-    # in-payload value ("active" doesn't resolve under multi-target headless).
-    # An AMBIENT one -- the sticky pin or an exported BN_TARGET, both filled and
-    # marked by `_apply_sticky_defaults` -- is NOT that: nobody named it on this
-    # command line, and `batch_apply` is a DESTRUCTIVE op. Letting it through
-    # dispatched the whole manifest at the ambient selector and discarded the
-    # target the file itself named, which is the same hazard a bare destructive
-    # `close` refuses (#676 item 11). An ambient value may only FILL a manifest
-    # that named none; without any CLI target the manifest "target" is honored
-    # as before.
-    if cli_target:
-        manifest["target"] = cli_target
-    elif getattr(args, "_sticky_target", False) and manifest_named_target:
-        # The ambient value was demoted. Drop it from the ENVELOPE too, so the
-        # request names ONE selector: the bridge resolves `batch_apply` from
-        # the manifest's own target, or from its sole open target if #227
-        # removed an instance-id placeholder. A second, different selector
-        # riding beside it is a claim this invocation no longer makes.
-        #
-        # A BROKEN ambient default (an empty export or pin) lands here too,
-        # and needs nothing extra: it is not a selector, so `_resolve_target`
-        # treats it as the absence of one, and `batch_apply` requires no
-        # target of its own -- the manifest named it. Clearing the marker
-        # here as well used to be what kept the empty-selector refusal off
-        # this command; it no longer is, because the refusal is now asked at
-        # the resolution, and this invocation performs none (#676 item 11).
-        args.target = None
-    if args.preview:
-        manifest["preview"] = True
-    # preview is already set on the manifest above, so it is not passed through
-    # _mutate's preview= injection here.
-    return _mutate(
-        args,
-        "batch_apply",
-        manifest,
-        require_target=False,
-        stem="batch-apply",
     )

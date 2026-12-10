@@ -101,32 +101,19 @@ def test_symbol_rename_control_name_refused_before_resolution(monkeypatch, contr
 
 
 @pytest.mark.parametrize("bad_name", ["", "   ", None, "bad\nname", "bad\0name", "bad\x7fname", "bad\x9fname"])
-@pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("preview", [False, True])
-def test_symbol_rename_invalid_name_refuses_raw_and_batch_before_writes(
-    monkeypatch, bad_name, batch, preview,
-):
+def test_symbol_rename_invalid_name_refuses_before_writes(monkeypatch, bad_name, preview):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     fn = _FakeFunction(0x401000, "parse_record")
     bv = _FakeMutationBV(functions=[fn])
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
     rename = {"op": "rename_symbol", "identifier": hex(fn.start), "new_name": bad_name}
-    # A valid earlier sibling must not apply even temporarily.
-    params = {"ops": [
-        {"op": "set_comment", "function": hex(fn.start), "comment": "must not land"},
-        rename,
-    ]} if batch else rename
     with pytest.raises(bridge.OperationFailure) as exc:
-        instance._dispatch_on_main(
-            "batch_apply" if batch else "rename_symbol", {**params, "preview": preview}, "fixture",
-        )
+        instance._dispatch_on_main("rename_symbol", {**rename, "preview": preview}, "fixture")
     assert exc.value.status == "invalid_request"
     assert exc.value.requested["new_name"] == bad_name
-    if batch:
-        assert "operation 1 " in exc.value.message
     assert fn.name == "parse_record"
-    assert fn.comment == ""
     assert bv.events == []  # No transaction, analysis, commit, or revert.
 
 
@@ -1185,8 +1172,6 @@ def test_proto_set_nested_template_parse_failure_is_invalid_request_1013(
     assert str(fn.type) == "int32_t()"
 
 
-
-
 def test_named_type_fallback_exception_preserves_original_parse_error_1013(monkeypatch):
     """An optional resolver failure cannot escape as an internal SyntaxError."""
     bridge = _load_bridge(monkeypatch)
@@ -1528,10 +1513,11 @@ def test_find_function_not_found_without_close_match(monkeypatch):
 
 
 def test_parse_address_reports_friendly_error_for_garbage(monkeypatch):
-    bridge = _load_bridge(monkeypatch)
+    _load_bridge(monkeypatch)
+    from bn_agent_bridge import _shared
 
     with pytest.raises(ValueError) as exc_info:
-        bridge._parse_address("not_an_address")
+        _shared._parse_address("not_an_address")
 
     message = str(exc_info.value)
     assert "not a valid address" in message
@@ -1573,10 +1559,8 @@ def test_bridge_ops_reject_out_of_range_count_params(monkeypatch):
     instance = bridge.BinaryNinjaBridge()
     # validation happens before _resolve_view, so no fake view is needed
     with pytest.raises(bridge.OperationFailure) as e:
-        instance._message_lens("active", "x", limit=0)
-    assert e.value.status == "invalid_request"
-    with pytest.raises(bridge.OperationFailure):
         instance._list_functions("active", limit=-1)
+    assert e.value.status == "invalid_request"
     with pytest.raises(bridge.OperationFailure):
         instance._search_functions("active", "q", limit=-5)
     with pytest.raises(bridge.OperationFailure):
@@ -2108,16 +2092,6 @@ def test_dropping_noreturn_is_verified_by_can_return_966(monkeypatch):
     assert unchanged["status"] == "verified", unchanged
 
 
-def test_batch_apply_binder_rejects_nonboolean_preview(monkeypatch):
-    """A raw/manifest client sending {"preview": "false"} must be rejected, not
-    silently coerced to truthy preview mode (#128)."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    with pytest.raises(bridge.OperationFailure) as exc:
-        bridge._bind_batch_apply(instance, {"preview": "false", "ops": []}, None)
-    assert exc.value.status == "invalid_request"
-
-
 def test_mutation_binders_reject_nonboolean_preview(monkeypatch):
     """Every single-mutation binder validates its `preview` flag as a real JSON
     boolean before dispatching to _mutation (#128)."""
@@ -2267,33 +2241,6 @@ def test_struct_field_set_accepts_normal_offset(monkeypatch):
 # ---------------------------------------------------------------------------
 # batch_apply: missing target must stay None, not become "None"
 # ---------------------------------------------------------------------------
-
-
-def test_batch_apply_passes_none_target_through(monkeypatch):
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    captured: dict = {}
-
-    def fake_mutation(selector, preview, operations):
-        captured["selector"] = selector
-        captured["preview"] = preview
-        captured["operations"] = operations
-        return {"success": True}
-
-    monkeypatch.setattr(instance, "_mutation", fake_mutation)
-
-    instance._dispatch_on_main("batch_apply", {"ops": [{"op": "rename_symbol"}]}, None)
-    # Both manifest target and request target are absent -> the single-open-
-    # target default must still apply, so the selector stays None (not "None").
-    assert captured["selector"] is None
-
-    instance._dispatch_on_main("batch_apply", {"ops": []}, "alpha.bndb")
-    assert captured["selector"] == "alpha.bndb"
-
-    instance._dispatch_on_main(
-        "batch_apply", {"ops": [], "target": "beta.bndb"}, "alpha.bndb"
-    )
-    assert captured["selector"] == "beta.bndb"
 
 
 # ---------------------------------------------------------------------------
@@ -2826,7 +2773,6 @@ def test_struct_field_set_retype_under_own_name_succeeds_with_fresh_member_objec
     assert "0x8" in str(exc.value)
 
 
-
 def test_types_declare_rejects_bitfield(monkeypatch):
     # #322: BN's parser silently drops `:N` bit widths and lays each bitfield out
     # as a full-width integer at the byte offset of its bit position -> overlapping,
@@ -3177,8 +3123,6 @@ def test_op_struct_field_set_through_typedef_alias_commits_to_tag(monkeypatch):
     assert res["struct_name"] == "InnerRec"          # reported as the tag
     assert builder.added and builder.added[0][0] == "added"
     assert ("InnerRec", builder) in bv.defined       # committed to the tag
-
-
 
 
 def test_prototype_matches_ignoring_param_names(monkeypatch):
@@ -3564,126 +3508,6 @@ def test_mutation_not_dirty_on_pure_noop(monkeypatch):
 # ===========================================================================
 
 
-class _GoRenameFn:
-    def __init__(self, name):
-        self.name = name
-
-
-class _GoRenameRollbackFailsBV:
-    """A single function whose rename applies cleanly but whose rollback
-    lookup (the SECOND get_function_at call for that address) reports the
-    function missing, so _rollback_go_renames returns False."""
-
-    def __init__(self, fn):
-        self._fn = fn
-        self._calls = 0
-
-    def get_function_at(self, addr):
-        self._calls += 1
-        if self._calls > 1:
-            return None
-        return self._fn
-
-
-def test_go_rename_marks_dirty_when_preview_rollback_fails(monkeypatch):
-    """A preview go_rename applies a rename, then its rollback FAILS -- the
-    view is left with a live, uncommitted rename. That must mark the view
-    dirty so `bn close` warns, even though committed/verified_count gate is
-    False on a preview (#656)."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    fn = _GoRenameFn("sub_401000")
-    bv = _GoRenameRollbackFailsBV(fn)
-    marked: list[object] = []
-    monkeypatch.setattr(instance.targets, "mark_dirty", lambda b: marked.append(b))
-
-    candidate = {"address": 0x401000, "before_name": "sub_401000", "new_name": "main.foo"}
-    result = instance._apply_go_renames_chunked(
-        bv, [candidate], preview=True, skipped_user_named=0, defined_count=1
-    )
-
-    assert result["rolled_back"] is False
-    assert fn.name == "main.foo"  # the rename really is still live
-    assert marked == [bv]
-
-
-def test_go_rename_not_dirty_when_preview_rollback_succeeds(monkeypatch):
-    """The negative control: a clean preview rollback must NOT mark dirty."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    fn = _GoRenameFn("sub_401000")
-
-    class _CleanRollbackBV:
-        def get_function_at(self, addr):
-            return fn
-
-    bv = _CleanRollbackBV()
-    marked: list[object] = []
-    monkeypatch.setattr(instance.targets, "mark_dirty", lambda b: marked.append(b))
-
-    candidate = {"address": 0x401000, "before_name": "sub_401000", "new_name": "main.foo"}
-    result = instance._apply_go_renames_chunked(
-        bv, [candidate], preview=True, skipped_user_named=0, defined_count=1
-    )
-
-    assert result["rolled_back"] is True
-    assert fn.name == "sub_401000"  # reverted
-    assert marked == []
-
-
-class _GoRenameCancelledRollbackFailsBV:
-    """The function is already gone by the time the cancellation path's own
-    rollback looks it up, so _rollback_go_renames reports failure on its
-    very first (and only, for this call) get_function_at lookup -- unlike
-    _GoRenameRollbackFailsBV, which only fails from the SECOND call onward
-    and so rolls back cleanly when invoked directly (not preceded by an
-    apply-loop lookup)."""
-
-    def get_function_at(self, addr):
-        return None
-
-
-def test_go_rename_cancelled_marks_dirty_when_rollback_fails(monkeypatch):
-    """A cancelled go_rename whose rollback FAILS must mark the view dirty
-    before raising -- otherwise `bn close` sees unsaved=false over live,
-    un-rolled-back renames (#656, the cancellation path)."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    bv = _GoRenameCancelledRollbackFailsBV()
-    marked: list[object] = []
-    monkeypatch.setattr(instance.targets, "mark_dirty", lambda b: marked.append(b))
-
-    applied = [{"address": 0x401000, "before_name": "sub_401000", "new_name": "main.foo"}]
-
-    with pytest.raises(RuntimeError, match="rollback failed"):
-        instance._go_rename_cancelled(bv, applied)
-
-    assert marked == [bv]
-
-
-def test_go_rename_cancelled_not_dirty_when_rollback_succeeds(monkeypatch):
-    """Negative control: a cancelled go_rename whose rollback SUCCEEDS must
-    not mark dirty."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    fn = _GoRenameFn("sub_401000")
-
-    class _CleanRollbackBV:
-        def get_function_at(self, addr):
-            return fn
-
-    bv = _CleanRollbackBV()
-    marked: list[object] = []
-    monkeypatch.setattr(instance.targets, "mark_dirty", lambda b: marked.append(b))
-
-    applied = [{"address": 0x401000, "before_name": "sub_401000", "new_name": "main.foo"}]
-
-    with pytest.raises(RuntimeError) as exc_info:
-        instance._go_rename_cancelled(bv, applied)
-    assert "rollback failed" not in str(exc_info.value)
-    assert marked == []
-
-
 def test_mutation_dirty_on_prototype_user_type_residue(monkeypatch):
     """An unclearable has_user_type override left behind must mark the view dirty
     so `bn close` warns, even though the prototype VALUE round-tripped (#630)."""
@@ -3896,8 +3720,7 @@ def _tagged_bv(monkeypatch):
     fn = _FakeFunction(0x401000, "handle_request")
     fn.basic_blocks = [_FakeBasicBlock(0x401000, 0x401100)]
     bv = _FakeMutationBV(functions=[fn])
-    fn.view = bv  # _FakeFunction.add_tag resolves the tag type through the view
-    bv.create_tag_type("Bug", "🐞")
+    fn.view = bv
     return bridge, instance, me, fn, bv
 
 
@@ -3922,36 +3745,6 @@ def test_verify_function_doc_delete_comment_survives_rename(monkeypatch):
     assert verified["status"] == "verified"
 
 
-def test_verify_function_tag_add_survives_rename(monkeypatch):
-    bridge, instance, me, fn, bv = _tagged_bv(monkeypatch)
-    result = me._op_tag_add(instance.ctx, bv, {"op": "tag_add", "function": "handle_request", "type": "Bug"})
-    assert result["scope"] == "function"
-    fn.name = fn.raw_name = "renamed"
-    verified = me._verify_tag_add(instance.ctx, bv, result)
-    assert verified["status"] == "verified"
-
-
-def test_verify_address_tag_add_survives_rename(monkeypatch):
-    bridge, instance, me, fn, bv = _tagged_bv(monkeypatch)
-    result = me._op_tag_add(instance.ctx, bv, {"op": "tag_add", "address": "0x401010", "type": "Bug"})
-    assert result["scope"] == "address"
-    fn.name = fn.raw_name = "renamed"
-    verified = me._verify_tag_add(instance.ctx, bv, result)
-    assert verified["status"] == "verified"
-
-
-def test_verify_function_tag_remove_records_address_and_survives_rename(monkeypatch):
-    bridge, instance, me, fn, bv = _tagged_bv(monkeypatch)
-    add = me._op_tag_add(instance.ctx, bv, {"op": "tag_add", "function": "handle_request", "type": "Bug"})
-    tag_id = add["tag_id"]
-    result = me._op_tag_remove(instance.ctx, bv, {"op": "tag_remove", "tag_id": tag_id})
-    # function-scope remove targets now carry the stable start address.
-    assert any(t["scope"] == "function" and t.get("address") == "0x401000" for t in result["targets"])
-    fn.name = fn.raw_name = "renamed"
-    verified = me._verify_tag_remove(instance.ctx, bv, result)
-    assert verified["status"] == "verified"
-
-
 def test_verify_function_doc_comment_missing_fn_raises_verification_failed(monkeypatch):
     """A missing function at the stored address is an honest verification_failed,
     not a crash (#621)."""
@@ -3970,48 +3763,6 @@ def test_verify_function_doc_comment_missing_fn_raises_verification_failed(monke
 # #630 -- tag verification must check the EXACT target function/address, not
 # just "any function containing the address" / a name fallback.
 # ===========================================================================
-
-def test_address_tag_add_records_function_start(monkeypatch):
-    """An address-scope tag add records the EXACT function it landed on (stable
-    start address) so verification can check that function, not any containing
-    one (#630)."""
-    bridge, instance, me, fn, bv = _tagged_bv(monkeypatch)
-    result = me._op_tag_add(instance.ctx, bv, {"op": "tag_add", "address": "0x401010", "type": "Bug"})
-    assert result["scope"] == "address"
-    assert result["function_start"] == "0x401000"
-
-
-def test_verify_address_tag_add_checks_exact_function_not_any_containing(monkeypatch):
-    """A matching tag on a DIFFERENT function that also contains the address must
-    NOT satisfy verification: the tag was added to a specific function (#630)."""
-    bridge, instance, me, fn, bv = _tagged_bv(monkeypatch)
-    # A second function that also contains 0x401010 but is NOT where the tag went.
-    other = _FakeFunction(0x401008, "sibling")
-    other.basic_blocks = [_FakeBasicBlock(0x401008, 0x401100)]
-    other.view = bv
-    bv.functions.append(other)
-
-    result = me._op_tag_add(instance.ctx, bv, {"op": "tag_add", "address": "0x401010", "type": "Bug"})
-    assert result["function_start"] == "0x401000"
-    # Put a matching tag on the OTHER function and remove it from the real target.
-    other.add_tag("Bug", "", 0x401010)
-    fn._address_tags[0x401010] = []
-    with pytest.raises(bridge.OperationFailure) as exc:
-        me._verify_tag_add(instance.ctx, bv, result)
-    assert exc.value.status == "verification_failed"
-
-
-def test_verify_function_tag_remove_treats_missing_function_as_removed(monkeypatch):
-    """A function-scope tag remove whose recorded start address no longer
-    resolves to a function verifies as removed (its tags are gone with it) --
-    it must NOT fall back to a name lookup, which would raise 'function not
-    found' (or match a DIFFERENT function) instead of cleanly verifying (#630)."""
-    bridge, instance, me, fn, bv = _tagged_bv(monkeypatch)
-    add = me._op_tag_add(instance.ctx, bv, {"op": "tag_add", "function": "handle_request", "type": "Bug"})
-    result = me._op_tag_remove(instance.ctx, bv, {"op": "tag_remove", "tag_id": add["tag_id"]})
-    bv.functions.clear()  # the function was deleted after the removal
-    verified = me._verify_tag_remove(instance.ctx, bv, result)
-    assert verified["status"] == "verified"  # gone -> its function tag cannot remain
 
 
 # ===========================================================================
@@ -4685,7 +4436,6 @@ def test_prototype_parse_failures_get_the_hint_for_their_cause_999(monkeypatch, 
         assert "declare it first" not in exc.value.message
 
 
-
 # ---------------------------------------------------------------------------
 # #802: the OTHER half of the preview-proto revert -- a function that ALREADY
 # carries a genuine USER prototype, so _register_prototype_restore takes the
@@ -4913,34 +4663,6 @@ def test_preview_never_pins_auto_prototypes_across_resolution_changes(
 # It does not predict a rename's target or excuse an unresolved prototype. Both
 # preflight-safe and deferred targets ultimately use BN's real function lookup.
 # ---------------------------------------------------------------------------
-
-def test_batch_changes_symbol_resolution_whitelist(monkeypatch):
-    """The whitelist predicate: rename_symbol (function OR data), function_create,
-    and any unknown/future op could move name-or-address resolution; comments,
-    tags, local-var edits, struct-field edits, type declarations and set_prototype
-    itself provably cannot. A missing/unknown op defaults to the unsafe side."""
-    bridge = _load_bridge(monkeypatch)
-    me = bridge.mutation_engine
-
-    # Resolution-affecting (True):
-    assert me._batch_changes_symbol_resolution([{"op": "rename_symbol"}]) is True
-    assert me._batch_changes_symbol_resolution(
-        [{"op": "rename_symbol", "kind": "data"}]) is True
-    assert me._batch_changes_symbol_resolution([{"op": "function_create"}]) is True
-    assert me._batch_changes_symbol_resolution([{"op": "brand_new_op"}]) is True
-    assert me._batch_changes_symbol_resolution([{"op": "set_comment"},
-                                                {"op": "rename_symbol"}]) is True
-    assert me._batch_changes_symbol_resolution(["not-a-dict"]) is True
-
-    # These do not move function name/address resolution.
-    for safe in ("set_comment", "delete_comment", "set_prototype", "local_rename",
-                 "local_retype", "data_retype", "struct_field_set", "struct_field_rename",
-                 "struct_field_delete", "types_declare", "tag_add", "tag_remove",
-                 "tag_type_create", "tag_type_remove"):
-        assert me._batch_changes_symbol_resolution([{"op": safe}]) is False, safe
-    assert me._batch_changes_symbol_resolution(
-        [{"op": "set_prototype"}, {"op": "set_comment"}, {"op": "local_rename"}]
-    ) is False
 
 
 def test_unrevertible_preview_prototypes_uses_real_lookup_no_simulation(monkeypatch):
@@ -5605,14 +5327,13 @@ _DOC_FN_END = _DOC_FN_START + 0x100
 
 
 def _tag_comment_bv(*, comment: str = ""):
-    """One function plus one tag type, ready for a function-scoped
-    comment/tag preview through the real _mutation path."""
+    """One function, ready for a function-scoped comment preview through the
+    real _mutation path."""
     fn = _FakeFunction(_DOC_FN_START, "handle_request")
     fn.basic_blocks = [_FakeBasicBlock(_DOC_FN_START, _DOC_FN_END)]
     bv = _FakeMutationBV()
     bv.functions = [fn]
     fn.view = bv
-    bv.create_tag_type("Bug", "!")
     fn.comment = comment
     return bv, fn
 
@@ -5620,44 +5341,6 @@ def _tag_comment_bv(*, comment: str = ""):
 def _preview_mutation(monkeypatch, instance, bv, ops):
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
     return instance._mutation("active", True, ops)
-
-
-def _fn_tags(fn):
-    return [(t.type.name, t.data) for t in fn.get_function_tags()]
-
-
-def test_fake_undo_restores_function_doc_tags_and_tag_types_782():
-    """The journal must carry the doc comment, both function tag collections and
-    the view tag types, restoring the PRIOR values -- a comment and a tag the
-    transaction removed come back, and a tag type it removed does too."""
-    bv = _FakeMutationBV()
-    fn = _FakeFunction(_DOC_FN_START, "handle_request")
-    fn.view = bv
-    bv.functions = [fn]
-    bv.create_tag_type("Bug", "!")
-    addr = _DOC_FN_START + 4
-    fn.comment = "previous doc"
-    fn.add_tag("Bug", "existing function tag", None)
-    fn.add_tag("Bug", "existing address tag", addr, arch=bv.arch)
-    bv.add_tag(_DOC_FN_START + 8, "Bug", "existing data tag")
-    before = fn.tag_comment_snapshot()
-
-    state = bv.begin_undo_actions()
-    fn.comment = "replacement doc"
-    fn.remove_user_function_tag(fn.get_function_tags()[0])
-    fn.add_tag("Bug", "fresh function tag", None)
-    fn.remove_user_address_tag(addr, fn.get_tags_at(addr)[0], arch=bv.arch)
-    bv.remove_tag_type("Bug")
-    bv.create_tag_type("Scratch", "?")
-
-    bv.revert_undo_actions(state)
-
-    assert fn.comment == "previous doc"
-    assert _fn_tags(fn) == [("Bug", "existing function tag")]
-    assert [(t.type.name, t.data) for t in fn.get_tags_at(addr)] == [("Bug", "existing address tag")]
-    assert fn.tag_comment_snapshot() == before        # exact prior state, not just "not empty"
-    assert sorted(bv.tag_types) == ["Bug"]
-    assert [(hex(a), t.data) for a, t in bv.get_tags()] == [(hex(_DOC_FN_START + 8), "existing data tag")]
 
 
 def test_preview_function_doc_comment_revert_restores_previous_782(monkeypatch):
@@ -5689,75 +5372,6 @@ def test_preview_function_doc_comment_revert_restores_previous_782(monkeypatch):
         {"op": "delete_comment", "function": "handle_request"}])
     assert result["rolled_back"] is True
     assert fn.comment == "previous doc"
-
-
-def test_preview_tag_add_revert_restores_the_tag_list_782(monkeypatch):
-    """A --preview of `tag add --function` must leave the function's tag list as
-    it was: empty when the function carried no tag, and exactly the prior tag
-    when it carried one. Pre-fix the preview reported rolled_back:true with the
-    new tag still attached."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-
-    bv, fn = _tag_comment_bv()
-    result = _preview_mutation(monkeypatch, instance, bv, [
-        {"op": "tag_add", "function": "handle_request", "type": "Bug", "data": "look here"}])
-    assert result["preview"] is True and result["committed"] is False
-    assert result["rolled_back"] is True
-    assert result["results"][0]["status"] == "verified"
-    assert fn.get_function_tags() == []
-
-    bv, fn = _tag_comment_bv()
-    fn.add_tag("Bug", "pre-existing", None)
-    result = _preview_mutation(monkeypatch, instance, bv, [
-        {"op": "tag_add", "function": "handle_request", "type": "Bug", "data": "look here"}])
-    assert result["rolled_back"] is True
-    assert _fn_tags(fn) == [("Bug", "pre-existing")]
-
-
-def test_preview_tag_remove_revert_restores_the_removed_tag_782(monkeypatch):
-    """The other direction of the same journal: a --preview that REMOVES a tag
-    must put it back, not leave the function tagless."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-
-    bv, fn = _tag_comment_bv()
-    fn.add_tag("Bug", "doomed", None)
-    tag_id = str(fn.get_function_tags()[0].id)
-
-    result = _preview_mutation(monkeypatch, instance, bv, [
-        {"op": "tag_remove", "tag_id": tag_id}])
-    assert result["rolled_back"] is True
-    assert result["results"][0]["status"] == "verified"
-    assert _fn_tags(fn) == [("Bug", "doomed")]
-
-
-def test_preview_data_tag_and_tag_type_revert_restore_view_state_782(monkeypatch):
-    """The view-level half of the journal: a --preview of a data-scope tag add
-    drops the tag it added, and a tag-type create/remove preview leaves the type
-    set unchanged."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-
-    bv, _fn = _tag_comment_bv()
-    result = _preview_mutation(monkeypatch, instance, bv, [
-        {"op": "tag_add", "address": hex(_DOC_FN_START + 0x40), "type": "Bug",
-         "data": "view tag", "force_data": True}])
-    assert result["rolled_back"] is True
-    assert bv.get_tags() == []
-
-    bv, _fn = _tag_comment_bv()
-    result = _preview_mutation(monkeypatch, instance, bv, [
-        {"op": "tag_type_create", "name": "Scratch", "icon": "?"}])
-    assert result["rolled_back"] is True
-    assert sorted(bv.tag_types) == ["Bug"]
-
-    bv, _fn = _tag_comment_bv()
-    bv.create_tag_type("Scratch", "?")
-    result = _preview_mutation(monkeypatch, instance, bv, [
-        {"op": "tag_type_remove", "name": "Scratch"}])
-    assert result["rolled_back"] is True
-    assert sorted(bv.tag_types) == ["Bug", "Scratch"]
 
 
 # --- #675 item 15: a doomed batch must say what it never attempted ---------
@@ -5858,75 +5472,6 @@ def test_a_batch_that_reaches_every_op_grows_no_unattempted_rows_675():
     an empty remainder, which is the case every successful batch hits."""
     from bn_agent_bridge import mutation_engine as me
     assert me._unattempted_results(None, []) == []
-
-
-def _documented_per_op_statuses() -> set[str]:
-    """The status names `skills/bn/reference/mutating.md` enumerates.
-
-    Parsed from the file's own "Per-op statuses:" bullet list rather than
-    from a copy kept here, so the guard reads the list an agent reads.
-    """
-    import re
-    from pathlib import Path
-
-    doc = (Path(__file__).resolve().parents[1]
-           / "skills/bn/reference/mutating.md").read_text(encoding="utf-8")
-    _, _, tail = doc.partition("Per-op statuses:")
-    assert tail, "mutating.md no longer enumerates per-op statuses"
-    names: set[str] = set()
-    for line in tail.splitlines():
-        if not line.strip():
-            continue
-        match = re.match(r"- `([a-z_]+)` +\u2014", line)
-        if not match:
-            break          # the list ends at the first non-bullet line
-        names.add(match[1])
-    return names
-
-
-def test_every_status_a_doomed_batch_emits_is_in_the_reference_status_list_675(
-        monkeypatch):
-    """The reference's per-op status list is a CLOSED enumeration an agent
-    reads to decide what a row means, so a status the bridge emits and the
-    list omits reads as an unknown failure mode.
-
-    Round 1 major: `not_attempted` shipped on every failed batch and was never
-    added there. The population is taken from a real `_mutation` response
-    rather than from a hand-listed set, so the guard cannot drift from what
-    the engine actually emits -- and one batch with a MIDDLE op failing is
-    enough to produce all three of the doomed-batch statuses at once: the op
-    that already applied (re-stamped), the op that failed, and the ops never
-    reached.
-    """
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    bv = _FakeMutationBV()
-
-    def apply(bv_, op, restores=None, **kwargs):
-        if op.get("op") == "boom":
-            raise bridge.OperationFailure("unsupported", "Symbol not found: GONE",
-                                          requested={})
-        return {"op": op.get("op"), "status": "applied", "requested": {}}
-
-    _mutation_with_stubs(monkeypatch, bridge, instance, bv, apply=apply)
-    monkeypatch.setattr(bridge.mutation_engine, "_revert_undo_safely",
-                        lambda ctx, bv_, state: True)
-    monkeypatch.setattr(bridge.mutation_engine, "_run_local_restores",
-                        lambda ctx, bv_, restores: True)
-
-    result = instance._mutation("active", False, [
-        {"op": "set_comment", "address": "0x1000", "comment": "a"},
-        {"op": "boom"},
-        {"op": "set_comment", "address": "0x2000", "comment": "b"},
-    ])
-    emitted = {row["status"] for row in result["results"]}
-    # The premise: this really is the doomed-batch shape, not one status.
-    assert len(emitted) == 3, emitted
-
-    documented = _documented_per_op_statuses()
-    assert emitted <= documented, (
-        "mutating.md's per-op status list omits statuses the bridge emits: "
-        f"{sorted(emitted - documented)}")
 
 
 # --- #675 item 14 / M-03: a create inside an existing function ------------
@@ -6975,41 +6520,6 @@ def test_committed_batch_with_a_real_change_still_dirties_the_view_772(monkeypat
     assert marked, "a committed batch that really changed state must dirty the view"
 
 
-def test_idempotent_tag_add_reports_noop_and_does_not_duplicate_779(monkeypatch):
-    # #779: BN's add_tag does not dedupe -- `_find_new_tag` exists precisely
-    # because every call mints a fresh Tag id -- so running the same add twice
-    # genuinely produced two identical tags and reported `verified` both times.
-    # The second add must now write nothing and report `noop`.
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    bv, fn = _tag_comment_bv()
-
-    op = {"op": "tag_add", "function": "handle_request", "type": "Bug", "data": "look here"}
-    first = _commit_mutation(monkeypatch, instance, bv, [dict(op)])
-    assert first["results"][0]["status"] == "verified", first["results"][0]
-    assert _fn_tags(fn) == [("Bug", "look here")]
-
-    second = _commit_mutation(monkeypatch, instance, bv, [dict(op)])
-    assert second["results"][0]["status"] == "noop", second["results"][0]
-    # THE defect: the tag list must not have grown.
-    assert _fn_tags(fn) == [("Bug", "look here")]
-
-
-def test_tag_add_with_different_data_is_still_a_real_add_779(monkeypatch):
-    # The must-not-fire twin: only an exact (type, data) match is a noop. A
-    # second tag of the same TYPE carrying different data is a genuine add, or
-    # the dedupe would swallow real annotations.
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    bv, fn = _tag_comment_bv()
-    fn.add_tag("Bug", "pre-existing", None)
-
-    result = _commit_mutation(monkeypatch, instance, bv, [
-        {"op": "tag_add", "function": "handle_request", "type": "Bug", "data": "look here"}])
-    assert result["results"][0]["status"] == "verified", result["results"][0]
-    assert sorted(_fn_tags(fn)) == [("Bug", "look here"), ("Bug", "pre-existing")]
-
-
 def test_set_comment_refuses_an_unmapped_address_781(monkeypatch):
     # #781: an unmapped address used to be accepted here -- the comment was
     # written into nowhere and then reported `verified` against its own
@@ -7124,192 +6634,6 @@ def test_batch_revert_gate_reads_the_shared_failure_status_set_777():
         assert me._has_failed_results(None, [{"status": status}]) is True, status
     for status in ("verified", "noop", "reverted"):
         assert me._has_failed_results(None, [{"status": status}]) is False, status
-
-
-def test_class_apply_types_plan_builds_the_typing_batch(monkeypatch):
-    """#993 item 3: the plan declares the instance struct around BN's own
-    VTable type (padded to a recovered size), retypes `this` only where a
-    method has one, lists every method it skipped with why, and on an existing
-    struct retypes offset 0 under that member's own name."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    me = bridge.mutation_engine
-    method = _FakeFunction(0x401200, "demo::Widget::run")
-    method.parameter_vars = [types.SimpleNamespace(name="this")]
-    factory = _FakeFunction(0x401260, "demo::Widget::make")
-    bv = _FakeBV(functions=[method, factory], arch=_FakeArch(address_size=8))
-    card = {"name": "demo::Widget", "vtable": {"address": "0x404000"},
-            "size": {"value": "0x20", "source": "operator_new"}, "size_source": "operator_new",
-            "methods": [
-                {"address": "0x401200", "demangled": "demo::Widget::run", "thunk": {"is_candidate": False}},
-                {"address": "0x401260", "demangled": "demo::Widget::make", "thunk": {"is_candidate": False}},
-                {"address": "0x4012a0", "demangled": "demo::Widget::stub", "thunk": {"is_candidate": True}},
-            ]}
-    slots = []
-    monkeypatch.setattr(bridge.read_class, "_class_show", lambda ctx, selector, name: dict(card))
-    monkeypatch.setattr(bridge.read_class, "_bn_vtable_type_name",
-                        lambda view, start: slots.append(start) or "demo::Base::demo::Widget::VTable")
-    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-
-    operations, plan = me._class_apply_types_plan(instance.ctx, None, "Widget")
-    assert slots == [0x404010]                  # past offset-to-top and typeinfo
-    assert operations == [
-        {"op": "types_declare", "declaration":
-            "struct `demo::Widget` { struct `demo::Base::demo::Widget::VTable`* vtable; uint8_t _unk8[0x18]; };"},
-        {"op": "local_retype", "function": "0x401200", "variable": "this",
-         "new_type": "struct `demo::Widget`*"},
-    ]
-    assert plan["instance_struct"] == "declared" and plan["size"] == "0x20"
-    assert [m["name"] for m in plan["retyped_methods"]] == ["demo::Widget::run"]
-    # #1049 review round 3: each skipped row names the read to make first.
-    assert plan["skipped_methods"] == [
-        {"address": "0x401260", "name": "demo::Widget::make", "reason": "no parameter named `this`",
-         "check": "bn proto get 0x401260"},
-        {"address": "0x4012a0", "name": "demo::Widget::stub", "reason": "thunk",
-         "check": "bn proto get 0x4012a0"}]
-
-    vt_name = "demo::Base::demo::Widget::VTable"
-
-    def member(offset, name, decl, width, type_class, target=None):
-        type_obj = _FakeType(decl, width=width, type_class=type_class)
-        type_obj.target = target
-        return types.SimpleNamespace(offset=offset, name=name, type=type_obj)
-
-    def struct_with(*members):
-        bv.types["demo::Widget"] = _FakeType("struct demo::Widget", width=0x20, members=list(members))
-
-    vt_ref = _FakeType(f"struct {vt_name}", type_class="NamedTypeReferenceClass")
-    vt_ref.name = vt_name
-
-    # A pointer-width pointer at 0x0 is retyped under its own name.
-    struct_with(member(0, "vptr", "void*", 8, "PointerTypeClass"))
-    operations, plan = me._class_apply_types_plan(instance.ctx, None, "Widget")
-    assert operations[0] == {"op": "struct_field_set", "struct_name": "demo::Widget", "offset": "0x0",
-                             "field_name": "vptr", "field_type": f"struct `{vt_name}`*",
-                             "overwrite_existing": True}
-    assert plan["instance_struct"] == "vptr_retyped"
-    assert plan["vptr_member_before"] == {"field_name": "vptr", "field_type": "void*"}
-
-    # #993 review: layout the 8-byte vptr would destroy is refused, not
-    # overwritten -- an embedded base, a padding array, two narrow fields.
-    for layout in ([member(0, "base", "struct demo::Base", 0x18, "StructureTypeClass")],
-                   [member(0, "_unk0", "uint8_t[0x20]", 0x20, "ArrayTypeClass")],
-                   [member(0, "a", "int32_t", 4, "IntegerTypeClass"),
-                    member(4, "b", "int32_t", 4, "IntegerTypeClass")]):
-        struct_with(*layout)
-        with pytest.raises(bridge.OperationFailure) as excinfo:
-            me._class_apply_types_plan(instance.ctx, None, "Widget")
-        assert "would replace it" in excinfo.value.message, layout
-
-    # Only EXACTLY a pointer to the VTable is already typed; a pointer to a
-    # pointer to it is retyped, not mistaken for done.
-    struct_with(member(0, "table", f"struct {vt_name}*", 8, "PointerTypeClass", target=vt_ref))
-    operations, plan = me._class_apply_types_plan(instance.ctx, None, "Widget")
-    assert plan["instance_struct"] == "unchanged"
-    assert [op["op"] for op in operations] == ["local_retype"]
-    inner = _FakeType(f"struct {vt_name}*", width=8, type_class="PointerTypeClass")
-    inner.target = vt_ref
-    struct_with(member(0, "table", f"struct {vt_name}**", 8, "PointerTypeClass", target=inner))
-    operations, plan = me._class_apply_types_plan(instance.ctx, None, "Widget")
-    assert plan["instance_struct"] == "vptr_retyped"
-
-    # #993 review round 2: a pointer-width TYPEDEF at 0x0 is retyped like the
-    # pointer it names, and a union instance is refused as not a struct.
-    bv.types["opaque_ptr"] = _FakeType("void*", width=8, type_class="PointerTypeClass")
-    opaque = _FakeType("opaque_ptr", width=8, type_class="NamedTypeReferenceClass")
-    opaque.name = "opaque_ptr"
-    struct_with(types.SimpleNamespace(offset=0, name="vptr", type=opaque))
-    operations, plan = me._class_apply_types_plan(instance.ctx, None, "Widget")
-    assert plan["instance_struct"] == "vptr_retyped", plan
-    union = _FakeType("union demo::Widget", width=8, members=[member(0, "p", "void*", 8, "PointerTypeClass")])
-    union.type = "UnionStructureType"
-    bv.types["demo::Widget"] = union
-    with pytest.raises(bridge.OperationFailure) as excinfo:
-        me._class_apply_types_plan(instance.ctx, None, "Widget")
-    assert "not a struct" in excinfo.value.message
-
-    # A stripped card whose slot target BN gave no function: nothing is left to
-    # write once the struct is typed -- an empty plan, not a refusal -- and the
-    # slot is counted as skipped.
-    card["methods"] = []
-    card["vtable"] = {"address": "0x404000", "slots": [
-        {"index": 0, "method": {"address": "0x401300", "display_name": "sub_401300"}},
-        {"index": 1, "method": None}]}
-    struct_with(member(0, "table", f"struct {vt_name}*", 8, "PointerTypeClass", target=vt_ref))
-    operations, plan = me._class_apply_types_plan(instance.ctx, None, "Widget")
-    assert operations == []
-    assert [(m["address"], m["name"]) for m in plan["skipped_methods"]] == [("0x401300", "sub_401300")]
-    noop = me._class_apply_types_noop(plan, preview=False)
-    assert [row["status"] for row in noop["results"]] == ["noop"] and noop["success"] is True
-
-    # No VTable type of its own: refused before any op is built, and an
-    # existing struct is not told it does not exist.
-    monkeypatch.setattr(bridge.read_class, "_bn_vtable_type_name", lambda view, start: None)
-    bv.types["demo::Widget::demo::Leaf::VTable"] = _FakeType("struct VT", width=8)
-    bv.type_names = list(bv.types)
-    with pytest.raises(bridge.OperationFailure) as excinfo:
-        me._class_apply_types_plan(instance.ctx, None, "Widget")
-    assert excinfo.value.status == "invalid_request"
-    assert "no table type of its own" in excinfo.value.message
-    assert "No struct named" not in excinfo.value.message
-    assert "demo::Widget::demo::Leaf::VTable" in excinfo.value.message
-
-
-def _ap_plan(monkeypatch, *, functions, slots, methods, stores, code_refs=(), card_extra=None,
-             param_types=None):
-    """Run `_class_apply_types_plan` for `demo::Widget` (vtable 0x404000, address
-    point 0x404010) over fakes: *stores* maps a function start to the constants
-    its body stores at offset 0 of parameter 0 (what
-    `read_class._param0_address_point_stores` reads from MLIL)."""
-    bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    funcs = []
-    for address in functions:
-        func = _FakeFunction(address, f"sub_{address:x}")
-        func.parameter_vars = [_FakeVariable(
-            name="arg1", storage=5, var_type=(param_types or {}).get(address, "int64_t"),
-            identifier=address, source_type="RegisterVariableSourceType")]
-        funcs.append(func)
-    bv = _FakeBV(functions=funcs, arch=_FakeArch(address_size=8))
-    bv._code_refs = {0x404010: [types.SimpleNamespace(address=a + 4, function=next(
-        f for f in funcs if f.start == a)) for a in code_refs]}
-    bv.types["demo::Widget"] = _FakeType("struct demo::Widget", width=8, members=[])
-    card = {"name": "demo::Widget", "confidence": "rtti", "bases": [], "methods": methods,
-            "vtable": {"address": "0x404000", "slots": [
-                {"index": i, "method": {"address": hex(a), "display_name": f"sub_{a:x}"}}
-                for i, a in enumerate(slots)]}, **(card_extra or {})}
-    monkeypatch.setattr(bridge.read_class, "_class_show", lambda ctx, selector, name: dict(card))
-    monkeypatch.setattr(bridge.read_class, "_bn_vtable_type_name", lambda view, start: "demo::Widget::VTable")
-    monkeypatch.setattr(bridge.read_class, "_param0_address_point_stores",
-                        lambda func: list(stores.get(func.start, [])))
-    monkeypatch.setattr(bridge.read_class, "_address_point_class", lambda ctx, view, value, ptr: {
-        0x404010: "demo::Widget", 0x405010: "demo::Derived", 0x406010: "other::Unrelated"}.get(value))
-    monkeypatch.setattr(bridge.read_evidence, "_function_thunk_summary",
-                        lambda ctx, view, func: {"is_candidate": False})
-    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-    return bridge.mutation_engine._class_apply_types_plan(instance.ctx, None, "Widget")
-
-
-def test_class_apply_types_retypes_only_a_parameter_bn_named_this_1049(monkeypatch):
-    """#1049 review round 3: parameter 0 retypes on stripped builds were
-    withdrawn after counterexamples in three rounds (a hidden return buffer, a
-    loader-named free function in a slot, callbacks after the vtable, shared
-    targets, typedef and union spellings of another struct, partial-width
-    stores, folded vptr loads). Only a parameter BN named `this`, on a method
-    the card lists, is retyped -- not parameter 0 of a body that stores the
-    class's address point into it. Everything else is listed with its
-    `bn proto get` check."""
-    ctor, slot = 0x401100, 0x401500
-    operations, plan = _ap_plan(
-        monkeypatch, functions=[ctor, slot], slots=[slot],
-        methods=[{"address": hex(ctor), "demangled": "demo::Widget::Widget", "kind": "ctor"}],
-        stores={ctor: [0x404010], slot: [0x404010]}, code_refs=[ctor, slot])
-    assert [op for op in operations if op["op"] == "local_retype"] == []
-    assert {m["address"]: (m["reason"], m["check"]) for m in plan["skipped_methods"]} == {
-        hex(ctor): ("no parameter named `this`", f"bn proto get {hex(ctor)}"),
-        hex(slot): ("vtable slot that is not one of the class's own methods "
-                    "(inherited, or unnamed in a stripped build)", f"bn proto get {hex(slot)}"),
-    }
 
 
 @pytest.mark.parametrize("preview", [False, True])

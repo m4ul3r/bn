@@ -46,7 +46,6 @@ How a command finds its bridge and its target, first match wins:
 - Selectors come from `bn target list`: the listed `selector`, a target id, or an unambiguous filename or path. Flags go before or after the command.
 - **A selector that matches two views is refused**, with both listed. Opening a view never moves a selector onto it, so list again after opening or closing views. A live full `target_id` beats any filename alias.
 - `BN_TARGET` is an ambient default, not an explicit selection. A bare `bn close` ignores it: it closes the sole open view or refuses with a target list. Use `-t`, a path, or `--all` deliberately. A valid ambient target does steer a bare `bn save`, so pass `-t` for the database you intend to write. An empty `BN_TARGET` or empty sticky target is refused when a command would use it.
-- For `batch apply`, a manifest `"target"` wins over ambient defaults and loses to an explicit `-t`.
 - A bare `bn close <name>` (no `/`, no such file in the cwd) closes only the target whose file name is exactly `<name>`; use `-t` for any other selector. `bn close -t foo` and `bn target close foo` refuse when `foo` names `foo.bndb` only through its `.bndb`-stripped name, and print the command with the listed selector.
 - After `bn save` on a raw view and `bn load` of that `.bndb`, the raw view's own name still means the raw view and the database answers to its `.bndb` name. That holds only while the `.bndb` is still the file this bridge wrote and was not loaded as unverified; otherwise the name is ambiguous again, so list targets.
 - Every listing row in a refusal is a complete command you can run. A value starting with `-` is attached (`--target=<sel>`). `Open targets:` rows mark the active target with `(active)`.
@@ -84,7 +83,7 @@ bn session stop analysis-1
 
 - A `BN_*` key exported in the restarting shell, including one exported empty, overrides the recorded value. `BN_CACHE_DIR` is always the caller's.
 - A recorded key stays recorded across restarts; the only way back to unset is `session stop` and a fresh `session start`.
-- CLI-only keys (`BN_INSTANCE`, `BN_TARGET`, `BN_REQUEST_TIMEOUT`, `BN_NO_WAIT`, `BN_SPAWN_TIMEOUT`, `BN_SPILL_*`, `BN_BATCH_APPLY_MAX_*`, `BN_PLUGIN_DIR`) are neither recorded nor replayed.
+- CLI-only keys (`BN_INSTANCE`, `BN_TARGET`, `BN_REQUEST_TIMEOUT`, `BN_NO_WAIT`, `BN_SPAWN_TIMEOUT`, `BN_SPILL_*`, `BN_PLUGIN_DIR`) are neither recorded nor replayed.
 - **A credential's value is never recorded**: `BN_LICENSE`, and any key whose name contains `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL` (`BN_LICENSE_FILE` is a path and is recorded). A restart from a shell that does not export it prints `not recorded: <KEY> (re-export it)` and the new bridge runs without it.
 - The result prints one `env:` line naming what was replayed, overridden, added or not recorded (JSON `env.replayed/overridden/added/not_recorded`).
 - The id may be positional, `-i` or `--instance-id`; two different ids on one command line are refused.
@@ -116,7 +115,7 @@ bn session stop analysis-1
 - An export marks the target saved (`unsaved: no`) even though its own database does not hold that work. Check `database:` before stopping a session whose only copy is an export.
 - A committed mutation that leaves the target dirty ends its status with the `bn [-i <id>] [-t <target>] save` to run. If that save is refused, its output says why and what to do.
 
-**Inherited annotations.** `existing_annotations` (in `target info` and `evidence orient`) carries `opened_from_database` and `restored_from_cache` (text `opened-from-database=`, `restored-from-cache=`). Its `provenance_hint` flags inherited work only: a target opened from raw bytes gets no hint however much you annotate, and one opened from a database is judged by what it held when opened (`present_at_open`). `written_by_this_bridge` says who wrote the FILE, not who wrote its annotations. The counts are always current. The load note for an adjacent `<binary>.bndb` is omitted when it inherited nothing.
+**Inherited annotations.** `existing_annotations` (in `target info`) carries `opened_from_database` and `restored_from_cache` (text `opened-from-database=`, `restored-from-cache=`). Its `provenance_hint` flags inherited work only: a target opened from raw bytes gets no hint however much you annotate, and one opened from a database is judged by what it held when opened (`present_at_open`). `written_by_this_bridge` says who wrote the FILE, not who wrote its annotations. The counts are always current. The load note for an adjacent `<binary>.bndb` is omitted when it inherited nothing.
 
 ## Quick loads and waiting
 
@@ -132,7 +131,7 @@ bn -i triage-1 refresh
 - **While `bn refresh` runs, reads answer at once and writes queue**: `py exec`, every mutation, `save`, `close` and `decompile --force-analysis` wait until it finishes. After about two seconds the CLI prints `bn: <op> is waiting for the running refresh (started Ns ago) to finish` on stderr. A second `bn refresh` refuses immediately.
 - **`BN_NO_WAIT=1` makes a queued request fail fast** with `busy: ...` (exit 2) instead of waiting.
 - An analysis-gated read on a view that is being refreshed reports the elapsed time and BN's counters. Those are not a completion estimate. Retry after the refresh instead of starting another.
-- A read waits only while a write holds the open views exclusively or is queued to. Those writes are `bn load` and `session start` during their open, a detached load (`load_binary_async`), `py exec`, `save`, `close`, `batch apply`, `decompile --force-analysis`, every mutation while it applies, `go rename` per chunk, and `refresh` only at its end. So `BN_NO_WAIT=1 bn target list` fails, rather than waits, while another client's `bn load` is opening a file.
+- A read waits only while a write holds the open views exclusively or is queued to. Those writes are `bn load` and `session start` during their open, a detached load (`load_binary_async`), `py exec`, `save`, `close`, `decompile --force-analysis`, every mutation while it applies, and `refresh` only at its end. So `BN_NO_WAIT=1 bn target list` fails, rather than waits, while another client's `bn load` is opening a file.
 
 ## Output and artifacts
 
@@ -156,7 +155,7 @@ bn spill gc --dry-run
 ## Discovery and troubleshooting
 
 ```bash
-bn help evidence
+bn help function
 bn capabilities --format json
 bn skill install projects
 ```
@@ -164,7 +163,6 @@ bn skill install projects
 - `bn capabilities` is the registry-derived command catalog.
 - Use `bn doctor` when discovery, installation or bridge connectivity is wrong. Stale plugin code requires restarting the bridge or the GUI.
 - `bn plugin install` and `bn skill install` install local bridge and skill links. After moving to a new checkout an old link is reported as not updated (`skill install` exits 1, `plugin install` refuses). Refusals, `--force`, copy-mode markers and what uninstall removes are in `install.md`.
-- `skill install` and `bn doctor` print `bn-kernel skill_dir: <dir>` for each root that holds this build of the bn-kernel skill (`bn_kernel_skill_dirs` in JSON): the value its bootstrap needs after a kernel reset.
 - `bn instance gc` removes dead registry residue, not live bridges.
 
 ## Python escape hatch

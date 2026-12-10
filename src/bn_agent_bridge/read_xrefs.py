@@ -18,7 +18,7 @@ Outbound calls resolve through:
 
 Import direction is one-way: this module imports ``il_format`` and ``_shared``
 (plus stdlib + binaryninja). It NEVER imports ``bridge``, ``seam``,
-``read_evidence``, ``read_misc``, or ``create_comments`` -- those import THIS
+``read_misc``, or ``create_comments`` -- those import THIS
 module one-way (design spec §3.2).
 """
 from __future__ import annotations
@@ -477,8 +477,8 @@ def _drop_legacy_ref_arrays(envelope: dict[str, Any]) -> dict[str, Any]:
     ``caller_function_count``) and the paged ``items`` (each carrying its
     ``kind``) are everything a "who references X" triage needs. The lower-level
     builders (``_xrefs_to_address``/``_xrefs_import_symbol`` via
-    ``_xref_envelope``) still produce the dual shape, which ``function info`` and
-    evidence message-lensing embed by calling them directly."""
+    ``_xref_envelope``) still produce the dual shape, which ``function info``
+    embeds by calling them directly."""
     envelope.pop("code_refs", None)
     envelope.pop("data_refs", None)
     return envelope
@@ -512,8 +512,8 @@ def _xref_envelope(address, target_context, code_refs, data_refs, *,
         "data_ref_count": len(data_refs),
         "caller_function_count": len(caller_addrs),
         # Internal dual shape: the top-level `xrefs` op strips these via
-        # _drop_legacy_ref_arrays (#184); they survive only where function info /
-        # evidence message-lensing embed this envelope and read the full set.
+        # _drop_legacy_ref_arrays (#184); they survive only where function info
+        # embeds this envelope and reads the full set.
         "code_refs": code_refs,
         "data_refs": data_refs,
         # Canonical paging envelope.
