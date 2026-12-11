@@ -2140,7 +2140,6 @@ def _mutate(
     compact = summary or not detail
     if not getattr(args, "_format_explicit", False):
         # Use the same default as capabilities, not the legacy parser format.
-        # An --out extension is still inferred downstream.
         args.format = args._default_format
     summary_text = functools.partial(
         _render_mutation_summary_text, save_command=lambda: _save_command(args))
