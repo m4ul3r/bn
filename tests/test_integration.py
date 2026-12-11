@@ -4101,9 +4101,9 @@ fb:
 def test_the_select_warning_command_runs_for_a_site_in_a_shared_block_1058(shared_bn, tmp_path):
     """#1058 item 12 (review): `fa` jumps into the tail of `fb`, so the `cmovl`
     there lies inside both functions. `bn disasm <that address>` is refused
-    (`lies inside multiple overlapping functions`, exit 2), so the select
-    warning's printed command names the function's own entry instead and must
-    run as printed for both functions."""
+    (`lies inside multiple overlapping functions`, exit 2). Both the linear
+    window at the shared site and the full listing from each function's own
+    entry must run as printed and include that instruction."""
     if os.uname().machine != "x86_64":
         refuse_silent_skip("the shared-tail fixture is x86-64 assembly")
     asm, src = tmp_path / "shared.S", tmp_path / "main.c"
@@ -4116,15 +4116,21 @@ def test_the_select_warning_command_runs_for_a_site_in_a_shared_block_1058(share
     for name in ("fa", "fb"):
         result = shared_bn.json("decompile", name)
         [row] = [row for row in result["warning_rows"] if row["code"] == "select"]
-        [command] = re.findall(r"`(bn [^`]+)`", row["summary"])
+        commands = [shlex.split(cmd)[1:] for cmd in re.findall(r"`(bn [^`]+)`", row["summary"])]
+        entry = result["function"]["address"]
         site = row["addresses"][0]
-        # The premise: the site itself is ambiguous, which is why it is not printed.
+        # The premise: without --linear the site itself is ambiguous.
         refused = shared_bn.run("disasm", site)
         assert refused.returncode == 2 and "multiple overlapping functions" in refused.stderr, (
             refused.stdout, refused.stderr)
-        printed = shared_bn.run(*shlex.split(command)[1:])
-        assert printed.returncode == 0, (command, printed.stdout, printed.stderr)
-        assert "cmovl" in printed.stdout, printed.stdout
+        assert sorted(cmd[cmd.index("disasm"):] for cmd in commands) == sorted([
+            ["disasm", entry], ["disasm", site, "--linear", "16"]])
+        for command in commands:
+            printed = shared_bn.run(*command)
+            assert printed.returncode == 0, (command, printed.stdout, printed.stderr)
+            lines = [line for line in printed.stdout.splitlines() if line.startswith("0x")]
+            assert lines[0].split()[0] == (site if "--linear" in command else entry), printed.stdout
+            assert any(line.split()[0] == site and "cmovl" in line for line in lines), printed.stdout
 
 
 class TestOffsetTypeLookup1000:
