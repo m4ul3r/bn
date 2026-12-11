@@ -1059,6 +1059,14 @@ def _guarded_transform(transform: Callable[[Any], Any] | None, what: str,
 _RESULT_ROW_KEY = "result"
 
 
+def _answering_instance(response: dict[str, Any], requested: str | None) -> str | None:
+    """Use the final reply's transport stamp, not a discovery peek or a prefix."""
+    instance = response.get("instance")
+    if isinstance(instance, str) and instance.strip():
+        return instance
+    return requested if isinstance(requested, str) and requested.strip() else None
+
+
 def _emit_result(
     args: argparse.Namespace,
     result: Any,
@@ -2291,14 +2299,6 @@ def _contextualize_diagnostic_hints(
 
     visit(value)
     return value
-
-
-def _answering_instance(response: dict[str, Any], requested: str | None) -> str | None:
-    """Use the final reply's transport stamp, not a discovery peek or a prefix."""
-    instance = response.get("instance")
-    if isinstance(instance, str) and instance.strip():
-        return instance
-    return requested if isinstance(requested, str) and requested.strip() else None
 
 
 def _call(

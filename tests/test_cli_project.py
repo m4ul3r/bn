@@ -1378,11 +1378,12 @@ def test_project_init_sync_failure_after_open_is_exit_1(
 def test_project_init_artifact_uses_the_bridge_that_answered_sync(
     fake_transport, monkeypatch, tmp_path, capsys
 ):
+    import bn.commands.project
+
     root = _rootfs(tmp_path)
     _patch_layout(monkeypatch, root)
     _patch_projects_dir(monkeypatch, tmp_path)
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     fake_transport({
         "project_create": {"ok": True, "result": _project_info(root + ".bnpr", created=True)},
         "associate_project_roots": {"ok": True, "result": {"associated": []}},
