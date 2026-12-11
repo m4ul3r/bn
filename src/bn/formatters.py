@@ -2464,6 +2464,9 @@ def _render_target_summary(value: dict[str, Any]) -> str:
     if value.get("unsaved") is True:
         lines[0] += " [unsaved]"
 
+    for note in _field_list(value, "elf_load_notes"):
+        lines.append(f"\t! {_escape_control_chars(str(note))}")
+
     details = [
         # #996: which bridge answered. `target info` stamps it on the one row;
         # `target list` puts it on the envelope (one header line), so a row

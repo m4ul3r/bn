@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from bn_agent_bridge.elf_dynamic import ExportedSymbol, parse_elf_dynamic, parse_elf_file
+from bn_agent_bridge.elf_dynamic import ExportedSymbol, elf_load_info, parse_elf_dynamic, parse_elf_file
 
 _BASE = 0x400000
 
@@ -278,6 +278,92 @@ def test_unversioned_target_attributes_nothing():
     assert info is not None
     assert info.needed == ["libc.so"]
     assert info.import_libraries == {}
+
+
+def _rela_image(*, endian="<", section=False):
+    """ET_DYN with two file-backed loads and no PT_DYNAMIC. The second
+    contains a relative relocation pair, optionally also declared by section."""
+    e = endian
+    ident = b"\x7fELF" + bytes([2, 1 if e == "<" else 2, 1]) + bytes(9)
+    header = struct.pack(e + "HHIQQQIHHHHHH", 3, 183, 1, 0, 64, 0x130 if section else 0,
+                         0, 64, 56, 2, 64, 2 if section else 0, 0)
+    load = struct.pack(e + "IIQQQQQQ", 1, 6, 0, 0, 0, 256, 256, 8)
+    table = struct.pack(e + "IIQQQQQQ", 1, 4, 256, 256, 0, 48, 48, 8)
+    records = b"".join(struct.pack(e + "QQq", slot, 1027, 192) for slot in (224, 232))
+    image = (ident + header + load + table).ljust(256, b"\0") + records
+    if section:
+        image += bytes(64) + struct.pack(e + "IIQQQQIIQQ", 0, 4, 2, 256, 256, 48, 0, 0, 8, 24)
+    return image
+
+
+def _load_info(image, arch="aarch64"):
+    def read(offset, size):
+        if not 0 <= offset <= offset + size <= len(image):
+            pytest.fail(f"out-of-bounds read at {offset} + {size}")
+        return image[offset:offset + size]
+
+    return elf_load_info(read, len(image), arch)
+
+
+@pytest.mark.parametrize("endian", ["<", ">"])
+@pytest.mark.parametrize("section", [True, False])
+def test_load_discloses_relocation_evidence_not_a_verdict(endian, section):
+    image = _rela_image(endian=endian, section=section)
+    assert _parse(image) is None  # no dynamic segment; load checks still apply
+    info = _load_info(image)
+    assert "arch_mismatch" not in info
+    note, = info["elf_load_notes"]
+    assert ("RELA section" if section else "possible R_AARCH64_RELATIVE") in note
+    assert "0x100" in note and "no PT_DYNAMIC" in note
+    assert "Whether Binary Ninja applied relocations is unknown" in note
+    assert "may contain zero or link-time values" in note
+
+
+def test_load_does_not_infer_missing_relocations_from_unrelated_words_or_bad_tables():
+    for at, fmt, value in (
+        (256 + 24, "Q", 0x4000),     # second destination is unmapped
+        (256 + 24, "Q", 224),        # not distinct slots
+        (256 + 8, "Q", 0),           # just one matching r_info
+        (120 + 32, "Q", 1 << 60),    # out-of-file PT_LOAD
+        (32, "Q", 1 << 60),          # unreadable program table, not "no PT_DYNAMIC"
+    ):
+        image = bytearray(_rela_image())
+        struct.pack_into("<" + fmt, image, at, value)
+        assert not _load_info(image)
+    image = _rela_image(section=True)
+    for cut in range(len(image)):
+        info = _load_info(image[:cut])
+        if cut < 0x130:
+            assert not info
+        else:
+            assert "possible R_AARCH64_RELATIVE" in info["elf_load_notes"][0]
+
+
+@pytest.mark.parametrize("machine,arch,disclose", [
+    (183, "aarch64", False), (164, "x86", True), (0xF123, "vendor", True),
+])
+def test_dynamic_relocation_section_needs_an_independent_warning_reason(machine, arch, disclose):
+    image = bytearray(_build_elf(count_source="section"))
+    struct.pack_into("<H", image, 18, machine)
+    shoff, = struct.unpack_from("<Q", image, 40)
+    struct.pack_into("<IIQQQQIIQQ", image, shoff + 64, 0, 4, 2, 0, 176, 24, 0, 0, 8, 24)
+    info = _load_info(image, arch)
+    notes = info.get("elf_load_notes", [])
+    assert any("RELA section" in note for note in notes) is disclose
+    assert ("arch_mismatch" in info) is (machine == 164)
+    assert not any("no PT_DYNAMIC" in note for note in notes)
+    struct.pack_into("<Q", image, shoff + 64 + 24, 1 << 60)
+    assert not any("RELA section" in n for n in _load_info(image, arch).get("elf_load_notes", []))
+
+
+@pytest.mark.parametrize("machine,arch", [
+    (40, "thumb2eb"), (8, "mips32el"), (164, "hexagon"), (183, "aarch64"), (21, "ppc"),
+    (183, "vendor-plugin"), (0xF123, "x86"), (62, ""), (243, "rv64"),
+])
+def test_header_check_does_not_guess_a_mismatch(machine, arch):
+    image = bytearray(_build_elf(endian=">"))
+    struct.pack_into(">H", image, 18, machine)
+    assert not _load_info(image, arch)
 
 
 @pytest.mark.parametrize("image", [

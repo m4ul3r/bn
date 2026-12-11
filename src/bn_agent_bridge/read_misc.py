@@ -36,7 +36,7 @@ from . import il_format
 from . import read_xrefs
 from .bridge_state import analysis_unavailable, require_analysis
 from ._shared import OperationFailure, _validate_count
-from .elf_dynamic import ElfDynamicInfo, parse_elf_dynamic
+from .elf_dynamic import ElfDynamicInfo, Reader, elf_load_info, parse_elf_dynamic
 
 _STRING_TYPE_NAMES: dict[int, str] = {
     0: "ascii",
@@ -633,26 +633,50 @@ def _needed_libraries(bv, elf_info: ElfDynamicInfo | None = None) -> list[str]:
     return libraries
 
 
+def _elf_source(bv) -> tuple[Reader, int] | None:
+    """Use the view's own raw bytes, never a path that may now name a different file."""
+    raw = getattr(bv, "parent_view", None)
+    if raw is None:
+        raw = getattr(getattr(bv, "file", None), "raw", None)
+    read = getattr(raw, "read", None)
+    length = getattr(raw, "length", None)
+    if not callable(read) or length is None:
+        return None
+    base = int(getattr(raw, "start", 0) or 0)
+    return (lambda offset, size: read(base + offset, size)), int(length)
+
+
+def _elf_load_info(bv) -> dict[str, Any]:
+    try:
+        kind = getattr(bv, "view_type", None)
+        if getattr(kind, "name", kind) not in (None, "ELF"):
+            return {}
+        source = _elf_source(bv)
+        if source is None:
+            return {}
+        arch = getattr(bv, "arch", None)
+        return elf_load_info(*source, str(getattr(arch, "name", arch) or ""))
+    except Exception as exc:  # noqa: BLE001 - optional diagnostics must not prevent loading
+        return {"elf_load_notes": [f"ELF load checks unavailable: {type(exc).__name__}: {exc}"]}
+
+
+def _elf_load_notes(bv) -> list[str]:
+    return _elf_load_info(bv).get("elf_load_notes", [])
+
+
 def _elf_dynamic_info(bv) -> ElfDynamicInfo | None:
     """The ELF dynamic-section facts BN does not expose (#969), read from the
-    ORIGINAL file bytes (the view's raw parent), or None for a non-ELF / static
-    view or one with no raw parent.
+    ORIGINAL file bytes, or None for a non-ELF / static view or one with
+    no raw bytes.
 
     The raw view's length bounds every read the parser issues: BN's
     ``BinaryView.read`` segfaults on a hostile size, so a view whose length is
     unknown is not parsed at all. A parser failure is a bug, not "not an ELF":
     it is logged and surfaced as a note instead of reading as an absent
     dynamic section."""
-    raw = getattr(bv, "parent_view", None)
-    read = getattr(raw, "read", None)
-    if not callable(read):
-        return None
     try:
-        base = int(getattr(raw, "start", 0) or 0)
-        length = getattr(raw, "length", None)
-        if length is None:
-            return None
-        return parse_elf_dynamic(lambda offset, size: read(base + offset, size), int(length))
+        source = _elf_source(bv)
+        return parse_elf_dynamic(*source) if source is not None else None
     except Exception as exc:  # noqa: BLE001 - surfaced below, never swallowed
         message = f"the ELF dynamic section could not be parsed: {type(exc).__name__}: {exc}"
         if bn is not None and callable(getattr(bn, "log_warn", None)):

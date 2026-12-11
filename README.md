@@ -174,6 +174,8 @@ Loading a `.bndb` ignores `--quick`: a database already carries its saved analys
 
 Loading an adjacent `<binary>.bndb` reports inherited comments, function documentation and analyst symbols when any of those counts is nonzero; a restored cache entry always reports them, zeros included. Current counts remain available through `target info`.
 
+For ELF views, load and `bn target info` warn when the file's machine and the selected architecture are a known mismatch (`arch_mismatch` in target info JSON). Check the architecture before trusting code analysis, even with `analysis_state: full`. `elf_load_notes` also flags relocation data in unusual layouts, such as an executable or shared object without `PT_DYNAMIC`. Pointer slots may still be zero or hold link-time values. These checks do not verify which relocations Binary Ninja applied; no warning is not proof of a correct load.
+
 ### Detecting a quick view programmatically
 
 `bn target list` / `bn target info --format json` carry an `analysis_state` field (and the matching `analyzed` boolean), so automation can branch on it instead of inferring the state from a `strings` error or a short function list:
