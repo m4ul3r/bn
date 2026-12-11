@@ -297,13 +297,16 @@ def validate_link_record(raw: Any) -> dict[str, Any]:
                 f"key '{where}' must be an object, got {type(entry).__name__}")
         if not isinstance(entry.get("project_path"), str):
             raise LinkRecordUnreadable(f"key '{where}.project_path' must be a string")
-        providers = entry.get("providers")
-        if not isinstance(providers, dict) or not all(
-            isinstance(name, str) and isinstance(provider, str)
-            for name, provider in providers.items()
-        ):
-            raise LinkRecordUnreadable(
-                f"key '{where}.providers' must map library names to file ids")
+        for key in ("providers", "pending_providers"):
+            if key == "pending_providers" and key not in entry:
+                continue
+            providers = entry.get(key)
+            if not isinstance(providers, dict) or not all(
+                isinstance(name, str) and isinstance(provider, str)
+                for name, provider in providers.items()
+            ):
+                raise LinkRecordUnreadable(
+                    f"key '{where}.{key}' must map library names to file ids")
     return raw
 
 
@@ -1471,6 +1474,8 @@ def linked_dependents(
 
     for target_id, entry in record["targets"].items():
         collect(target_id, entry["providers"])
+        if "pending_providers" in entry:
+            collect(target_id, entry["pending_providers"])
     open_ids = {}
     for row in open_targets or ():
         target_id = row.get("project_file_id")
@@ -1549,22 +1554,49 @@ def save_project_database(bridge: Any, bv: Any, path: Any) -> dict[str, Any]:
                 f"Refusing to save {project_path}: another open target writes the same "
                 f"project database: {', '.join(writers)}. Close the duplicate targets first."
             )
+        # The snapshot and metadata writes are separate native operations.
+        # Guard both sets on disk first, so even an interrupted publication
+        # cannot leave a saved provider deletable. A retry finalizes the map.
+        providers = _project_links.get(view_session_key(bv))
+        staged = False
+        if providers is not None:
+            links = manager.get_links()
+            entry = links["targets"].get(file_id)
+            if entry is None:
+                raise RuntimeError("Missing saved provider record; reopen the project before saving")
+            pending = entry.get("pending_providers")
+            if pending is not None and pending != providers:
+                raise RuntimeError(
+                    "Previous snapshot provider metadata is unresolved. Reopen the saved "
+                    "database without auto-linking and verify its bindings before saving."
+                )
+            if pending is not None or entry["providers"] != providers:
+                links["targets"][file_id] = {**entry, "pending_providers": providers}
+                manager.set_links(links)
+                staged = True
         try:
             ok = bv.file.save_auto_snapshot()
+            if ok is False:
+                raise RuntimeError("Binary Ninja could not write the project database snapshot")
         except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                f"Failed to save project database snapshot: {exc}"
-            ) from exc
-        if ok is False:
-            raise RuntimeError(
-                "Binary Ninja could not write the project database snapshot"
-            )
-        providers = _project_links.get(view_session_key(bv))
-        if providers is not None:
+            if staged:
+                links["targets"][file_id] = entry
+                try:
+                    manager.set_links(links)
+                except RuntimeError as cleanup:
+                    raise RuntimeError(
+                        f"Snapshot failed ({exc}); both provider sets remain guarded: {cleanup}"
+                    ) from exc
+            raise RuntimeError(f"Failed to save project database snapshot: {exc}") from exc
+        if staged:
             try:
                 manager.record_links(file_id, project_path, providers)
-            except Exception:  # noqa: BLE001 - metadata is best-effort, as on first save
-                pass
+            except RuntimeError as exc:
+                bridge.targets.mark_dirty(bv)
+                raise RuntimeError(
+                    f"Snapshot saved but provider metadata was not finalized; "
+                    f"both sets remain guarded. Retry save: {exc}"
+                ) from exc
         bridge.targets.clear_dirty(bv)
         return {
             "ok": True,

@@ -535,6 +535,11 @@ def link_view(
                         relink=relink)
 
     writes = len(plan.assignments) + len(plan.rebinds)
+    # Record the saved baseline before the first write, not the first
+    # successful write: a failed apply can leave a different backing live.
+    if database and pf is not None and not dry_run and live is None and links_error is None:
+        manager.record_links(str(pf.id), manager.path_in_project(pf), previous)
+        _project_links[session] = previous
     status = "noop" if writes == 0 else "verified"
     attempted = False
     verified = False
@@ -578,17 +583,28 @@ def link_view(
     if not success:
         plan.notes.append(
             "link counters describe the planned changes, not verified completed writes")
-    if pf is not None and not dry_run and success and links_error is None:
+    if pf is not None and not dry_run and links_error is None:
         if database:
-            _project_links[session] = plan.providers
-        try:
-            # Even a clean auto-link can change the view without snapshotting
-            # it. Only the initial pre-apply state describes the saved database.
-            if not database or live is None:
-                manager.record_links(str(pf.id), manager.path_in_project(pf),
-                                     previous if database else plan.providers)
-        except Exception as exc:  # noqa: BLE001
-            plan.notes.append(f"link record not updated in project metadata: {exc}")
+            if success:
+                _project_links[session] = plan.providers
+            elif attempted:
+                # Retain what actually landed, not all planned assignments.
+                current = {name: _external_library(bv, name, create=False) for name in needed}
+                if is_elf:
+                    for loc in _external_locations(bv):
+                        lib = getattr(loc, "library", None)
+                        if name := _library_name(lib):
+                            current[name] = lib
+                _project_links[session] = {
+                    name: str(backing.id) if backing is not None else previous[name]
+                    for name, lib in current.items()
+                    if (backing := getattr(lib, "backing_file", None)) is not None or name in previous
+                }
+        elif success:
+            try:
+                manager.record_links(str(pf.id), manager.path_in_project(pf), plan.providers)
+            except Exception as exc:  # noqa: BLE001
+                plan.notes.append(f"link record not updated in project metadata: {exc}")
     return {
         "status": status,
         "success": success,

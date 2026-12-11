@@ -1244,6 +1244,68 @@ def test_relink_protects_saved_and_live_children_until_snapshot_or_discard(world
     }]
 
 
+def test_failed_first_relink_does_not_replace_saved_provider_on_retry(world):
+    w = world
+    old = library(w, "/other/libparent.so")
+    raw = target(w, [old.name])
+    assert link(w)["success"]
+    saved = w.instance._save_database("app")
+    w.instance._project_close()
+    manager = w.instance.projects
+    manager.open(str(w.root), self_pid=os.getpid())
+    new = library(w, "/first/libparent.so", info=elf(w, exports=exports("extra")))
+    bv = _database_view(w, raw, saved, [old.name], ["extra"])
+    bv.externals[old.name]._backing_file = old
+    w.instance._project_load("app", link=False)
+    bv.locations[0].reject = True
+    assert link(w, relink=True)["status"] == "verification_failed"
+    assert bv.externals[old.name].backing_file is new
+    assert "linked provider" in _delete(w, new.id)["error"]
+    bv.locations[0].reject = False
+    assert link(w, relink=True)["success"]
+    w.instance._project_close(force=True)
+    manager.open(str(w.root), self_pid=os.getpid())
+    assert "saved database" in _delete(w, old.id)["error"]
+    assert _delete(w, new.id)["ok"]
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["discard", "retry"])
+@pytest.mark.parametrize("reject_write", [1, 2])
+def test_snapshot_metadata_failure_guards_every_persisted_provider(
+    world, monkeypatch, reject_write, retry,
+):
+    w = world
+    old = library(w, "/other/libparent.so")
+    bv = target(w, [old.name])
+    assert link(w)["success"]
+    w.instance._save_database("app")
+    bv.file.has_database = True
+    new = library(w, "/first/libparent.so")
+    assert link(w, relink=True)["success"]
+    assert bv.externals[old.name].backing_file is new
+    snapshots = []
+    bv.file.save_auto_snapshot = lambda: snapshots.append(True) or True
+    store = w.project.store_metadata
+    writes = []
+
+    def reject(key, value):
+        writes.append(key)
+        return False if len(writes) == reject_write else store(key, value)
+
+    monkeypatch.setattr(w.project, "store_metadata", reject)
+    with pytest.raises(RuntimeError, match="metadata"):
+        w.instance._save_database("app")
+    assert len(snapshots) == reject_write - 1
+    assert w.instance.targets.is_dirty(bv)
+    if retry:
+        assert w.instance._save_database("app")["mode"] == "snapshot"
+        assert _delete(w, old.id)["ok"]
+    w.instance._project_close(force=True)
+    w.instance.projects.open(str(w.root), self_pid=os.getpid())
+    persisted = old if reject_write == 1 and not retry else new
+    assert "saved database" in _delete(w, persisted.id)["error"]
+
+
 def test_unsaved_auto_link_keeps_old_and_new_backings_for_same_direct_name(world):
     w = world
     original = library(w, "/other/libparent.so")
