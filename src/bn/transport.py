@@ -1365,31 +1365,36 @@ def instance_not_found_message(instance_id: str, advice: str) -> str:
 
 @contextlib.contextmanager
 def _spawn_lock(timeout: float | None = SPAWN_LOCK_TIMEOUT):
-    """Exclusive, bounded flock serializing all bridge spawns on this host."""
+    """Serialize spawns in this registry and yield seconds spent waiting."""
     inst_dir = ensure_private_dir(instances_dir())
     lock_path = inst_dir / ".spawn.lock"
     with open(lock_path, "w") as lock_file:
-        if timeout is None:
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
-        else:
-            if timeout < 0:
-                raise ValueError("spawn lock timeout must be non-negative")
-            deadline = time.monotonic() + timeout
-            while True:
-                try:
-                    fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise BridgeError(
-                            f"Timed out waiting for the bridge spawn lock after "
-                            f"{timeout:g}s; another bridge is still starting. "
-                            "Retry with an explicit existing -i/--instance."
-                        ) from None
-                    time.sleep(min(0.05, remaining))
+        if timeout is not None and timeout < 0:
+            raise ValueError("spawn lock timeout must be non-negative")
+        started = time.monotonic()
+        notified = False
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                waited = time.monotonic() - started
+                if timeout is not None and waited >= timeout:
+                    raise BridgeError(
+                        f"Timed out waiting for the bridge spawn lock after "
+                        f"{timeout:g}s; another bridge is still starting. "
+                        "Retry with an explicit existing -i/--instance."
+                    ) from None
+                if not notified and waited >= 2.0:
+                    print(
+                        f"bn: waiting for another bridge spawn to finish ({waited:.0f}s)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    notified = True
+                time.sleep(0.05 if timeout is None else min(0.05, timeout - waited))
         try:
-            yield
+            yield time.monotonic() - started
         finally:
             fcntl.flock(lock_file, fcntl.LOCK_UN)
 
@@ -1429,29 +1434,20 @@ def _resolve_spawn_timeout() -> float:
     return timeout
 
 
-def _spawn_timeout_within(deadline: float | None, context: str) -> float:
-    """The spawn budget, capped by whatever is left of the request deadline.
-
-    Both bounds are real: a spawn must not outlive the caller's end-to-end
-    request budget, and it must not consume that whole budget waiting for a
-    registration that is not coming.
-    """
-    budget = _resolve_spawn_timeout()
-    remaining = _remaining_deadline(deadline, context)
-    return budget if remaining is None else min(budget, remaining)
+def _spawn_timeout_within(timeout: float, request_deadline: float | None) -> float:
+    """Cap each spawn phase by the same end-to-end request deadline (#694)."""
+    remaining = _remaining_deadline(request_deadline, "starting a bridge instance")
+    return timeout if remaining is None else min(timeout, remaining)
 
 
-def _auto_spawn_locked(timeout: float | None = SPAWN_LOCK_TIMEOUT) -> BridgeInstance:
-    """Serialize auto-spawn and keep lock, discovery, and registration bounded."""
-    deadline = time.monotonic() + timeout if timeout is not None else None
-    remaining = _remaining_deadline(deadline, "waiting to auto-start a bridge")
-    lock_timeout = (
-        min(SPAWN_LOCK_TIMEOUT, remaining)
-        if remaining is not None
-        else SPAWN_LOCK_TIMEOUT
-    )
-    with _spawn_lock(timeout=lock_timeout):
-        remaining = _remaining_deadline(deadline, "auto-starting a bridge")
+def _auto_spawn_locked(
+    timeout: float = SPAWN_LOCK_TIMEOUT, *, request_deadline: float | None = None
+) -> BridgeInstance:
+    """Serialize auto-spawn; recheck discovery under the registration budget."""
+    lock_timeout = _spawn_timeout_within(min(SPAWN_LOCK_TIMEOUT, timeout), request_deadline)
+    with _spawn_lock(timeout=lock_timeout) as lock_wait:
+        remaining = _spawn_timeout_within(timeout, request_deadline)
+        deadline = time.monotonic() + remaining
         instances = list_instances(timeout=remaining)
         if len(instances) == 1:
             if instances[0].instance_id and _resolve_from_project_roots(instances) is None:
@@ -1464,11 +1460,10 @@ def _auto_spawn_locked(timeout: float | None = SPAWN_LOCK_TIMEOUT) -> BridgeInst
                 _note_associated_instance(associated, len(instances) - 1)
                 return associated
             raise _multiple_instances_error(instances)
-        remaining = _remaining_deadline(deadline, "auto-starting a bridge")
         return _spawn_instance_unlocked(
-            timeout=(
-                remaining if remaining is not None else DEFAULT_SPAWN_TIMEOUT
-            )
+            timeout=_spawn_timeout_within(timeout, deadline),
+            configured_timeout=timeout,
+            lock_wait=lock_wait,
         )
 
 
@@ -1497,14 +1492,7 @@ def choose_instance(
             if inst.instance_id == instance_id or instance_selector(inst) == instance_id:
                 return inst
         if spawn_missing_named:
-            # A spawn is bounded by BN_SPAWN_TIMEOUT capped by the request
-            # deadline -- never by the request budget alone (#694).
-            return spawn_instance(
-                instance_id,
-                timeout=_spawn_timeout_within(
-                    deadline, "starting the requested bridge instance"
-                ),
-            )
+            return spawn_instance(instance_id, request_deadline=deadline)
         raise BridgeError(instance_not_found_message(
             instance_id,
             f"Start one with: bn session start /path/to/binary {instance_id_option(instance_id)}",
@@ -1520,9 +1508,7 @@ def choose_instance(
             return associated
         raise _multiple_instances_error(instances)
     if auto_start:
-        return _auto_spawn_locked(
-            timeout=_spawn_timeout_within(deadline, "auto-starting a bridge")
-        )
+        return _auto_spawn_locked(_resolve_spawn_timeout(), request_deadline=deadline)
     raise BridgeError("No running Binary Ninja bridge instances found")
 
 
@@ -1948,12 +1934,18 @@ def _log_tail(log_path: Path, lines: int = 20, *, start: int = 0) -> str:
     return f"\nLast output from {log_path}:\n" + "\n".join(f"  {line}" for line in tail)
 
 
-def _append_spawn_diagnostic(log_path: Path, message: str) -> None:
+def _spawn_log_hint(log_path: Path, start: int, message: str, *, tail: bool = False) -> str:
+    """Point only at new child output. Leave a breadcrumb for a silent child."""
     try:
+        if log_path.stat().st_size > start:
+            if tail and (output := _log_tail(log_path, start=start)):
+                return output
+            return f" Check {log_path}."
         with log_path.open("a", encoding="utf-8") as stream:
             stream.write(f"\n[bn-cli] {message}\n")
     except OSError:
         pass
+    return ""
 
 
 def _reap_child(proc: subprocess.Popen) -> None:
@@ -2002,8 +1994,9 @@ def spawn_instance(
     timeout: float | None = None,
     poll_interval: float = 0.2,
     env: Mapping[str, str] | None = None,
+    request_deadline: float | None = None,
 ) -> BridgeInstance:
-    """Spawn a bridge within one lock-and-registration deadline.
+    """Give the lock and registration separate budgets within any request deadline.
 
     *env* is the child's complete environment; ``None`` means this process's
     own, which is what every spawn but `session restart` wants (#1076).
@@ -2012,12 +2005,12 @@ def spawn_instance(
         timeout = _resolve_spawn_timeout()
     if instance_id is not None and instance_id != "default":
         validate_instance_id(instance_id)
-    deadline = time.monotonic() + timeout
-    with _spawn_lock(timeout=timeout):
-        remaining = _remaining_deadline(deadline, "starting a bridge instance")
+    with _spawn_lock(timeout=_spawn_timeout_within(timeout, request_deadline)) as lock_wait:
         return _spawn_instance_unlocked(
             instance_id,
-            timeout=remaining if remaining is not None else timeout,
+            timeout=_spawn_timeout_within(timeout, request_deadline),
+            configured_timeout=timeout,
+            lock_wait=lock_wait,
             poll_interval=poll_interval,
             env=env,
         )
@@ -2147,6 +2140,8 @@ def _spawn_instance_unlocked(
     instance_id: str | None = None,
     *,
     timeout: float = DEFAULT_SPAWN_TIMEOUT,
+    configured_timeout: float | None = None,
+    lock_wait: float = 0.0,
     poll_interval: float = 0.2,
     env: Mapping[str, str] | None = None,
 ) -> BridgeInstance:
@@ -2221,9 +2216,8 @@ def _spawn_instance_unlocked(
     # From the Popen below this call OWNS the child until it hands back the
     # instance that child registered. Every other exit -- a refused registry, an
     # early exit, the registration timeout, but ALSO an exception escaping the
-    # poll loop (the deadline expiring inside `_remaining_deadline`, a failing
-    # registry read, a KeyboardInterrupt, or SIGTERM/SIGHUP turned into one by
-    # `_SignalUnwind`) -- must reap it. The child runs in its own session, so
+    # poll loop (a failing registry read, a KeyboardInterrupt, or SIGTERM/SIGHUP
+    # raised by `_SignalUnwind`) -- must reap it. The child runs in its own session, so
     # nothing else will: an exit that bypassed the reap left a live bridge that
     # never registered and that no `instance list/find/gc` or `session stop`
     # could see (#916). The child we hold is the thing reaped, never a pid read
@@ -2267,13 +2261,15 @@ def _spawn_instance_unlocked(
         unwind.arm()
         while time.monotonic() < deadline:
             if reg_path.exists():
-                remaining = _remaining_deadline(deadline, "waiting for bridge registration")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 # include_unreachable so a registry that exists under this id is SEEN
                 # (and reported as an ownership collision below) rather than silently
                 # skipped until the spawn deadline expires (#694).
                 inst = _load_instance(
                     reg_path,
-                    socket_timeout=min(0.2, remaining or 0.2),
+                    socket_timeout=min(0.2, remaining),
                     include_unreachable=True,
                 )
                 if inst is not None:
@@ -2295,26 +2291,12 @@ def _spawn_instance_unlocked(
                     f"Auto-started bn-agent (pid {proc.pid}, instance {instance_id}) "
                     f"exited with code {exit_code} before registering."
                 )
-                # The note goes to the CALLER, not into the log: the log is the file
-                # the note is about, and writing it there grows the very thing this
-                # arm is trying not to destroy, once per attempt.
-                _append_spawn_diagnostic(log_path, message)
-                raise BridgeError(
-                    f"{message}{leftover_note}{_log_tail(log_path, start=log_start)}"
-                )
-            remaining = _remaining_deadline(deadline, "waiting for bridge registration")
-            time.sleep(min(poll_interval, remaining or poll_interval))
-
-        # The child is still running but never registered. Kill it so a slow
-        # starter can't register later and show up as a surprise extra instance.
-        message = (
-            f"Auto-started bn-agent (pid {proc.pid}, instance {instance_id}) "
-            f"did not register within {timeout:g}s and was terminated. "
-            f"Check {log_path}. Retry the same command; on a heavily loaded host, "
-            "set BN_SPAWN_TIMEOUT=<seconds> to allow more startup time."
-        )
-        _append_spawn_diagnostic(log_path, message)
-        raise BridgeError(f"{message}{leftover_note}")
+                hint = _spawn_log_hint(log_path, log_start, message, tail=True)
+                raise BridgeError(f"{message}{leftover_note}{hint}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(poll_interval, remaining))
     finally:
         # No signal may cut the reap short: from here one is only recorded.
         # Python runs a pending handler on entry to defer() itself, before the
@@ -2332,6 +2314,23 @@ def _spawn_instance_unlocked(
         finally:
             # Re-delivers a caught SIGTERM/SIGHUP, now that the child is reaped.
             unwind.restore()
+
+    # Only a registration timeout falls through. Read the log AFTER the reap:
+    # a child may flush its only diagnostic while handling SIGTERM.
+    budget = timeout if configured_timeout is None else configured_timeout
+    message = (
+        f"Auto-started bn-agent (pid {proc.pid}, instance {instance_id}) "
+        f"did not register within {timeout:g}s (BN_SPAWN_TIMEOUT={budget:g}s; "
+        f"waited {lock_wait:.2f}s for the bridge spawn lock) and was terminated. "
+        "Retry the same command; set BN_SPAWN_TIMEOUT=<seconds> for more startup time."
+    )
+    if timeout < budget:
+        message += (
+            " Discovery and the end-to-end request deadline also limit registration "
+            "time; if the request expires first, increase BN_REQUEST_TIMEOUT instead."
+        )
+    hint = _spawn_log_hint(log_path, log_start, message)
+    raise BridgeError(f"{message}{hint}{leftover_note}")
 
 
 def wait_for_teardown(

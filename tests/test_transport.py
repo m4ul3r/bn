@@ -2226,13 +2226,27 @@ def test_spawn_instance_reports_exit_code_and_log_when_child_dies(monkeypatch, t
     msg = str(excinfo.value)
     assert "exited with code 3" in msg
     assert "ImportError: no module named binaryninja" in msg
-    assert str(instances_dir() / "deadkid.log") in msg
+    log = instances_dir() / "deadkid.log"
+    assert str(log) in msg
+    assert "[bn-cli]" not in msg
+    assert "[bn-cli]" not in log.read_text()
 
 
-def test_spawn_instance_terminates_child_on_registration_timeout(monkeypatch, tmp_path):
+@pytest.mark.parametrize("child_output", ["", "startup error\n"])
+@pytest.mark.parametrize("kept", [False, True])
+def test_spawn_instance_terminates_child_on_registration_timeout(
+    monkeypatch, tmp_path, kept, child_output,
+):
     monkeypatch.setenv("BN_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr("bn.transport.list_instances", lambda **kwargs: [])
     monkeypatch.setattr("bn.transport._find_bn_agent", lambda: ["bn-agent"])
+    instances_dir().mkdir(parents=True, exist_ok=True)
+    log = instances_dir() / "slowkid.log"
+    previous = "earlier bridge\n"
+    log.write_text(previous)
+    if kept:
+        bridge_registry_path("slowkid").write_text("{not json")
+        monkeypatch.setattr("bn.transport._load_instance", lambda *a, **kw: None)
 
     lifecycle: list[str] = []
 
@@ -2247,6 +2261,10 @@ def test_spawn_instance_terminates_child_on_registration_timeout(monkeypatch, tm
 
         def terminate(self):
             lifecycle.append("terminate")
+            # The child can flush its first message on termination.
+            if child_output:
+                with log.open("a") as stream:
+                    stream.write(child_output)
 
         def wait(self, timeout=None):
             lifecycle.append("wait")
@@ -2257,10 +2275,23 @@ def test_spawn_instance_terminates_child_on_registration_timeout(monkeypatch, tm
 
     monkeypatch.setattr("bn.transport.subprocess.Popen", _FakePopen)
 
-    with pytest.raises(BridgeError, match="did not register within .* and was terminated"):
+    with pytest.raises(BridgeError, match="did not register within .* and was terminated") as exc:
         spawn_instance("slowkid", timeout=0.05, poll_interval=0.01)
 
     assert lifecycle[:2] == ["terminate", "wait"]
+    message = str(exc.value)
+    assert "BN_SPAWN_TIMEOUT=0.05s" in message
+    assert "earlier bridge" not in message
+    prefix = previous if kept else ""
+    if child_output:
+        assert f"Check {log}" in message
+        assert log.read_text() == prefix + child_output
+    else:
+        assert str(log) not in message
+        text = log.read_text()
+        assert text.startswith(f"{prefix}\n[bn-cli] Auto-started bn-agent")
+        assert text.count("did not register within 0.05s") == 1
+        assert "A registry file" not in text
 
 
 @pytest.mark.parametrize("failure", ["deadline", "observer", "interrupt"])
@@ -2303,7 +2334,7 @@ def test_spawn_instance_reaps_child_when_registration_wait_raises(monkeypatch, t
 
     monkeypatch.setattr(transport, "_load_instance", observer)
     expected = {
-        "deadline": (BridgeError, "Timed out waiting for bridge registration"),
+        "deadline": (BridgeError, r"did not register within 0.2s .*BN_SPAWN_TIMEOUT=0.2s"),
         "observer": (OSError, "registry read failed"),
         "interrupt": (KeyboardInterrupt, None),
     }[failure]
@@ -3423,59 +3454,78 @@ def test_send_request_to_instance_refuses_non_dict_params_853(tmp_path, monkeypa
 # --------------------------------------------------------------------------
 
 
-def test_auto_spawn_uses_the_spawn_budget_not_the_request_budget(monkeypatch):
-    # choose_instance() used to hand the resolved REQUEST timeout to the spawn
-    # path, so a child that never registers held an ordinary request for 600s
-    # (3600s for load/refresh) and BN_SPAWN_TIMEOUT was ignored entirely.
+@pytest.mark.parametrize(("route", "request_timeout", "registration"), [
+    ("session", None, 4.0),
+    ("auto", 600.0, 4.0),
+    ("named", 3600.0, 4.0),
+    ("auto", 3.5, 0.5),
+    ("named", 3.5, 0.5),
+])
+def test_spawn_wait_has_its_own_budget_but_respects_request_deadline(
+    tmp_path, monkeypatch, capsys, route, request_timeout, registration,
+):
+    # #1108: a queued start spends all but one second of its budget
+    # waiting. The child still gets four seconds unless #694's end-to-end
+    # request deadline is tighter. No real sleeps or competing processes.
     import bn.transport as transport
 
-    monkeypatch.setenv("BN_SPAWN_TIMEOUT", "1.5")
+    class Clock:
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now = round(self.now + seconds, 6)
+
+    clock = Clock()
+
+    def contend(fd, operation):
+        if operation != transport.fcntl.LOCK_UN and clock.now < 3:
+            raise BlockingIOError
+
+    class NeverRegisters:
+        pid = 456
+
+        def __init__(self, *args, **kwargs):
+            assert clock.now == 3.0
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setenv("BN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("BN_SPAWN_TIMEOUT", "4")
+    monkeypatch.setattr(transport, "time", clock)
+    monkeypatch.setattr(transport.fcntl, "flock", contend)
     monkeypatch.setattr(transport, "list_instances", lambda **kwargs: [])
-    seen: list[float | None] = []
+    monkeypatch.setattr(transport, "_find_bn_agent", lambda: ["bn-agent"])
+    monkeypatch.setattr(transport.subprocess, "Popen", NeverRegisters)
 
-    def fake_auto_spawn(timeout=None):
-        seen.append(timeout)
-        return "instance"
+    with pytest.raises(BridgeError) as exc:
+        if route == "session":
+            spawn_instance("wanted")
+        else:
+            choose_instance(
+                "wanted" if route == "named" else None,
+                spawn_missing_named=True, timeout=request_timeout,
+            )
 
-    monkeypatch.setattr(transport, "_auto_spawn_locked", fake_auto_spawn)
-
-    assert choose_instance(timeout=600.0) == "instance"
-    assert seen == [pytest.approx(1.5, rel=1e-3)]
-
-
-def test_spawn_budget_is_capped_by_the_remaining_request_deadline(monkeypatch):
-    # Both bounds are real: the spawn must not outlive the caller's end-to-end
-    # request budget either.
-    import bn.transport as transport
-
-    monkeypatch.setenv("BN_SPAWN_TIMEOUT", "60")
-    monkeypatch.setattr(transport, "list_instances", lambda **kwargs: [])
-    seen: list[float | None] = []
-    monkeypatch.setattr(
-        transport,
-        "_auto_spawn_locked",
-        lambda timeout=None: seen.append(timeout) or "instance",
-    )
-
-    choose_instance(timeout=2.0)
-
-    assert seen and 0 < seen[0] <= 2.0
-
-
-def test_named_spawn_uses_the_spawn_budget(monkeypatch):
-    import bn.transport as transport
-
-    monkeypatch.setenv("BN_SPAWN_TIMEOUT", "2")
-    monkeypatch.setattr(transport, "list_instances", lambda **kwargs: [])
-    seen: list[float | None] = []
-    monkeypatch.setattr(
-        transport,
-        "spawn_instance",
-        lambda instance_id=None, timeout=None: seen.append(timeout) or "named",
-    )
-
-    assert choose_instance("wanted", spawn_missing_named=True, timeout=3600.0) == "named"
-    assert seen == [pytest.approx(2.0, rel=1e-3)]
+    assert clock.now == 3.0 + registration
+    message = str(exc.value)
+    assert f"did not register within {registration:g}s" in message
+    assert "BN_SPAWN_TIMEOUT=4s" in message
+    assert "waited 3.00s for the bridge spawn lock" in message
+    if registration < 4.0:
+        assert "BN_REQUEST_TIMEOUT" in message
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "bn: waiting for another bridge spawn to finish (2s)\n"
 
 
 def test_malformed_spawn_timeout_is_rejected_before_spawning(monkeypatch):
@@ -3486,36 +3536,36 @@ def test_malformed_spawn_timeout_is_rejected_before_spawning(monkeypatch):
     monkeypatch.setattr(
         transport,
         "_auto_spawn_locked",
-        lambda timeout=None: pytest.fail("must not spawn on a malformed budget"),
+        lambda *a, **kw: pytest.fail("must not spawn on a malformed budget"),
     )
 
     with pytest.raises(BridgeError, match="BN_SPAWN_TIMEOUT"):
         choose_instance(timeout=600.0)
 
 
-def test_spawn_instance_still_resolves_its_own_env_budget(monkeypatch):
+def test_spawn_lock_gets_resolved_timeout_without_charging_registration(monkeypatch):
     import bn.transport as transport
 
     monkeypatch.setenv("BN_SPAWN_TIMEOUT", "3.25")
-    seen: list[float] = []
+    now = 0.0
+    seen = []
 
-    class _NullLock:
-        def __enter__(self):
-            return None
+    @contextlib.contextmanager
+    def queued(timeout):
+        nonlocal now
+        seen.append(timeout)
+        now += timeout - 1
+        yield now
 
-        def __exit__(self, *exc):
-            return False
-
-    monkeypatch.setattr(transport, "_spawn_lock", lambda timeout=None: _NullLock())
+    monkeypatch.setattr(transport.time, "monotonic", lambda: now)
+    monkeypatch.setattr(transport, "_spawn_lock", queued)
     monkeypatch.setattr(
-        transport,
-        "_spawn_instance_unlocked",
-        lambda instance_id=None, timeout=None, poll_interval=0.2, env=None: seen.append(timeout)
-        or "spawned",
+        transport, "_spawn_instance_unlocked",
+        lambda instance_id, *, timeout, **kw: seen.append(timeout) or "spawned",
     )
 
     assert spawn_instance("named1") == "spawned"
-    assert seen and 0 < seen[0] <= 3.25
+    assert seen == [3.25, 3.25]
 
 
 # --------------------------------------------------------------------------
@@ -6073,9 +6123,8 @@ def test_the_leftover_note_never_enters_the_log_it_protects(tmp_path, monkeypatc
     growth = [sizes[i + 1] - sizes[i] for i in range(3)]
     text = log.read_text(encoding="utf-8")
     assert "already on disk at" not in text     # never in the file it is about
-    assert text.count("[bn-cli]") == 3          # one diagnostic line per attempt
-    assert len(set(growth)) == 1                # a constant cost per attempt
-    assert growth[0] < len(notes[0])            # and it is not the note's cost
+    assert "[bn-cli]" not in text
+    assert growth == [len(child_line)] * 3
 
 
 def test_a_bound_but_not_yet_listening_socket_is_never_unlinked(tmp_path, monkeypatch):
