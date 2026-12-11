@@ -47,6 +47,12 @@ _unanalyzed_views: "weakref.WeakSet[Any]" = weakref.WeakSet()
 # `target list`. A plain dict that `TargetManager.refresh()` prunes to the open
 # set (on a complete snapshot) outlives any wrapper and drops closed views.
 _source_verified: dict[str, bool] = {}
+# File session id -> verified providers in the live project database view.
+# Separate from bn.links until a snapshot succeeds: dropping the view also
+# drops its unsaved bindings without touching the database's deletion guard.
+# A present None means a partial write with no trustworthy live map. It
+# must not be confused with a view that has not attempted linking yet.
+_project_links: dict[str, dict[str, str] | None] = {}
 # File session id -> what the view carried when THIS bridge opened it (#973):
 # None for a view opened from raw bytes, which cannot have inherited an
 # annotation; for a view opened from a database, the annotation counts it held
@@ -63,6 +69,15 @@ _opened_annotations: dict[str, dict[str, Any] | None] = {}
 # gated read told the agent to "Run `bn refresh`" while one was already running
 # -- starting a second multi-minute analysis. Weak so a closed view drops out.
 _refreshing_views: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
+
+
+def _view_analysis_state(bv: Any) -> str:
+    """One verdict for target metadata and reads, independent of function count."""
+    if bv in _quick_loaded_views:
+        return "quick"
+    if bv in _unanalyzed_views:
+        return "unanalyzed"
+    return "full"
 
 
 def view_session_key(bv: Any) -> str:

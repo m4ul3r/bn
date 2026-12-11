@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -989,6 +990,66 @@ def test_strings_section_hint_suppressed_when_request_fails(monkeypatch, capsys)
     _, stderr = capsys.readouterr()
     assert "tip:" not in stderr          # the noise tip must not lead
     assert "--quick" in stderr           # the real reason is what surfaces
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+@pytest.mark.parametrize("destination", ["out", "spill", "bytes"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_read_artifact_names_the_answering_bridge_without_changing_bytes(
+    fake_transport, monkeypatch, tmp_path, capsys, fmt, destination, explicit
+):
+    data = b"abcd\x00"
+    payload = {"address": "0x1000", "hex": data.hex(), "length": len(data)}
+    expected = render_value(payload, fmt).encode()
+    calls = fake_transport({
+        "list_targets": {"ok": True, "instance": "peek", "result": [{"target_id": "1:2:3"}]},
+        "read": {"ok": True, "instance": "lab-full", "result": payload},
+    })
+    route = ["-i", "lab", "-t", "demo.bin"] if explicit else []
+    encoding = "bytes" if destination == "bytes" else "escaped"
+    argv = [*route, "read", "0x1000", "5", "--encoding", encoding, "--format", fmt]
+    out = tmp_path / "dump"
+    if destination == "spill":
+        monkeypatch.setenv("BN_SPILL_TOKENS", "1")
+    else:
+        argv.extend(["--out", str(out)])
+
+    assert bn.cli.main(argv) == 0
+    stdout = capsys.readouterr().out
+    assert [call["op"] for call in calls] == (["read"] if explicit else ["list_targets", "read"])
+    if fmt == "text":
+        envelope = dict(line.split(": ", 1) for line in stdout.splitlines() if ": " in line)
+        path = Path(envelope["path"])
+    else:
+        envelope = json.loads(stdout)
+        path = Path(envelope["artifact_path"])
+    assert envelope["instance"] == "lab-full"
+    assert envelope["target"] == ("demo.bin" if explicit else "1:2:3")
+    if destination != "spill":
+        assert path == out
+    if encoding == "bytes":
+        expected = data
+    elif fmt == "text":
+        expected = b'00001000: "abcd\\0"\n'
+    assert len(expected) == int(envelope["bytes"])
+    assert path.read_bytes() == expected
+    assert envelope["sha256"] == hashlib.sha256(expected).hexdigest()
+
+
+@pytest.mark.parametrize("encoding", ["hex", "bytes"])
+@pytest.mark.parametrize("route", [[], ["-i", "lab"]])
+def test_read_artifact_without_a_transport_stamp_keeps_only_known_selectors(
+    fake_transport, tmp_path, capsys, encoding, route
+):
+    fake_transport({"read": {"ok": True, "result": {"hex": "00"}}})
+    assert bn.cli.main([*route, "read", "-t", "demo.bin", "0x1000", "1", "--encoding",
+                        encoding, "--out", str(tmp_path / "dump"), "--format", "json"]) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["target"] == "demo.bin"
+    if route:
+        assert envelope["instance"] == "lab"
+    else:
+        assert "instance" not in envelope
 
 
 def test_read_bytes_out_writes_envelope_and_creates_parents(fake_transport, capsys, tmp_path):

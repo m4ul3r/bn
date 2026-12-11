@@ -28,7 +28,7 @@ from .formatters import (
     command_routing,
 )
 from .output import (estimate_output_result, render_envelope, render_error, render_value,
-                     write_output_result)
+                     stamp_artifact_provenance, write_output_result)
 
 # The names below are re-exported through this module on purpose: command
 # handlers in bn.commands access them as `cli.<name>` so tests (and scripts)
@@ -158,17 +158,22 @@ def _resolve_output_format(args: argparse.Namespace) -> str:
     out = getattr(args, "out", None)
     if out is None:
         return fmt
-    inferred = _OUT_FORMAT_BY_SUFFIX.get(Path(str(out)).suffix.lower())
-    if inferred is None or inferred == fmt:
+    suffix = out.suffix if isinstance(out, Path) else Path(out).suffix
+    inferred = _OUT_FORMAT_BY_SUFFIX.get(suffix.lower())
+    if inferred is None:
         return fmt
-    suffix = Path(str(out)).suffix
     if getattr(args, "_format_explicit", False):
+        if inferred == fmt:
+            return fmt
         print(
             f"warning: --out {out} ends in {suffix} but --format {fmt} was given; "
             f"writing {fmt}. Pass --format {inferred} to write {inferred}.",
             file=sys.stderr,
         )
         return fmt
+    # After argument replay is captured, choosing a machine suffix is
+    # equivalent to passing --format, including for mutation defaults.
+    args._format_explicit = True
     print(
         f"note: inferring --format {inferred} from the {suffix} --out path; "
         f"pass an explicit --format to override.",
@@ -286,11 +291,17 @@ class BnArgumentParser(argparse.ArgumentParser):
     ) -> argparse.Namespace:
         argv = list(sys.argv[1:] if args is None else args)
         parsed, extras = self.parse_known_args(argv, namespace)
+        selected_parser = getattr(parsed, "_parser", self)
+        # A survey command can also be a group. argparse retains flags given
+        # before the child (e.g. `types --all-targets declare`), but only the
+        # final command's own fanout registration authorizes them (#1143).
+        for dest, flag in (("all_instances", "--all-instances"), ("all_targets", "--all-targets")):
+            if getattr(parsed, dest, False) and flag not in selected_parser._option_string_actions:
+                extras.append(flag)
         if extras:
             # Route unrecognized arguments to the most-specific subcommand parser
             # so the usage/error text reflects the command the user actually ran,
             # not the bare root parser. Each subparser records itself as `_parser`.
-            selected_parser = getattr(parsed, "_parser", self)
             message = f"unrecognized arguments: {' '.join(extras)}"
             hint = _unrecognized_arguments_hint(self, selected_parser, parsed, argv, extras)
             selected_parser.error(f"{message}\n{hint}" if hint else message)
@@ -646,6 +657,7 @@ def command(
     *path: str,
     help: str = "",
     fmt: str = "text",
+    mutation: bool = False,
     target: bool = False,
     paged: bool = False,
     address_filter: bool = False,
@@ -663,6 +675,10 @@ def command(
     says when to reach for this one and ``see_also`` names the neighbors (by their
     space-joined command path, e.g. ``"function search"``). They live on the
     command so the index stays registry-derived -- no hand-maintained second list.
+
+    ``fmt`` is the effective output default advertised by ``bn capabilities``.
+    ``mutation=True`` preserves the legacy JSON parser default until ``_mutate``
+    selects the result format, including for errors raised before it runs.
 
     ``fanout`` opts a command into ``--all-instances`` (#169 L1). It is an explicit
     allow-list, NOT inferred from ``fmt``: only genuine whole-target READ surveys
@@ -692,6 +708,7 @@ def command(
             "handler": fn,
             "help": help,
             "fmt": fmt,
+            "mutation": mutation,
             "target": target,
             "paged": paged,
             "address_filter": address_filter,
@@ -791,7 +808,7 @@ def _build_from_commands(root: BnArgumentParser) -> None:
         # A group node never carries the estimate flag, even when the node is also
         # registered as a leaf (the dual-role `types`/`exports`): see `_group_paths`
         # for the two live failure shapes that buys.
-        _common_io_options(cmd, default_format=spec["fmt"],
+        _common_io_options(cmd, default_format="json" if spec.get("mutation") else spec["fmt"],
                            estimable=(bool(spec.get("estimable"))
                                       and path not in group_paths))
         _instance_option(cmd)
@@ -824,6 +841,7 @@ def _build_from_commands(root: BnArgumentParser) -> None:
         cmd.set_defaults(
             handler=spec["handler"],
             _command_path=path,
+            _default_format=spec["fmt"],
             _slice_flags=tuple(
                 (option, action.dest)
                 for action in cmd._actions
@@ -875,9 +893,7 @@ def _render_result(
         artifact = dict(value)
         artifact.setdefault("ok", True)
         artifact.setdefault("spilled", False)
-        for key, val in (provenance or {}).items():   # #653.8
-            if val is not None:
-                artifact.setdefault(key, val)
+        stamp_artifact_provenance(artifact, provenance)
         sys.stdout.write(_apply_result_transform(
             lambda payload: render_envelope(payload, fmt), artifact,
             f"serialize the {stem} artifact envelope as {fmt}"))
@@ -1069,12 +1085,21 @@ def _guarded_transform(transform: Callable[[Any], Any] | None, what: str,
 _RESULT_ROW_KEY = "result"
 
 
+def _answering_instance(response: dict[str, Any], requested: str | None) -> str | None:
+    """Use the final reply's transport stamp, not a discovery peek or a prefix."""
+    instance = response.get("instance") if isinstance(response, dict) else None
+    if isinstance(instance, str) and instance.strip():
+        return instance
+    return requested if isinstance(requested, str) and requested.strip() else None
+
+
 def _emit_result(
     args: argparse.Namespace,
     result: Any,
     *,
     text_renderer: Callable[[Any], str] | None = None,
     stem: str,
+    instance: str | None = None,
 ) -> None:
     """Render a locally-built result for handlers that can't go through :func:`_call`.
 
@@ -1090,7 +1115,7 @@ def _emit_result(
     text_renderer = _guarded_transform(
         text_renderer, f"render the {stem} result as text",
         advice="Rerun with --format json to see the raw result.")
-    fmt = _resolve_output_format(args)
+    fmt = args.format
     if text_renderer is not None and fmt == "text":
         result = text_renderer(result)
     _render_result(
@@ -1098,6 +1123,7 @@ def _emit_result(
         fmt=fmt,
         out_path=args.out,
         stem=stem,
+        provenance={"instance": instance} if instance else None,
         # These handlers assemble their own result instead of going through
         # `_call`, so the hint has to be derived here too -- otherwise their
         # envelope falls back to the stem guesses while their stderr note uses the
@@ -1112,29 +1138,38 @@ def _emit_result(
 _REGEX_METACHARS = ".|()[]{}*+?^$\\"
 
 
-def _maybe_regex_hint(args: argparse.Namespace, result: Any, query: str | None) -> None:
-    """When a NON-regex search whose query contains regex metacharacters matched
-    nothing, nudge toward --regex on stderr -- the query was taken literally, so
-    a pattern like `init|fini` silently returns zero results with no clue (#122).
-    Suppressed when --regex/--exact is set or the query is plain text.
+def _regex_notes(
+    args: argparse.Namespace, result: Any, query: str | None,
+) -> tuple[str, ...]:
+    """Disclose a function search's matching mode and suggest --regex for a
+    literal miss with metacharacters (#122). Never suggest a pattern after a
+    retry, or when --regex/--exact is set.
 
     Deliberately NOT suppressed for --word (#694 item 7): the bridge's word-mode
     match is `\\b` + `re.escape(query)` + `\\b` (see
     `read_listing._search_functions`), i.e. still a literal token match, just
     boundary-anchored -- so "was matched literally" remains true and the nudge
     to add --regex is still good advice under --word."""
-    if not query or getattr(args, "regex", False) or getattr(args, "exact", False):
-        return
+    if query is None or not isinstance(result, dict):
+        return ()
+    if result.get("regex_fallback") is True:
+        # "." retries even when the literal pass found a subset of names.
+        reason = "" if query == "." else " matched no function literally;"
+        return (f'note: "{query}"{reason} retried as a regex (it contains '
+                "metacharacters). Add --exact for a literal match.",)
+    notes: tuple[str, ...] = ()
+    if result.get("regex_fallback") is False:
+        mode = "as a regex" if getattr(args, "regex", False) else "literally"
+        notes = (f'note: "{query}" matched no function {mode}; '
+                 "no regex fallback was attempted.",)
+    if getattr(args, "regex", False) or getattr(args, "exact", False):
+        return notes
     # Every collection read is now a {kind, items, total, ...} envelope (#275),
     # so "empty" is just total == 0 -- no bare-list special-case.
-    empty = isinstance(result, dict) and result.get("total") == 0
-    if not empty or not any(ch in query for ch in _REGEX_METACHARS):
-        return
-    print(
-        f'note: 0 matches; "{query}" was matched literally. It contains regex '
-        "metacharacters -- add --regex to match it as a pattern.",
-        file=sys.stderr,
-    )
+    if result.get("total") == 0 and any(ch in query for ch in _REGEX_METACHARS):
+        notes += (f'note: 0 matches; "{query}" was matched literally. It contains regex '
+                  "metacharacters -- add --regex to match it as a pattern.",)
+    return notes
 
 
 def _should_retry_as_regex(args: argparse.Namespace, result: Any, query: str) -> bool:
@@ -1181,7 +1216,9 @@ def _should_retry_as_regex(args: argparse.Namespace, result: Any, query: str) ->
         return False
     try:
         re.compile(query)
-    except re.error as exc:
+    except (re.error, OverflowError, ValueError, RecursionError) as exc:
+        # Repeat counts and nested groups can hit Python's numeric or
+        # recursion limits before the regex parser reports a pattern error.
         raise BridgeError(
             f"invalid regex-like search query {query!r}: {exc}; "
             "pass --exact to search for it literally"
@@ -1489,7 +1526,7 @@ def _empty_target_message(
     )
 
 
-def _implicit_target(args: argparse.Namespace) -> str:
+def _implicit_target(args: argparse.Namespace, *, strict: bool = False) -> str:
     """Resolve the single open target to its pinned ``target_id``, else refuse.
 
     Returns the stable ``target_id`` from the peek row -- never the volatile
@@ -1497,6 +1534,9 @@ def _implicit_target(args: argparse.Namespace) -> str:
     op a concurrent close/load between peek and act would land the operation
     on a DIFFERENT binary (#690 R3). View ids are never reused, so a stale
     pinned id fails as a safe unknown-selector error instead.
+
+    Close needs a strict peek: once pinned, the request bypasses the
+    bridge's own sole-target check, so a partial GUI listing is unsafe.
     """
     _require_nonempty_instance(args)
     # THE refusal for a broken ambient default, and the only one left: this
@@ -1513,7 +1553,7 @@ def _implicit_target(args: argparse.Namespace) -> str:
         raise BridgeError(_empty_target_message(args))
     response = send_request(
         "list_targets",
-        params={},
+        params={"strict": True} if strict else {},
         target=None,
         instance_id=getattr(args, "instance", None),
     )
@@ -2139,12 +2179,14 @@ def _mutate(
             and str(getattr(args, "format", "text")) in ("json", "ndjson"))
     )
     compact = summary or not detail
+    if preview is not None and not compact and getattr(args, "out", None):
+        # Only an explicit detail file opts out of the bridge's inline diff cap.
+        params["full_diffs"] = True
+        if detail_renderer is None:
+            detail_renderer = functools.partial(_render_mutation_text, full_diffs=True)
     if not getattr(args, "_format_explicit", False):
-        # These commands declare fmt="json" for back-compat of the parser default;
-        # mutations now render as TEXT by default, mirroring the read commands.
-        # --format controls the MEDIUM, --verbose/--summary the DETAIL. An explicit
-        # --format still wins, and an --out extension is still inferred downstream.
-        setattr(args, "format", "text")
+        # Use the same default as capabilities, not the legacy parser format.
+        args.format = args._default_format
     summary_text = functools.partial(
         _render_mutation_summary_text, save_command=lambda: _save_command(args))
     return _call(
@@ -2301,6 +2343,55 @@ def _contextualize_diagnostic_hints(
     return value
 
 
+def _request_with_regex_fallback(
+    args: argparse.Namespace,
+    op: str,
+    params: dict[str, Any],
+    *,
+    query: str | None,
+    timeout_kwargs: dict[str, Any],
+    **routing: Any,
+) -> dict[str, Any]:
+    """Return the final bridge reply, including the answering instance.
+
+    Each search (one survey row or one ordinary call) owns one budget. The
+    first send resolves its own timeout; only the retry gets the remainder
+    (#694). Keep the original routing and never mutate shared survey params.
+    """
+    budget = None
+    if query is not None:
+        budget = _resolve_timeout(
+            None, default=timeout_kwargs.get("default_timeout", DEFAULT_REQUEST_TIMEOUT))
+    deadline = time.monotonic() + budget if budget is not None else None
+    response = send_request(op, params=params, **routing, **timeout_kwargs)
+    if query is None:
+        return response
+
+    result = unwrap_result(response, op)
+    if not _should_retry_as_regex(args, result, query):
+        if isinstance(result, dict) and result.get("total") == 0:
+            result["regex_fallback"] = False
+        return response
+
+    retry_timeout = None
+    if deadline is not None:
+        retry_timeout = deadline - time.monotonic()
+        if retry_timeout <= 0:
+            raise BridgeError(
+                f"Timed out before the regex-fallback retry for {op!r}; the "
+                f"{budget:g}s end-to-end request budget was already spent on "
+                "the literal search (raise BN_REQUEST_TIMEOUT to allow both)"
+            )
+    response = send_request(
+        op, params={**params, "regex": True}, **routing,
+        timeout=retry_timeout, resolved=True,
+    )
+    result = unwrap_result(response, op)
+    if isinstance(result, dict):
+        result["regex_fallback"] = True
+    return response
+
+
 def _call(
     args: argparse.Namespace,
     op: str,
@@ -2379,6 +2470,7 @@ def _call(
             allow_implicit_target=allow_implicit_target,
             text_renderer=text_renderer,
             timeout_kwargs=timeout_kwargs,
+            regex_fallback_query=regex_fallback_query,
             stem=stem,
             route_rendered_commands=route_rendered_commands,
         )
@@ -2391,27 +2483,14 @@ def _call(
     # The selector this request actually routed with (an implicit sole
     # target resolves to its target_id), for advice printed after it.
     args._resolved_target = target
-    # One end-to-end deadline for this call, resolved exactly once (#694 item
-    # 8). Without it, the literal request below and the regex-fallback retry
-    # further down each re-resolve BN_REQUEST_TIMEOUT from scratch, so a single
-    # command could run for up to double its declared budget. `budget` mirrors
-    # what the literal `send_request` call below resolves for itself (it is not
-    # passed `timeout=`/`resolved=True` -- its own resolution IS where this
-    # deadline's clock starts); only the retry, which runs strictly after,
-    # needs to be handed the shrinking remainder.
-    budget = _resolve_timeout(
-        None,
-        default=op_default_timeout if op_default_timeout is not None else DEFAULT_REQUEST_TIMEOUT,
-    )
-    deadline = time.monotonic() + budget if budget is not None else None
     try:
-        response = send_request(
-            op,
-            params=request_params,
+        response = _request_with_regex_fallback(
+            args, op, request_params,
+            query=regex_fallback_query,
+            timeout_kwargs=timeout_kwargs,
             target=target,
             instance_id=getattr(args, "instance", None),
             spawn_missing_named=spawn_missing_named,
-            **timeout_kwargs,
         )
     except BridgeError as exc:
         if contextual_hints:
@@ -2428,62 +2507,14 @@ def _call(
         answering = response.get("instance")
         if isinstance(answering, str) and answering:
             result["instance"] = answering
-    # Auto-regex fallback (#291.3): a metacharacter query that matched nothing
-    # literally is almost always meant as a pattern. Retry it once as a regex and
-    # disclose the switch, instead of returning a confident literal `none`. Only
-    # re-sends when the literal pass came back empty, so a query that DID match is
-    # untouched.
-    if regex_fallback_query is not None and _should_retry_as_regex(args, result, regex_fallback_query):
-        retry_params = dict(request_params)
-        retry_params["regex"] = True
-        retry_timeout = None
-        if deadline is not None:
-            retry_timeout = deadline - time.monotonic()
-            if retry_timeout <= 0:
-                raise BridgeError(
-                    f"Timed out before the regex-fallback retry for {op!r}; the "
-                    f"{budget:g}s end-to-end request budget was already spent on "
-                    "the literal search (raise BN_REQUEST_TIMEOUT to allow both)"
-                )
-        response = send_request(
-            op,
-            params=retry_params,
-            target=target,
-            instance_id=getattr(args, "instance", None),
-            spawn_missing_named=spawn_missing_named,
-            timeout=retry_timeout,
-            resolved=True,
-        )
-        result = unwrap_result(response, op)
-        # An in-band marker so a --format json consumer (which reads stdout, not
-        # the stderr note below) can tell the result set came from a regex
-        # fallback rather than a literal match (#291.3 review).
-        if isinstance(result, dict):
-            result["regex_fallback"] = True
-        print(
-            f'note: "{regex_fallback_query}" matched no function literally; retried as '
-            f"a regex (it contains metacharacters). Add --exact for a literal match.",
-            file=sys.stderr,
-        )
-        regex_hint_query = None  # the retry supersedes the add-`--regex` nudge
-    elif (
-        regex_fallback_query is not None
-        and isinstance(result, dict)
-        and result.get("total") == 0
-    ):
-        result["regex_fallback"] = False
-        print(
-            f'note: "{regex_fallback_query}" matched no function literally; '
-            "no regex fallback was attempted.",
-            file=sys.stderr,
-        )
     # Exit code is computed on the ORIGINAL result (it reads the full results
     # list); a result_transform (e.g. #408 --summary) only changes what is
     # rendered, never the verification-aware exit code.
     exit_code = result_exit_code(result) if result_exit_code is not None else 0
     # No bare-list CLI-side truncation: every paged read returns a {items, total,
     # offset, limit, returned, has_more} envelope and pages bridge-side (#275).
-    _maybe_regex_hint(args, result, regex_hint_query)
+    for note in _regex_notes(args, result, regex_fallback_query or regex_hint_query):
+        print(note, file=sys.stderr)
     _maybe_offset_hint(args, result, offset_hint_identifier)
     # The RAW bridge result, captured BEFORE any transform runs (#693 item 4).
     # `spill_status` and `truncation_note` -- both evaluated further down, and
@@ -2498,7 +2529,7 @@ def _call(
         # the exit-code helper ever runs its transform, so on that path this is
         # the first place the result is parsed.
         result = result_transform(result)
-    fmt = _resolve_output_format(args)
+    fmt = args.format
     # Derived from the flags recorded when this command's parser was built, so
     # every flag the note and the envelope's `rerun` offer is one THIS command
     # accepts (dogfood pass 3: the hand-maintained lists disagreed and named
@@ -2510,6 +2541,13 @@ def _call(
                 result = text_renderer(result)
         else:
             result = text_renderer(result)
+    # A bare refresh resolves its target inside the bridge's reservation.
+    # Read the resulting identity from the raw reply even for text artifacts.
+    if op == "refresh" and target is None and isinstance(spill_context, dict):
+        refreshed = spill_context.get("target")
+        target_id = refreshed.get("target_id") if isinstance(refreshed, dict) else None
+        if isinstance(target_id, str) and target_id.strip():
+            target = target_id
     spilled = _render_result(
         result,
         fmt=fmt,
@@ -2527,10 +2565,14 @@ def _call(
             (spill_status(spill_context), spill_status_renderer)
             if spill_status is not None else None
         ),
-        # #653.8: stamp WHICH target/instance produced the artifact, so a stale or
-        # foreign `--out` file is detectable by inspection rather than by
-        # recognising unrelated symbol names.
-        provenance={"target": target, "instance": getattr(args, "instance", None)},
+        # An ambient target can also be present on project-wide commands and
+        # loads. Only stamp a selector the op uses; close, save and refresh
+        # allow the bridge to resolve it, so do not require one here.
+        provenance={
+            "target": target if require_target or op in (
+                "close_binary", "save_database", "refresh") else None,
+            "instance": _answering_instance(response, getattr(args, "instance", None)),
+        },
         slice_hint=slice_hint,
         # paged_spill is the "--limit/--offset to page" spill hint, set by the
         # commands (function list/search) that page bridge-side (#59).
@@ -2565,6 +2607,7 @@ def _fanout_call(
     text_renderer: Callable[[Any], str] | None,
     timeout_kwargs: dict[str, Any],
     stem: str,
+    regex_fallback_query: str | None = None,
     route_rendered_commands: bool = False,
 ) -> int:
     """Run *op* across every running bridge instance (``--all-instances``) and/or
@@ -2689,15 +2732,12 @@ def _fanout_call(
         for tsel in plan["tsels"]:
             units.append(("work", (iid, tsel)))
 
-    # Default-page notes per executed (instance, target), for stderr (#1037.4).
-    page_notes: dict[tuple[Any, Any], str] = {}
-
     def _run_one(item: tuple[Any, Any]) -> dict[str, Any]:
-        iid, tsel = item
+        iid, target = item
         row: dict[str, Any] = {"instance": iid}
         start = time.monotonic()
         try:
-            if tsel is None:
+            if target is None:
                 sub = argparse.Namespace(**vars(args))
                 sub.instance = iid
                 sub.all_instances = False  # per-(instance,target) call is a normal single call
@@ -2706,23 +2746,19 @@ def _fanout_call(
                     sub, require_target=require_target,
                     allow_implicit_target=allow_implicit_target,
                 )
-            else:
-                target = tsel
-            response = send_request(
-                op, params=request_params, target=target, instance_id=iid, **timeout_kwargs
+            response = _request_with_regex_fallback(
+                args, op, request_params,
+                query=regex_fallback_query,
+                timeout_kwargs=timeout_kwargs,
+                target=target, instance_id=iid,
             )
-            row.update({"target": target, "ok": True,
+            iid = _answering_instance(response, iid)
+            row.update({"target": target, "instance": iid, "ok": True,
                         _RESULT_ROW_KEY: unwrap_result(response, op)})
-            # #1037 item 4 review: the default-page note for THIS row, decided
-            # from the same reply (the helper is pure), kept beside the rows
-            # rather than in them so the fan-out envelope keeps its shape.
-            note = _default_page_note(args, unwrap_result(response, op))
-            if note:
-                page_notes[(iid, target)] = note
         except BridgeError as exc:
             # The row's error is a refusal for ONE (instance, target) call, so
             # its listing rows are respelled as that call (#1033 item 1).
-            row.update({"target": tsel, "ok": False,
+            row.update({"target": target, "ok": False,
                         "error": _target_hint_message(args, str(exc), fanout=True, instance=iid)})
         # Per-row wall-clock so an agent can see WHERE a broad survey spent its
         # time, not just that it felt slow (#417).
@@ -2750,6 +2786,11 @@ def _fanout_call(
         rows.append(payload if kind == "error" else next(executed_iter))
 
     ok_count = sum(1 for r in rows if r.get("ok"))
+    # Never attribute a survey to one target. Even a single implicit route can
+    # yield different responders, so require agreement across the rows.
+    survey_instance = rows[0]["instance"] if ok_count and len(instance_ids) == 1 else None
+    if survey_instance and any(row["instance"] != survey_instance for row in rows):
+        survey_instance = None
     result = {"kind": "fanout", "command": op, "count": len(rows),
               "ok_count": ok_count, "instances": rows}
     # Surface the slowest rows so an agent knows where a long survey went (#417).
@@ -2766,7 +2807,7 @@ def _fanout_call(
         # multi-target instance (so the row count > instance count is understood,
         # not read as a duplicate/bug).
         result["auto_expanded_instances"] = auto_expanded
-    fmt = _resolve_output_format(args)
+    fmt = args.format
     rendered: Any = result
     if fmt == "text":
         rendered = _render_fanout_text(result, inner_renderer=text_renderer,
@@ -2774,22 +2815,29 @@ def _fanout_call(
     _render_result(
         rendered, fmt=fmt, out_path=args.out, stem=stem or "fanout",
         spill_label="fanout", spill_context=result, paged=True,
+        provenance={"instance": survey_instance},
         slice_hint=_slice_hint_for_args(args, fmt),
         # #796: a fan-out is a survey of whole targets, so "how big is this going
         # to be" is exactly the question it should be able to answer without
         # dumping every instance's rows.
         estimate_only=bool(getattr(args, "estimate_output", False)),
     )
-    # #1037 item 4 review: a fan-out is the bulk-listing surface, so each
-    # successful row the DEFAULT page cut short gets the same stderr note as a
-    # single-target read, naming the row it describes.
-    if not getattr(args, "estimate_output", False):
-        for row in rows:
-            note = page_notes.get((row.get("instance"), row.get("target")))
-            if note:
-                where = ", ".join(part for part in (
-                    f"instance {row['instance']}" if row.get("instance") else "",
-                    f"target {row.get('target')}") if part)
+    # Emit notes in survey order, not worker completion order. Both the
+    # matching disclosure and the page note describe the final reply.
+    for row in rows:
+        if not row.get("ok"):
+            continue
+        value = unwrap_result(row, op)
+        notes = _regex_notes(args, value, regex_fallback_query)
+        if not getattr(args, "estimate_output", False):
+            page_note = _default_page_note(args, value)
+            if page_note:
+                notes += (page_note,)
+        if notes:
+            where = ", ".join(part for part in (
+                f"instance {row['instance']}" if row.get("instance") else "",
+                f"target {row.get('target')}") if part)
+            for note in notes:
                 print(note.replace("note: ", f"note: {where}: ", 1), file=sys.stderr)
     # Exit non-zero when EVERY instance failed, so a scripted consumer keying on
     # the exit code doesn't read a total failure as success (#169 L1 review). A
@@ -3334,6 +3382,9 @@ def main(argv: list[str] | None = None) -> int:
     hint_argv = _target_hint_argv(args, parser)
     args._target_hint_argv = hint_argv
     args._target_hint_command = "bn " + shlex.join(hint_argv)
+    # Resolve once before handlers decide whether to page a request or
+    # reject a text-only flag. Rendering and errors use that same format.
+    args.format = _resolve_output_format(args)
 
     try:
         return handler(args)

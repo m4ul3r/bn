@@ -36,9 +36,8 @@ from ..formatters import (
     _render_project_finding_check_text,
     _render_project_finding_types_text,
 )
-from ..mutation_statuses import FAILED_MUTATION_STATUSES
 from ..transport import BridgeError, REFRESH_REQUEST_TIMEOUT, _format_instance_choices
-from .admin import _associate_project_roots
+from .admin import _associate_project_roots, _project_load_link_failed
 
 
 def _canonical_project_path(raw: str) -> str:
@@ -71,7 +70,7 @@ def _pin_instance(instance: Any) -> str:
     """Pin the instance by SELECTOR, as `bn instance use` does: the fixed GUI
     bridge has instance_id=None and a None pin would delete the key."""
     selector = cli.instance_selector(instance)
-    cli.session_state.update(instance_id=selector)
+    cli.session_state.pin_instance(selector)
     return selector
 
 
@@ -121,7 +120,7 @@ def _attach_or_open(args: argparse.Namespace, path: str, op: str,
     pinned = answered if isinstance(answered, str) and answered else getattr(args, "instance", None)
     if pinned:
         _associate_project_roots(pinned, [os.getcwd()])
-        cli.session_state.update(instance_id=pinned)
+        cli.session_state.pin_instance(pinned)
         if isinstance(result, dict):
             result.setdefault("instance", pinned)
     return result, pinned, False
@@ -140,12 +139,12 @@ _INSTANCE_ID_ARG = arg("--instance-id", dest="instance", default=argparse.SUPPRE
 def _project_open(args: argparse.Namespace) -> int:
     cli._require_nonempty_instance(args)
     path = _canonical_project_path(args.path)
-    result, _pinned, attached = _attach_or_open(args, path, "project_open", {"path": path},
-                                                "project-open")
+    result, pinned, attached = _attach_or_open(args, path, "project_open", {"path": path},
+                                               "project-open")
     cli._emit_result(
         args, result,
         text_renderer=_render_project_attach_text if attached else _render_project_info_text,
-        stem="project-open")
+        stem="project-open", instance=pinned)
     return 0
 
 
@@ -332,6 +331,7 @@ def _project_init(args: argparse.Namespace) -> int:
         "sync_error": None,
     }
     rc = 0
+    answering = pinned
     if not args.no_libs and plan["platform"] != "unknown":
         try:
             response = cli.send_request(
@@ -340,13 +340,15 @@ def _project_init(args: argparse.Namespace) -> int:
                 instance_id=pinned,
             )
             result["sync"] = cli.unwrap_result(response, "project_sync_libs")
+            answering = cli._answering_instance(response, pinned)
         except BridgeError as exc:
             # The project IS open (and pinned); only the import step failed.
             # Partial, like `session start`: the summary so far, then exit 1.
             result["sync_error"] = str(exc)
             print(f"error: project_sync_libs: {exc}", file=sys.stderr)
             rc = 1
-    cli._emit_result(args, result, text_renderer=_render_project_init_text, stem="project-init")
+    cli._emit_result(args, result, text_renderer=_render_project_init_text, stem="project-init",
+                     instance=answering)
     return rc
 
 
@@ -388,7 +390,7 @@ def _project_libs(args: argparse.Namespace) -> int:
 
 @command("project", "link",
          help="Bind the target's imported symbols to the project libraries that export them",
-         target=True, fmt="json",
+         target=True, mutation=True,
          args=[
              preview_arg("Plan the links and report them without writing"),
              arg("--relink", action="store_true",
@@ -470,10 +472,7 @@ def _project_files(args: argparse.Namespace) -> int:
 
 
 def _project_load_exit_code(result: Any) -> int:
-    link = result.get("link")
-    if link is None:
-        return 0
-    return 3 if link.get("status") in FAILED_MUTATION_STATUSES or link.get("success") is False else 0
+    return 3 if _project_load_link_failed(result) else 0
 
 
 @command("project", "load", help="Open a project file as a target",

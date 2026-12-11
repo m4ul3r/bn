@@ -12,7 +12,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from _bridge_fakes import _load_bridge, _register_views
+from _bridge_fakes import _RawView, _load_bridge, _register_views
 from _project_fakes import FakeProject, FakeProjectFile, SQLITE_MAGIC
 from test_bridge_project import FakeView
 
@@ -1133,6 +1133,300 @@ def test_link_records_providers_and_delete_refuses_a_linked_provider_1078(world)
         "project_file_id": saved["project_file_id"], "project_path": "/app.bndb",
         "libraries": ["libcodec.so.1.2"], "open": True, "selector": "app.bndb",
     }]
+
+
+def test_transitive_provider_guard_follows_saved_target_across_reopen(world):
+    w = world
+    parent = library(w, "/lib/libparent.so", info=elf(
+        w, needed=["libchild.so", "libunused.so"]))
+    child = library(w, "/lib/libchild.so", info=elf(w, exports=exports("deep")), database=True)
+    unused = library(w, "/lib/libunused.so", info=elf(w, exports=exports("deep")))
+    manager = w.instance.projects
+    database = manager.resolve_file("/lib/libchild.so.bndb")
+    bv = target(w, [parent.name], ["deep"])
+
+    assert link(w, dry_run=True)["scope"] == [parent.name, child.name, unused.name]
+    assert not manager.get_links()["targets"]
+    assert link(w)["linked"] == 1
+    assert bv.locations[0].library.backing_file is database
+    assert manager.get_links()["targets"][bv.project_file.id]["providers"] == {
+        parent.name: parent.id, child.name: database.id,
+    }
+    assert _delete(w, unused.id)["ok"] is True
+    assert "/app (open as app; libchild.so)" in _delete(w, database.id)["error"]
+
+    saved = w.instance._save_database("app")
+    assert "/app.bndb (open as app.bndb; libchild.so)" in _delete(w, database.id)["error"]
+    w.instance._project_close()
+    manager.open(str(w.root), self_pid=os.getpid())
+    assert "/app.bndb (saved database; libchild.so)" in _delete(w, database.id)["error"]
+    forced = _delete(w, child.id, force=True)
+    assert forced["result"]["dependents"] == [{
+        "project_file_id": saved["project_file_id"], "project_path": "/app.bndb",
+        "libraries": [child.name], "open": False, "selector": None,
+        "provider_path": "/lib/libchild.so.bndb",
+    }]
+
+
+def _database_view(w, raw, saved, needed, symbols=()):
+    bv = LinkView(w.instance.projects.resolve_file(saved["project_file_id"]), needed, symbols)
+    bv.file.original_filename = raw.file.filename
+    bv.file.has_database = True
+    bv.file.raw = _RawView(Path(raw.file.filename).read_bytes())
+    w.bn.load = lambda pf, **kw: bv
+    return bv
+
+
+def test_load_recovers_actual_transitive_provider_from_already_linked_location(world):
+    w = world
+    parent = library(w, "/lib/libparent.so", info=elf(w, needed=["libchild.so"]))
+    candidate = library(w, "/first/libchild.so", info=elf(w, exports=exports("deep")))
+    bound = library(w, "/other/libchild.so", info=elf(w, exports=exports("deep")))
+    raw = target(w, [parent.name], ["deep"])
+    saved = w.instance._save_database("app")
+    w.instance._project_close()
+    manager = w.instance.projects
+    manager.open(str(w.root), self_pid=os.getpid())
+    # A database from before #1146 has the binding but no record of the child.
+    bv = _database_view(w, raw, saved, [parent.name], ["deep"])
+    bv.externals[parent.name]._backing_file = parent
+    child = bv.add_external_library(bound.name)
+    child._backing_file = bound
+    bv.locations[0]._library = child
+
+    result = w.instance._project_load("app")
+
+    assert result["link"]["status"] == "noop" and result["link"]["already_linked"] == 1
+    assert _delete(w, candidate.id)["ok"] is True
+    assert "/app.bndb (open as app.bndb; libchild.so)" in _delete(w, bound.id)["error"]
+    w.instance._project_close()
+    manager.open(str(w.root), self_pid=os.getpid())
+    assert "/app.bndb (saved database; libchild.so)" in _delete(w, bound.id)["error"]
+
+
+@pytest.mark.parametrize("snapshot", [False, True], ids=["discard", "save"])
+def test_relink_protects_saved_and_live_children_until_snapshot_or_discard(world, snapshot):
+    w = world
+    parent = library(w, "/lib/libparent.so", info=elf(
+        w, needed=["libold.so", "libnew.so"]))
+    old = library(w, "/lib/libold.so", info=elf(w, exports=exports("deep")))
+    new = library(w, "/lib/libnew.so", info=elf(w, exports=exports("deep")))
+    bv = target(w, [parent.name], ["deep"])
+    assert link(w)["linked"] == 1
+    assert bv.locations[0].library.backing_file is old
+    saved = w.instance._save_database("app")
+    bv.file.has_database = True
+
+    # The old provider stops exporting the only symbol bound to it.
+    w.infos[old.path_on_disk].exports.clear()
+    assert link(w, relink=True)["relinked"] == 1
+    assert bv.locations[0].library.backing_file is new
+    assert link(w)["status"] == "noop"
+    bv.file.save_auto_snapshot = lambda: False
+    with pytest.raises(RuntimeError, match="snapshot"):
+        w.instance._save_database("app")
+    for child in (old, new):
+        assert f"/app.bndb (open as app.bndb; {child.name})" in _delete(w, child.id)["error"]
+
+    if snapshot:
+        bv.file.save_auto_snapshot = lambda: True
+        assert w.instance._save_database("app")["mode"] == "snapshot"
+        assert _delete(w, old.id)["ok"] is True
+    w.instance._project_close(force=not snapshot)
+    w.instance.projects.open(str(w.root), self_pid=os.getpid())
+    if not snapshot:
+        assert _delete(w, new.id)["ok"] is True
+    retained = new if snapshot else old
+    assert f"/app.bndb (saved database; {retained.name})" in _delete(w, retained.id)["error"]
+    assert _delete(w, retained.id, force=True)["result"]["dependents"] == [{
+        "project_file_id": saved["project_file_id"], "project_path": "/app.bndb",
+        "libraries": [retained.name], "open": False, "selector": None,
+    }]
+
+
+@pytest.mark.parametrize("read_error", [False, True], ids=["rejected-write", "readback-error"])
+def test_failed_first_relink_does_not_replace_saved_provider_on_retry(world, read_error):
+    w = world
+    old = library(w, "/other/libparent.so")
+    raw = target(w, [old.name])
+    assert link(w)["success"]
+    saved = w.instance._save_database("app")
+    w.instance._project_close()
+    manager = w.instance.projects
+    manager.open(str(w.root), self_pid=os.getpid())
+    new = library(w, "/first/libparent.so", info=elf(w, exports=exports("extra")))
+    bv = _database_view(w, raw, saved, [old.name], ["extra"])
+    bv.externals[old.name]._backing_file = old
+    w.instance._project_load("app", link=False)
+    locations = bv.get_external_locations
+
+    def broken_readback():
+        if bv.externals[old.name].backing_file is new:
+            raise RuntimeError("cannot enumerate after rebinding")
+        return locations()
+
+    if read_error:
+        bv.get_external_locations = broken_readback
+    else:
+        bv.locations[0].reject = True
+    result = link(w, relink=True)
+    assert result["status"] == ("internal_error" if read_error else "verification_failed")
+    assert bv.externals[old.name].backing_file is new
+    assert "unverified" in _delete(w, new.id)["error"]
+    assert "unverified" in _delete(w, old.id)["error"]
+    bv.file.save_auto_snapshot = lambda: pytest.fail("unverified bindings reached the database")
+    with pytest.raises(RuntimeError, match="unverified"):
+        w.instance._save_database("app")
+    bv.get_external_locations = locations
+    bv.locations[0].reject = False
+    assert link(w, relink=True)["success"]
+    assert "linked provider" in _delete(w, new.id)["error"]
+    w.instance._project_close(force=True)
+    manager.open(str(w.root), self_pid=os.getpid())
+    assert "saved database" in _delete(w, old.id)["error"]
+    assert _delete(w, new.id)["ok"]
+
+
+@pytest.mark.parametrize("retry", [False, True], ids=["discard", "retry"])
+@pytest.mark.parametrize("reject_write", [1, 2])
+def test_snapshot_metadata_failure_guards_every_persisted_provider(
+    world, monkeypatch, reject_write, retry,
+):
+    w = world
+    old = library(w, "/other/libparent.so")
+    bv = target(w, [old.name])
+    assert link(w)["success"]
+    w.instance._save_database("app")
+    bv.file.has_database = True
+    new = library(w, "/first/libparent.so")
+    assert link(w, relink=True)["success"]
+    assert bv.externals[old.name].backing_file is new
+    snapshots = []
+    bv.file.save_auto_snapshot = lambda: snapshots.append(True) or True
+    store = w.project.store_metadata
+    writes = []
+
+    def reject(key, value):
+        writes.append(key)
+        return False if len(writes) == reject_write else store(key, value)
+
+    monkeypatch.setattr(w.project, "store_metadata", reject)
+    with pytest.raises(RuntimeError, match="metadata"):
+        w.instance._save_database("app")
+    assert len(snapshots) == reject_write - 1
+    assert w.instance.targets.is_dirty(bv)
+    if retry:
+        assert w.instance._save_database("app")["mode"] == "snapshot"
+        assert _delete(w, old.id)["ok"]
+    w.instance._project_close(force=True)
+    w.instance.projects.open(str(w.root), self_pid=os.getpid())
+    persisted = old if reject_write == 1 and not retry else new
+    assert "saved database" in _delete(w, persisted.id)["error"]
+
+
+def test_unsaved_auto_link_keeps_old_and_new_backings_for_same_direct_name(world):
+    w = world
+    original = library(w, "/other/libparent.so")
+    raw = target(w, [original.name])
+    assert link(w)["rebound"] == 1
+    saved = w.instance._save_database("app")
+    w.instance._project_close()
+    manager = w.instance.projects
+    manager.open(str(w.root), self_pid=os.getpid())
+    replacement = library(w, "/first/libparent.so")
+    bv = _database_view(w, raw, saved, [original.name])
+    bv.externals[original.name]._backing_file = original
+    assert w.instance._project_load("app")["link"]["rebound"] == 1
+    assert bv.externals[original.name].backing_file is replacement
+    for provider in (original, replacement):
+        assert "linked provider of 1 target(s)" in _delete(w, provider.id)["error"]
+
+    # Auto-linking leaves the view clean but never snapshots the database.
+    w.instance._project_close()
+    manager.open(str(w.root), self_pid=os.getpid())
+    assert _delete(w, replacement.id)["ok"] is True
+    assert "/app.bndb (saved database; libparent.so)" in _delete(w, original.id)["error"]
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["raw", "database"])
+def test_relink_refuses_new_soname_alias_after_forced_transitive_delete(world, reopen):
+    w = world
+    parent = library(w, "/lib/libparent.so", info=elf(w, needed=["libchild.so.1"]))
+    child = library(w, "/lib/libchild.so.1", info=elf(w, exports=exports("deep")))
+    raw = target(w, [parent.name], ["deep"])
+    assert link(w)["linked"] == 1
+    if reopen:
+        saved = w.instance._save_database("app")
+        w.instance._project_close()
+        w.instance.projects.open(str(w.root), self_pid=os.getpid())
+    forced = _delete(w, child.id, force=True)
+    assert forced["result"]["dependents"][0]["libraries"] == [child.name]
+    # A sync removes even the deleted filename from the inventory. Only
+    # the recorded transitive binding distinguishes this from a first link.
+    del w.meta["libs"][child.id]
+    alias = library(w, "/lib/libchild.so", names=["libchild.so", child.name],
+                    info=elf(w, soname=child.name, exports=exports("deep")))
+    w.meta["libs"][alias.id]["sha256"] = "different"
+    w.instance.projects.set_rootfs(w.meta)
+    if reopen:
+        bv = _database_view(w, raw, saved, [parent.name], ["deep"])
+        bv.externals[parent.name]._backing_file = parent
+        bv.locations[0]._library = bv.add_external_library(child.name)
+        assert w.instance._project_load("app")["link"]["rebound"] == 0
+    else:
+        bv = raw
+        bv.externals[child.name]._backing_file = None
+
+    for preview in (True, False, False):
+        result = link(w, relink=True, dry_run=preview)
+        assert result["rebound"] == 0 and result["scope"] == [parent.name]
+        assert any(child.id in note and "alias-only candidate" in note for note in result["notes"])
+        assert bv.externals[child.name].backing_file is None
+    assert _delete(w, alias.id)["ok"] is True
+
+
+def test_transitive_alias_with_same_content_reports_replaced_provider(world):
+    w = world
+    versioned, alias = _soname_pair(w, same_content=True)
+    parent = library(w, "/lib/libparent.so", info=elf(w, needed=[versioned.name]))
+    bv = target(w, [parent.name], ["decode"])
+    assert link(w)["linked"] == 1
+    assert _delete(w, versioned.id, force=True)["ok"] is True
+    bv.externals[versioned.name]._backing_file = None
+
+    result = link(w, relink=True)
+
+    assert result["rebinds"] == [{
+        "name": versioned.name, "from_id": versioned.id, "from_path": None,
+        "to_id": alias.id, "to_path": "/opt/vendor/lib/libcodec.so",
+    }]
+    assert bv.locations[0].library.backing_file is alias
+    assert "linked provider" in _delete(w, alias.id)["error"]
+
+
+def test_relink_drops_transitive_provider_only_when_last_location_moves(world):
+    w = world
+    parent = library(w, "/lib/libparent.so", info=elf(w, needed=["libchild.so"]))
+    child = library(w, "/lib/libchild.so", info=elf(w, exports=exports("deep", "other")))
+    bv = target(w, [parent.name], ["deep", "other"])
+    bv.locations[0].reject = True
+    assert link(w)["status"] == "verification_failed"
+    assert not w.instance.projects.get_links()["targets"]
+    bv.locations[0].reject = False
+    result = link(w)
+    assert result["linked"] == 1 and result["already_linked"] == 1
+    assert _delete(w, child.id)["ok"] is False
+
+    w.infos[bv.file.filename].import_libraries["deep"] = parent.name
+    result = link(w, relink=True)
+    assert result["relinked"] == 1 and result["already_linked"] == 1
+    assert bv.locations[0].library.backing_file is parent
+    assert bv.locations[1].library.backing_file is child
+    assert _delete(w, child.id)["ok"] is False
+
+    w.infos[bv.file.filename].import_libraries["other"] = parent.name
+    assert link(w, relink=True)["relinked"] == 1
+    assert _delete(w, child.id)["ok"] is True
 
 
 def test_unread_version_requirements_never_guess_unrelated_exports(world):

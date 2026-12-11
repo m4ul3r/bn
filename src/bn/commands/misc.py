@@ -586,6 +586,10 @@ def _read_raw_bytes(args: argparse.Namespace, address: str) -> int:
             out_path=args.out,
             fmt=args.format,
             summary=summary,
+            provenance={
+                "target": target,
+                "instance": cli._answering_instance(response, getattr(args, "instance", None)),
+            },
         )
         sys.stdout.write(result.rendered)
     else:

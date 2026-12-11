@@ -18,7 +18,7 @@ from ..formatters import (
     _render_structured_il_text,
     _render_xrefs_any_text,
     _render_xrefs_text,
-    _quick_partial_prefix,
+    _partial_analysis_prefix,
     _render_decompile_warnings,
     _resolution_note,
     _slice_text_lines,
@@ -277,7 +277,7 @@ def _function_info(args: argparse.Namespace) -> int:
 
 @command("function", "create",
          help="Create and analyze a function at an address auto-analysis missed",
-         target=True, fmt="json",
+         target=True, mutation=True,
          args=[
              preview_arg("Create, verify, then revert without committing"), *mutation_output_args(),
              arg("address", help="Address of the function entry point (hex or decimal)"),
@@ -308,7 +308,7 @@ def _function_create(args: argparse.Namespace) -> int:
 
 @command("function", "delete",
          help="Remove a function and suppress its recreation; no clean undo",
-         target=True, fmt="json",
+         target=True, mutation=True,
          args=[preview_arg("Refused before writing: deletion has no clean undo"),
                *mutation_output_args(),
                arg("address", help="Exact function entry address (hex or decimal)")])
@@ -320,9 +320,8 @@ def _function_delete(args: argparse.Namespace) -> int:
 def _require_text_format(args: argparse.Namespace, flag: str) -> None:
     """Reject display-only flags outside text mode instead of ignoring them.
 
-    Flags like --lines and xrefs --limit only affect the text renderer; JSON
-    and ndjson output always carry the full payload, so silently accepting
-    them would misrepresent what the caller asked for.
+    Decompile and IL slice rendered text, not the structured payload.
+    Silently accepting --lines in machine formats would lose the slice.
     """
     if args.format != "text":
         raise BridgeError(f"{flag} only applies to --format text")
@@ -506,7 +505,7 @@ def _decompile(args: argparse.Namespace) -> int:
         # `warnings` list, so text mode stated nothing was wrong. Lead with the
         # view-level state -- `analysis_skipped` is a PER-FUNCTION flag and is
         # False here, so it cannot carry this.
-        return _quick_partial_prefix(value, "decompile") + _resolution_note(value) + text
+        return _partial_analysis_prefix(value, "decompile") + _resolution_note(value) + text
 
     identifiers = list(args.identifier)
     shared = {

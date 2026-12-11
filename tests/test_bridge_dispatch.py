@@ -7499,6 +7499,44 @@ def test_close_binary_all_refuses_when_allcontexts_fails_even_if_activecontext_r
     assert view_a.closed
 
 
+def test_cli_close_requires_complete_gui_listing_before_pinning(monkeypatch, tmp_path, capsys):
+    """#1145: the active window alone cannot prove a view or basename is unique."""
+    import bn.cli
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    _hermetic_registry(instance, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bn.cli.session_state, "read", lambda: {})
+    visible = _ClosableBV("/proj/alpha.so", session_id="11")
+    ui = _gui_with_focused_tab(monkeypatch, bridge, visible)
+
+    def broken_contexts():
+        raise RuntimeError("transient allContexts() failure")
+
+    def send(op, *, params=None, target=None, **kwargs):
+        response = instance.dispatch({"op": op, "params": params, "target": target})
+        if not response["ok"]:
+            raise bn.cli.BridgeError(response["error"])
+        return response
+
+    monkeypatch.setattr(ui.UIContext, "allContexts", broken_contexts)
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    assert bn.cli.main(["target", "list", "--format", "json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["items"]
+    assert [row["filename"] for row in rows] == ["/proj/alpha.so"]
+
+    for argv in (["close"], ["close", "-t", "active"], ["target", "close", "active"],
+                 ["close", "alpha.so"]):
+        assert bn.cli.main(argv) == 2, argv
+        assert "Unable to enumerate every open BinaryView tab" in capsys.readouterr().err
+        assert not visible.closed
+
+    # A concrete selector does not depend on the count.
+    assert bn.cli.main(["close", "-t", rows[0]["target_id"]]) == 0
+    assert visible.closed
+
+
 def test_collect_open_views_survives_activecontext_raising(monkeypatch):
     # The activeContext() fallback used to run unguarded, so a UI query that
     # raised there propagated a raw exception out of every read that walks the

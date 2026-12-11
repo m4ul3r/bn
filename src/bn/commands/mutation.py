@@ -25,8 +25,8 @@ _RENAME_ARGS = [
 @command("rename",
          help="Rename a function or data symbol (alias for `symbol rename`; "
               "use `local rename` / `struct field rename` for locals and fields)",
-         target=True, fmt="json", args=_RENAME_ARGS)
-@command("symbol", "rename", help="Rename a symbol", target=True, fmt="json", args=_RENAME_ARGS)
+         target=True, mutation=True, args=_RENAME_ARGS)
+@command("symbol", "rename", help="Rename a symbol", target=True, mutation=True, args=_RENAME_ARGS)
 def _symbol_rename(args: argparse.Namespace) -> int:
     # Refuse empty names and actual controls before sending any op (#363/#923).
     # Printable punctuation, including literal quote characters, is a name.
@@ -109,7 +109,7 @@ def _comment_locator(args: argparse.Namespace, verb: str) -> tuple[str | None, s
     return address, function
 
 
-@command("comment", "set", help="Set a comment", target=True, fmt="json",
+@command("comment", "set", help="Set a comment", target=True, mutation=True,
          args=[
              preview_arg(), *mutation_output_args(),
              arg("address", nargs="?",
@@ -169,7 +169,7 @@ def _comment_get(args: argparse.Namespace) -> int:
     )
 
 
-@command("comment", "delete", help="Delete a comment", target=True, fmt="json",
+@command("comment", "delete", help="Delete a comment", target=True, mutation=True,
          args=[preview_arg(), *mutation_output_args(), *_comment_locator_args()])
 def _comment_delete(args: argparse.Namespace) -> int:
     with _mutation_preflight(args):
@@ -186,7 +186,7 @@ def _comment_delete(args: argparse.Namespace) -> int:
     )
 
 
-@command("proto", "set", help="Set a prototype", target=True, fmt="json",
+@command("proto", "set", help="Set a prototype", target=True, mutation=True,
          args=[
              preview_arg(), *mutation_output_args(),
              arg("identifier", help="Function name or address (hex 0x.. or decimal)"),
@@ -249,7 +249,7 @@ def _local_list(args: argparse.Namespace) -> int:
     )
 
 
-@command("local", "rename", help="Rename a local", target=True, fmt="json",
+@command("local", "rename", help="Rename a local", target=True, mutation=True,
          args=[
              preview_arg(), *mutation_output_args(),
              arg("function"),
@@ -277,7 +277,7 @@ def _local_rename(args: argparse.Namespace) -> int:
     )
 
 
-@command("local", "retype", help="Retype a local", target=True, fmt="json",
+@command("local", "retype", help="Retype a local", target=True, mutation=True,
          args=[
              preview_arg(), *mutation_output_args(),
              arg("function"),

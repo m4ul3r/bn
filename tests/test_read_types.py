@@ -602,7 +602,6 @@ def test_mutation_malformed_types_declare_reports_clean_failure_not_escape(monke
     bv = _BadDeclMutationBV()
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
     monkeypatch.setattr(bridge.mutation_engine, "_capture_function_snapshots", lambda ctx, bv_, fns: {})
-    monkeypatch.setattr(bridge.mutation_engine, "_diff_snapshots", lambda ctx, b, a: [])
 
     result = instance._mutation("active", False, [{"op": "types_declare", "declaration": "garbage @#$"}])
 

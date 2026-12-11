@@ -13,6 +13,8 @@ except ImportError as exc:  # pragma: no cover - non-POSIX platforms only
 import json
 import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -30,25 +32,39 @@ def read() -> dict[str, Any]:
         return {}
 
 
-def update(**fields: Any) -> dict[str, Any]:
-    """Merge *fields* into on-disk state. ``None`` removes a key.
-
-    The read -> merge -> write cycle runs under an exclusive flock on a lock
-    file next to the state file, so concurrent updates (e.g. ``bn instance
-    use`` and ``bn target use`` racing in the same project) can't lose writes.
-    """
+@contextmanager
+def _locked_state() -> Iterator[dict[str, Any]]:
+    """Read, edit and atomically publish the project pins under one lock."""
     ensure_private_dir(sessions_dir())
     lock_path = session_state_path().with_suffix(".lock")
     with open(lock_path, "w") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         state = read()
+        yield state
+        state["project_root"] = str(project_root())
+        _atomic_write(state)
+
+
+def pin_instance(selector: str) -> str | None:
+    """Pin a bridge and return the target pin discarded by a switch, if any."""
+    with _locked_state() as state:
+        previous = state.get("instance_id")
+        state["instance_id"] = selector
+        # A selector on another bridge may name an unrelated target. A first
+        # instance pin or a re-pin of the same bridge is not a switch.
+        if previous is not None and previous != selector:
+            return state.pop("target", None)
+    return None
+
+
+def update(**fields: Any) -> dict[str, Any]:
+    """Merge fields into the project pins. ``None`` removes a key."""
+    with _locked_state() as state:
         for key, value in fields.items():
             if value is None:
                 state.pop(key, None)
             else:
                 state[key] = value
-        state["project_root"] = str(project_root())
-        _atomic_write(state)
     return state
 
 

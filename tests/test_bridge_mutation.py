@@ -165,7 +165,6 @@ def test_mutation_reverts_on_verification_failure(monkeypatch):
     monkeypatch.setattr(bridge.mutation_engine, "_guess_affected_functions", lambda ctx, bv, operations: [])
     monkeypatch.setattr(bridge.mutation_engine, "_capture_function_snapshots", lambda ctx, bv, functions: {})
     monkeypatch.setattr(bridge.mutation_engine, "_capture_type_snapshots", lambda ctx, bv, operations: {})
-    monkeypatch.setattr(bridge.mutation_engine, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(bridge.mutation_engine, "_diff_type_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(
         bridge.mutation_engine,
@@ -1422,6 +1421,54 @@ def test_preview_diff_truncated_to_stay_inline(monkeypatch):
     assert "before_excerpt" in d
 
 
+def test_preview_out_recovers_late_diff_hunk(monkeypatch, tmp_path, capsys):
+    """Follow the inline truncation hint through CLI, dispatch and preview undo."""
+    import bn.cli
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeCommentMutationBV(memory={0x1000: b"\x00"})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    def snapshots(ctx, view, functions):
+        label = view.get_comment_at(0x1000) or "old"
+        lines = [f"{label} {i}" for i in range(100)]
+        lines.extend(f"unchanged {i}" for i in range(20))
+        lines.append(f"{label} late hunk")
+        return {0x1000: {"name": "handler", "text": "\n".join(lines)}}
+
+    monkeypatch.setattr(bridge.mutation_engine, "_capture_function_snapshots", snapshots)
+
+    def send(op, *, params, target, **kwargs):
+        return instance.dispatch({"op": op, "params": params, "target": target})
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    args = ["comment", "set", "--target", "active", "0x1000", "new", "--preview"]
+
+    def run(*extra):
+        assert bn.cli.main([*args, *extra]) == 0
+        assert bv.get_comment_at(0x1000) == ""
+        return capsys.readouterr().out
+
+    inline = run("--verbose")
+    assert "re-run with --out <path>" in inline and "late hunk" not in inline
+    text = tmp_path / "preview.txt"
+    run("--verbose", "--out", str(text))
+    machine = tmp_path / "preview.json"
+    run("--format", "json", "--out", str(machine))
+    result = json.loads(machine.read_text())
+    assert result["rolled_back"] and not result["committed"]
+    assert "full_diffs" not in result["results"][0]["requested"]
+    diff = result["affected_functions"][0]["diff"]
+    assert "-old 0\n" in diff and diff.endswith("-old late hunk\n+new late hunk")
+    assert "diff truncated" not in diff and diff in text.read_text()
+
+    summary = tmp_path / "summary.json"
+    run("--summary", "--format", "json", "--out", str(summary))
+    status = json.loads(summary.read_text())
+    assert status["preview"] and "affected_functions" not in status
+
+
 def test_op_set_prototype_registers_restore_for_preview(monkeypatch):
     # set_user_type is NOT journaled by BN's undo buffer, so --preview/rollback
     # must register an explicit restore that puts the prototype back, else the
@@ -2462,6 +2509,33 @@ def test_struct_field_rename_by_ambiguous_name_is_invalid_request(monkeypatch):
     assert [(m.offset, m.name) for m in builder.members] == [(0, "dup"), (8, "dup")]
 
 
+@pytest.mark.parametrize("offset, locator", [(0, "0x0"), (8, "0008")])
+@pytest.mark.parametrize("op, key, expected", [
+    ({"op": "struct_field_rename", "new_name": "ratio"}, "old_name", ["count", "ratio", "tag"]),
+    ({"op": "struct_field_delete"}, "field_name", ["count", "tag"]),
+])
+def test_struct_field_shared_offset_requires_unique_name(monkeypatch, offset, locator, op, key, expected):
+    bridge, instance, builder = _struct_instance(monkeypatch, [
+        _FakeStructMember(offset, "count"),
+        _FakeStructMember(offset, "value", "float"),
+        _FakeStructMember(16, "tag"),
+    ])
+    bv = types.SimpleNamespace(get_type_by_name=lambda name: builder)
+    with pytest.raises(bridge.OperationFailure) as exc:
+        instance._apply_operation(bv, {**op, "struct_name": "S", key: locator})
+    assert exc.value.status == "invalid_request"
+    assert hex(offset) in exc.value.message
+    assert "count" in exc.value.message and "value" in exc.value.message
+    assert "tag" not in exc.value.message
+    assert [(m.offset, m.name) for m in builder.members] == [
+        (offset, "count"), (offset, "value"), (16, "tag")]
+
+    # The second member is still addressable by name despite sharing its offset.
+    result = instance._apply_operation(bv, {**op, "struct_name": "S", key: "value"})
+    assert instance._verify_operation(bv, result)["status"] == "verified"
+    assert [m.name for m in builder.members] == expected
+
+
 def test_struct_field_delete_trailing_shrinks_struct_width(monkeypatch):
     # #320: removing the field that reaches the struct end must shrink the width.
     # BN's builder.remove() leaves the width stale, so the delete would otherwise
@@ -2964,7 +3038,7 @@ def test_mutation_mixed_batch_scopes_blast_radius_and_tags_direct(monkeypatch):
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [dict(d) for d in diffs])
+    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after, *, full_diffs: [dict(d) for d in diffs])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [{"type_name": "Ep", "changed": True}])
     monkeypatch.setattr(me, "_apply_operation", lambda ctx, b, op, restores=None, **kwargs: {"op": op.get("op")})
     monkeypatch.setattr(me, "_verify_operation", lambda ctx, b, result: {**result, "status": "verified"})
@@ -3546,7 +3620,6 @@ def test_end_to_end_clean_preview_leaves_view_unchanged_and_not_dirty(monkeypatc
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [fn])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(bridge.vars_mod, "_find_variable_selector", lambda _f, sel: (var, False))
     monkeypatch.setattr(bridge.vars_mod, "_local_id", lambda _f, _v, is_parameter: "lid")
@@ -3598,7 +3671,6 @@ def test_end_to_end_batch_with_invalid_local_rename_leaves_view_untouched(monkey
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [fn])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [])
     by_selector = {"var_8": (var8, False), "var_c": (var12, False)}
     monkeypatch.setattr(bridge.vars_mod, "_find_variable_selector",
@@ -3681,7 +3753,6 @@ def test_end_to_end_propagated_auto_sibling_drift_repaired_by_mutation(monkeypat
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [fn])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(bridge.vars_mod, "_find_variable_selector", lambda _f, sel: (target, False))
     monkeypatch.setattr(bridge.vars_mod, "_local_id", lambda _f, _v, is_parameter: "lid")
@@ -4495,7 +4566,6 @@ def test_preview_proto_re_asserts_prior_user_prototype_802(monkeypatch):
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [fn])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [])
 
     result = instance._mutation(
@@ -4963,6 +5033,8 @@ class _DataVarBV(_FakeMutationBV):
     def __init__(self, *, data_vars=None, mapped=True, **kwargs):
         super().__init__(**kwargs)
         self._data_vars = dict(data_vars or {})
+        for address, var in self._data_vars.items():
+            var.address = address
         self._mapped = mapped
         self._journaled_data: list[tuple[str, dict]] = []
 
@@ -4976,7 +5048,9 @@ class _DataVarBV(_FakeMutationBV):
         return self._data_vars.get(int(address))
 
     def define_user_data_var(self, address, type_obj):
-        self._data_vars[int(address)] = _FakeDataVar(str(type_obj), auto_discovered=False)
+        var = _FakeDataVar(str(type_obj), auto_discovered=False)
+        var.address = int(address)
+        self._data_vars[var.address] = var
 
     def begin_undo_actions(self):
         state = super().begin_undo_actions()
@@ -5053,6 +5127,46 @@ def test_data_retype_same_type_is_noop_649(monkeypatch):
         {"op": "data_retype", "address": "0x460000", "new_type": "uint32_t[4]"}])
     assert result["results"][0]["status"] == "noop"
     assert result["success"] is True
+    assert result["results"][0]["observed"] == {"address": "0x460000", "type": "uint32_t[4]"}
+    assert bv.get_data_var_at(0x460000).auto_discovered is True
+
+
+@pytest.mark.parametrize("new_type", ["uint32_t[4]", "uint16_t"])
+def test_data_retype_refuses_interior_without_writing(monkeypatch, new_type):
+    bv = _DataVarBV()
+    array = _FakeDataVariable(0x460000, _FakeType("uint32_t[4]"))
+    bv.get_data_var_at = lambda address: array
+    bv.define_user_data_var = lambda *args: pytest.fail("attempted an overlapping definition")
+    _, instance = _data_retype_instance(monkeypatch, bv)
+
+    result = instance._mutation("active", False, [
+        {"op": "data_retype", "address": "0x460004", "new_type": new_type}])
+    row = result["results"][0]
+    assert result["committed"] is False
+    assert row["status"] == "invalid_request"
+    assert row["requested"]["address"] == "0x460004"
+    assert row["observed"] == {"address": "0x460000", "type": "uint32_t[4]"}
+    assert "0x460004" in row["message"] and "0x460000" in row["message"]
+
+
+@pytest.mark.parametrize("start", [0x460000, None])
+def test_data_retype_requires_exact_start_on_readback(monkeypatch, start):
+    """A matching type at another start is no more a success than a missing variable."""
+    bv = _DataVarBV()
+    readback = _FakeDataVariable(start, _FakeType("uint32_t[4]")) if start is not None else None
+    bv.get_data_var_at = lambda address: readback if address in bv._data_vars else None
+    _, instance = _data_retype_instance(monkeypatch, bv)
+
+    result = instance._mutation("active", False, [
+        {"op": "data_retype", "address": "0x460004", "new_type": "uint32_t[4]"}])
+    row = result["results"][0]
+    assert result["rolled_back"] is True and result["committed"] is False
+    assert not bv._data_vars
+    assert row["status"] == "verification_failed"
+    assert row["observed"] == {
+        "address": hex(start) if start is not None else None,
+        "type": "uint32_t[4]" if start is not None else None,
+    }
 
 
 def test_data_retype_unmapped_address_is_invalid_request_649(monkeypatch):

@@ -46,6 +46,7 @@ from ..formatters import (
     _render_target_list_text,
     _render_target_use_text,
 )
+from ..mutation_statuses import project_auto_link_failed
 from ..paths import project_root
 from ..target_hint import instance_option, target_option
 from ..transport import BridgeError, BridgeUnreachableError, _resolve_timeout, unwrap_result
@@ -1470,6 +1471,7 @@ def _session_status(args: argparse.Namespace) -> int:
         result,
         text_renderer=_render_session_status_text,
         stem="session-status",
+        instance=cli._answering_instance(response, instance_id),
     )
     if wait:
         return 0 if result.get("succeeded") is True else 1
@@ -1664,6 +1666,33 @@ def _session_stop(args: argparse.Namespace) -> int:
             signaller.close()
 
 
+def _require_distinct_reload_paths(
+    instance_id: str, reload_targets: list[tuple[dict[str, Any], str]]
+) -> None:
+    """The bridge reuses an open view by resolved path, even for explicit loads."""
+    if len(reload_targets) < 2:
+        return
+    by_path: dict[Path, list[dict[str, Any]]] = {}
+    for row, path in reload_targets:
+        by_path.setdefault(Path(path).expanduser().resolve(), []).append(row)
+
+    conflicts = []
+    for resolved, targets in by_path.items():
+        if len(targets) < 2:
+            continue
+        conflicts.append(f"  {shlex.quote(str(resolved))}:")
+        for row in targets:
+            selector = row.get("selector") or row.get("target_id") or row["filename"]
+            conflicts.append(f"    {target_option(selector)}  {shlex.quote(row['filename'])}")
+    if conflicts:
+        raise BridgeError("\n".join([
+            f"session restart: instance {instance_id} has targets that would reload "
+            "as one view of the same file; no shutdown was sent.",
+            *conflicts,
+            "Preserve any edits separately, then close all but one target per file and retry.",
+        ]))
+
+
 @command("session", "restart", help="Stop a bridge session and respawn it (same id), reloading its targets",
          args=[
              arg(
@@ -1755,18 +1784,11 @@ def _session_restart(args: argparse.Namespace) -> int:
         }
         for r in project_rows
     ]
-    reload_targets: list[dict[str, Any]] = [
-        {
-            "path": t["filename"],
-            "quick": t.get("analysis_state") == "quick",
-            # #753 review: the database that actually backs this target's
-            # analysis, when it is not the file `filename` names. The bridge
-            # restores `bv.file.filename` to the original path after every
-            # save, so for a target loaded raw and then saved the filename is
-            # the RAW file while the annotations live in the sidecar/cache
-            # database.
-            "database_path": t.get("database_path"),
-        }
+    # A save restores the raw filename but leaves the analysis in the recorded
+    # database (#753). Check the exact paths we will send, not the filenames:
+    # that database may itself be open as a separate view (#1155).
+    reload_targets = [
+        (t, t.get("database_path") or t["filename"])
         for t in rows
         if t.get("filename")
         and not t.get("project_file_id")
@@ -1777,6 +1799,7 @@ def _session_restart(args: argparse.Namespace) -> int:
     # process is stopped: the reload below reopens each target from disk, so
     # anything not saved is gone.
     discarded = _unsaved_targets_or_refuse("restart", target_id, rows, discard=discard)
+    _require_distinct_reload_paths(target_id, reload_targets)
 
     # Preserve private project associations across the same-id restart. Reloads
     # below deliberately carry no caller cwd, so restarting elsewhere cannot
@@ -1828,33 +1851,17 @@ def _session_restart(args: argparse.Namespace) -> int:
                 )
 
     instance = cli.spawn_instance(resolved_id, env=env)
-    # Reload targets without associating the restart command's cwd.
-    #
-    # #753: `prefer_bndb` is False, not True. The captured `path` is the row's
-    # `filename`, which is BN's own `bv.file.filename` -- the file each view
-    # already IS, sidecar or raw. Asking for the sidecar preference again
-    # therefore cannot help (a target already backed by a `.bndb` names that
-    # `.bndb`) and can only substitute a DIFFERENT file for a target that was
-    # deliberately opened raw, e.g. via `--no-bndb`. Worse, when that sidecar
-    # was itself open as a second target, both reloads resolved to one file and
-    # the instance came back with fewer targets than it had. `session restart`
-    # is the remedy `bn doctor` prints for a stale bridge; it must return the
-    # same targets, backed by the same files.
+    # Never re-apply the sidecar preference: it would also substitute a
+    # sibling for a deliberately raw, never-saved view (#753).
     reloaded: list[Any] = []
-    for t in reload_targets:
+    for t, attempted in reload_targets:
         try:
             r = cli.send_request(
                 "load_binary",
                 params={
-                    # Reopen the DATABASE when one backs this target, else the
-                    # file itself. `prefer_bndb` stays off in both cases: naming
-                    # the database is exact, whereas re-enabling the sidecar
-                    # preference would GUESS -- which is #753 itself, silently
-                    # substituting a sibling for a target deliberately opened raw
-                    # and collapsing two targets onto one file.
-                    "path": t.get("database_path") or t["path"],
+                    "path": attempted,
                     "prefer_bndb": False,
-                    "quick": t["quick"],
+                    "quick": t.get("analysis_state") == "quick",
                 },
                 instance_id=instance.instance_id,
             )
@@ -1864,9 +1871,8 @@ def _session_restart(args: argparse.Namespace) -> int:
             # saved target's database is what failed to reopen, "could not load
             # <raw file>" points at a file that was never tried and hides the
             # missing database (#857 review round 2).
-            attempted = t.get("database_path") or t["path"]
-            entry = {"path": t["path"], "error": str(exc)}
-            if attempted != t["path"]:
+            entry = {"path": t["filename"], "error": str(exc)}
+            if attempted != t["filename"]:
                 entry["attempted_path"] = attempted
             reloaded.append(entry)
 
@@ -1905,7 +1911,11 @@ def _session_restart(args: argparse.Namespace) -> int:
                 },
                 instance_id=instance.instance_id,
             )
-            reloaded.append(unwrap_result(r, "project_load"))
+            loaded = unwrap_result(r, "project_load")
+            # The target is open even if its import bindings could not be restored.
+            if _project_load_link_failed(loaded):
+                loaded["auto_link_failed"] = True
+            reloaded.append(loaded)
         except BridgeError as exc:
             reloaded.append({
                 "path": t["project_path"] or t["project_file_id"],
@@ -1917,7 +1927,10 @@ def _session_restart(args: argparse.Namespace) -> int:
         instance.instance_id, inherited_roots
     )
 
-    failures = [x for x in reloaded if isinstance(x, dict) and x.get("error")]
+    reload_failed = any(
+        isinstance(x, dict) and (x.get("error") or x.get("auto_link_failed"))
+        for x in reloaded
+    )
     result: dict[str, Any] = {
         "instance_id": instance.instance_id,
         "pid": instance.pid,
@@ -1940,7 +1953,25 @@ def _session_restart(args: argparse.Namespace) -> int:
     result["env"] = env_report
     cli._emit_result(args, result, text_renderer=_render_session_start_text, stem="session-restart")
     project_reopen_failed = project_result is not None and not project_result["opened"]
-    return 1 if failures or project_reopen_failed or association_error or reload_capture_failed else 0
+    return 1 if reload_failed or project_reopen_failed or association_error or reload_capture_failed else 0
+
+
+def _project_load_link_failed(result: Any) -> bool:
+    if not isinstance(result, dict):
+        raise BridgeError("malformed project_load result: expected an object")
+    link = result.get("link")
+    if link is None:
+        return False
+    if not isinstance(link, dict):
+        raise BridgeError("malformed project_load result: expected an object for link")
+    status, success = link.get("status"), link.get("success")
+    if project_auto_link_failed(status, success):
+        return True
+    if status is not None and not isinstance(status, str):
+        raise BridgeError("malformed project_load result: expected a string for link.status")
+    if success is not None and not (isinstance(success, int) and success in (0, 1)):
+        raise BridgeError("malformed project_load result: expected a boolean for link.success")
+    return False
 
 
 def _require_headless_lifecycle(inst: Any) -> None:
@@ -2437,26 +2468,12 @@ def _instance_use(args: argparse.Namespace) -> int:
     ]
     if not matches:
         raise BridgeError(f"No running bridge instance with id: {instance_id}")
-    # Store the SELECTOR, not the raw instance_id. The fixed GUI bridge has
-    # instance_id=None; persisting None makes session_state.update() DELETE the
-    # pin (None means "remove the key"), so `bn instance use default` silently
-    # left no pin and bare commands kept failing with "Multiple instances".
-    # instance_selector() maps None -> "default", which resolution honors (#93).
+    # The fixed GUI bridge has no raw id; its selector is "default" (#93).
     resolved = cli.instance_selector(matches[0])
-    state = cli.session_state.read()
-    prev_instance = state.get("instance_id")
-    prev_target = state.get("target")
-    cli.session_state.update(instance_id=resolved)
+    cleared = cli.session_state.pin_instance(resolved)
     result: Any = {"instance_id": resolved, "set": True}
-    # #368 facet 3: a sticky target pin belongs to the instance it was set under.
-    # When switching FROM a DIFFERENT pinned instance, clear it -- otherwise a
-    # coincidentally matching selector in the new instance silently resolves a bare
-    # command to a semantically different target. (Same-instance re-pin keeps it;
-    # a first instance pin with no prior pinned instance is not a switch, so keep it
-    # too -- prev_instance is None there, and None != resolved must NOT clear.)
-    if prev_target and prev_instance is not None and prev_instance != resolved:
-        cli.session_state.update(target=None)
-        result["cleared_target_pin"] = prev_target
+    if cleared:
+        result["cleared_target_pin"] = cleared
     cli._emit_result(args, result, text_renderer=_render_instance_use_text, stem="instance-use")
     return 0
 
@@ -2499,7 +2516,8 @@ def _target_list(args: argparse.Namespace) -> int:
     # #996: name the bridge that answered -- a lone instance is used from any cwd.
     if isinstance(response, dict) and isinstance(response.get("instance"), str):
         envelope["instance"] = response["instance"]
-    cli._emit_result(args, envelope, text_renderer=_render_target_list_text, stem="targets")
+    cli._emit_result(args, envelope, text_renderer=_render_target_list_text, stem="targets",
+                     instance=cli._answering_instance(response, getattr(args, "instance", None)))
     return 0
 
 

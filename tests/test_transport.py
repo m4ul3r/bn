@@ -778,6 +778,20 @@ def test_transient_connect_retries_obey_end_to_end_deadline(
     assert "may keep running" not in str(caught.value)
 
 
+@pytest.fixture
+def request_clock(monkeypatch):
+    now = 100.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance)
+    monkeypatch.setattr("bn.transport._process_state", lambda pid: "S")
+    return advance
+
+
 def _make_timeout_probe_socket():
     class _FakeSocket:
         timeouts: list[float] = []
@@ -832,7 +846,7 @@ def _make_instance(tmp_path):
     )
 
 
-def test_send_request_applies_default_timeout(tmp_path, monkeypatch):
+def test_send_request_applies_default_timeout(tmp_path, monkeypatch, request_clock):
     from bn.transport import DEFAULT_REQUEST_TIMEOUT
 
     monkeypatch.delenv("BN_REQUEST_TIMEOUT", raising=False)
@@ -844,39 +858,123 @@ def test_send_request_applies_default_timeout(tmp_path, monkeypatch):
     response = send_request("ping")
 
     assert response["result"]["pong"] is True
-    assert fake_socket.timeouts == pytest.approx([DEFAULT_REQUEST_TIMEOUT], rel=1e-5)
+    assert set(fake_socket.timeouts) == {DEFAULT_REQUEST_TIMEOUT}
 
 
-def test_send_request_timeout_budget_includes_instance_selection(
-    tmp_path, monkeypatch
+def test_request_shares_deadline_across_selection_retry_send_and_reply(
+    tmp_path, monkeypatch, request_clock
+):
+    import bn.transport as transport
+
+    monkeypatch.setenv("BN_REQUEST_TIMEOUT", "10")
+    instance = _make_instance(tmp_path)
+    attempts = []
+
+    def choose(*args, **kwargs):
+        request_clock(1)
+        return instance
+
+    class SlowSocket(_make_timeout_probe_socket()):
+        def connect(self, path):
+            attempts.append(self.timeout)
+            request_clock(1)
+            if len(attempts) == 1:
+                raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+
+        def sendall(self, payload):
+            request_clock(2)
+            super().sendall(payload)
+
+        def recv(self, size):
+            request_clock(1)
+            return super().recv(size)
+
+    monkeypatch.setattr(transport, "choose_instance", choose)
+    monkeypatch.setattr(transport.socket, "socket", lambda *args: SlowSocket())
+
+    assert send_request("ping")["result"]["pong"]
+    # Selection, a refused connection and its 50ms backoff, then the
+    # successful connection, send, first read and EOF all share ten seconds.
+    assert attempts == pytest.approx([9, 7.95])
+    assert SlowSocket.timeouts == pytest.approx([9, 7.95, 6.95, 4.95, 3.95])
+
+
+@pytest.mark.parametrize("expires_after", ["connect", "send", "second_chunk"])
+def test_expiry_between_socket_calls_cancels_only_after_send_attempt(
+    tmp_path, monkeypatch, request_clock, expires_after
 ):
     import bn.transport as transport
 
     instance = _make_instance(tmp_path)
-    captured = {}
+    sent, cancelled = [], []
 
-    def choose(*args, **kwargs):
-        time.sleep(0.03)
-        return instance
+    class SlowSocket(_make_timeout_probe_socket()):
+        def connect(self, path):
+            request_clock(5 if expires_after == "connect" else 1)
 
-    def send(instance, op, **kwargs):
-        captured["timeout"] = kwargs["timeout"]
-        return {
-            "ok": True,
-            "result": {},
-            "bridge_identity": {
-                "instance_id": instance.instance_id,
-                "pid": instance.pid,
-                "token": instance.instance_token,
-            },
-        }
+        def sendall(self, payload):
+            sent.append(json.loads(payload)["id"])
+            request_clock(4 if expires_after == "send" else 1)
 
-    monkeypatch.setattr(transport, "choose_instance", choose)
-    monkeypatch.setattr(transport, "_send_request_to_instance", send)
+        def recv(self, size):
+            assert expires_after == "second_chunk"
+            if not hasattr(self, "_sent"):
+                self._sent = True
+                request_clock(1)
+                return b'{"ok":'
+            assert not hasattr(self, "_second_chunk"), "read again after deadline"
+            self._second_chunk = True
+            assert self.timeout == 2
+            request_clock(2)
+            return b'true,'
 
-    transport.send_request("ping", timeout=0.1)
+    def cancel(inst, request_id):
+        assert inst is instance
+        cancelled.append(request_id)
+        return True
 
-    assert 0 < captured["timeout"] < 0.09
+    monkeypatch.setattr(transport, "_send_cancel_request", cancel)
+    monkeypatch.setattr(transport.socket, "socket", lambda *args: SlowSocket())
+    with pytest.raises(BridgeError) as caught:
+        transport._send_request_to_instance(instance, "ping", timeout=5, resolved=True)
+
+    assert isinstance(caught.value.__cause__, TimeoutError)
+    assert cancelled == sent
+    if expires_after == "connect":
+        assert not sent
+        assert "The request was not sent." in str(caught.value)
+    else:
+        assert len(sent) == 1
+        assert "A cancel request was sent" in str(caught.value)
+    if expires_after == "second_chunk":
+        assert "failed mid-response for op 'ping' after 11 bytes" in str(caught.value)
+        assert SlowSocket.timeouts == [5, 4, 3, 2]
+
+
+def test_cancel_drain_cannot_extend_its_own_deadline(tmp_path, monkeypatch, request_clock):
+    import bn.transport as transport
+
+    budget = transport.CANCEL_REQUEST_TIMEOUT
+    sent = []
+
+    class SlowCancelSocket(_make_timeout_probe_socket()):
+        def connect(self, path):
+            request_clock(budget / 4)
+
+        def sendall(self, payload):
+            sent.append(json.loads(payload))
+            request_clock(budget / 4)
+
+        def recv(self, size):
+            assert not hasattr(self, "_sent"), "drained past the cancellation deadline"
+            self._sent = True
+            request_clock(budget / 2)
+            return b'{"ok":'
+
+    monkeypatch.setattr(transport.socket, "socket", lambda *args: SlowCancelSocket())
+    assert transport._send_cancel_request(_make_instance(tmp_path), "request-id")
+    assert sent[0]["params"]["request_id"] == "request-id"
+    assert SlowCancelSocket.timeouts == [budget, budget * 0.75, budget / 2]
 
 
 def test_send_request_timeout_can_expire_during_instance_selection(
@@ -899,7 +997,7 @@ def test_send_request_timeout_can_expire_during_instance_selection(
         transport.send_request("ping", timeout=0.001)
 
 
-def test_send_request_timeout_env_override(tmp_path, monkeypatch):
+def test_send_request_timeout_env_override(tmp_path, monkeypatch, request_clock):
     monkeypatch.setenv("BN_REQUEST_TIMEOUT", "42.5")
     instance = _make_instance(tmp_path)
     monkeypatch.setattr("bn.transport.choose_instance", lambda instance_id=None, **kw: instance)
@@ -908,7 +1006,7 @@ def test_send_request_timeout_env_override(tmp_path, monkeypatch):
 
     send_request("ping")
 
-    assert fake_socket.timeouts == pytest.approx([42.5], rel=1e-5)
+    assert set(fake_socket.timeouts) == {42.5}
 
 
 def test_send_request_timeout_env_zero_disables(tmp_path, monkeypatch):
@@ -3148,7 +3246,7 @@ def test_resolve_timeout_per_op_default_applies_only_without_env(monkeypatch):
     assert _resolve_timeout(5.0, default=REFRESH_REQUEST_TIMEOUT) == 5.0
 
 
-def test_send_request_load_refresh_use_larger_default(tmp_path, monkeypatch):
+def test_send_request_load_refresh_use_larger_default(tmp_path, monkeypatch, request_clock):
     """#321: send_request with a larger default_timeout (the load/refresh path)
     applies it to the socket when BN_REQUEST_TIMEOUT is unset."""
     from bn.transport import REFRESH_REQUEST_TIMEOUT
@@ -3161,7 +3259,7 @@ def test_send_request_load_refresh_use_larger_default(tmp_path, monkeypatch):
     monkeypatch.setattr("bn.transport.socket.socket", lambda *args, **kwargs: fake_socket())
 
     send_request("refresh", default_timeout=REFRESH_REQUEST_TIMEOUT)
-    assert fake_socket.timeouts == pytest.approx([REFRESH_REQUEST_TIMEOUT], rel=1e-5)
+    assert set(fake_socket.timeouts) == {REFRESH_REQUEST_TIMEOUT}
 
 
 # -- private project associations -----------------------------------------
@@ -3285,13 +3383,12 @@ def test_send_request_forwards_a_preresolved_budget_without_re_expanding_it(
 
 
 def test_send_request_to_instance_does_not_re_resolve_a_preresolved_budget(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, request_clock
 ):
     import bn.transport as transport
 
     monkeypatch.setenv("BN_REQUEST_TIMEOUT", "600")
     instance = _make_instance(tmp_path)
-    monkeypatch.setattr(transport, "_process_state", lambda pid: "S")
     fake_socket = _make_timeout_probe_socket()
     monkeypatch.setattr(
         transport.socket, "socket", lambda *args, **kwargs: fake_socket()
@@ -3301,13 +3398,7 @@ def test_send_request_to_instance_does_not_re_resolve_a_preresolved_budget(
         instance, "ping", timeout=0.25, resolved=True, connect_retries=1
     )
 
-    # #852: the socket timeout is the deadline REMAINDER (`deadline -
-    # time.monotonic()`), so an exact-value assertion measures the jitter between
-    # two monotonic reads and a loaded box can flip it. What this test is about is
-    # that the pre-resolved 0.25 budget was not re-resolved from
-    # BN_REQUEST_TIMEOUT=600: bound it instead of pinning it.
-    assert len(fake_socket.timeouts) == 1
-    assert 0.2 < fake_socket.timeouts[0] <= 0.25
+    assert set(fake_socket.timeouts) == {0.25}
 
 
 def test_send_request_to_instance_refuses_non_dict_params_853(tmp_path, monkeypatch):

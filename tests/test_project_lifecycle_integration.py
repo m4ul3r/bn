@@ -10,6 +10,7 @@ import pytest
 
 from bn.transport import BridgeError
 from test_project_integration import (
+    HELLO_BINARY,
     Lane,
     _cache_dir_within_socket_budget,
     _project_bridge,  # noqa: F401 - imported pytest fixture
@@ -55,6 +56,42 @@ def test_native_saved_reload_reuses_view_and_database(lane: Lane):
         lane.project_close(force=True)
 
 
+def test_native_project_reimport_checks_database_source(lane: Lane, tmp_path):
+    folder = "reimport"
+    try:
+        raw, _, saved = _save_raw(lane, folder)
+        lane.project_close()
+        lane.ensure_open()
+        lane.wire("project_delete", {"selector": raw["id"]})
+        identical = lane.project_import(HELLO_BINARY, folder)
+        assert identical["id"] != raw["id"]
+        assert lane.project_load(identical["path"])["project_file_id"] == saved["project_file_id"]
+
+        lane.project_close()
+        lane.ensure_open()
+        lane.wire("project_delete", {"selector": identical["id"]})
+        replacement = tmp_path / HELLO_BINARY.name
+        replacement.write_bytes(HELLO_BINARY.read_bytes() + b"new build")
+        changed = lane.project_import(replacement, folder)
+        with pytest.raises(BridgeError, match="different bytes") as refused:
+            lane.project_load(changed["path"])
+        assert "--no-bndb" in str(refused.value)
+        assert not lane.target_rows()
+
+        db = lane.project_load(saved["project_path"])
+        assert db["project_file_id"] == saved["project_file_id"]
+        with pytest.raises(BridgeError, match="different bytes"):
+            lane.project_load(changed["id"])
+        assert lane.project_load(saved["project_file_id"])["already_open"]
+        current = lane.project_load(changed["id"], prefer_bndb=False)
+        assert current["project_file_id"] == changed["id"]
+        refused_save = lane.save(changed["path"])
+        assert refused_save.returncode == 2 and "already has a database" in refused_save.stderr
+        assert lane.project_load(saved["project_path"])["target"]["target_id"] == db["target"]["target_id"]
+    finally:
+        lane.project_close(force=True)
+
+
 def test_native_ambiguous_siblings_never_create_third_database(lane: Lane, tmp_path):
     try:
         raw, loaded, saved = _save_raw(lane, "ambiguous-save")
@@ -81,8 +118,14 @@ def test_native_ambiguous_siblings_never_create_third_database(lane: Lane, tmp_p
         assert duplicate["id"] in str(load_error.value)
         raw_target = lane.project_load(raw["id"], prefer_bndb=False)["target"]
         refused = lane.save(raw_target["selector"])
-        assert refused.returncode != 0
-        assert "Ambiguous" in refused.stderr + refused.stdout
+        assert refused.returncode == 2
+        failure = json.loads(refused.stdout)
+        assert failure["ok"] is False
+        error = failure["error"]
+        assert "save refused: 2 database files" in error
+        assert saved["project_path"] in error
+        assert saved["project_file_id"] in error
+        assert duplicate["id"] in error
         database_ids = {
             row["id"] for row in lane.project_files("ambiguous-save") if row["is_database"]
         }

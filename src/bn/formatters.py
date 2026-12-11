@@ -19,7 +19,7 @@ from .transport import BridgeError
 # anything outside that copy would silently skip the revert-on-failure path.
 # Re-exported under this name because CLAUDE.md documents it here and tests pin
 # `bn.formatters.FAILED_MUTATION_STATUSES`.
-from .mutation_statuses import FAILED_MUTATION_STATUSES  # noqa: E402,F401
+from .mutation_statuses import FAILED_MUTATION_STATUSES, project_auto_link_failed  # noqa: E402,F401
 
 # Text cells must not inject terminal controls, rows, or invisible direction
 # changes. Keep printable Unicode intact; JSON output never uses this helper.
@@ -1585,6 +1585,15 @@ def _render_project_files_text(value: Any) -> str:
     return "\n".join(lines)
 
 
+def _project_auto_link_failure(link: Any) -> str | None:
+    """Failure status for a loaded view, or None for successful/skipped linking."""
+    status = _text_value(link, "status")
+    success = _flag_field(link, "success")
+    if project_auto_link_failed(status, success):
+        return status or "<unknown>"
+    return None
+
+
 @_discloses
 def _render_project_load_text(value: Any) -> str:
     if not isinstance(value, dict):
@@ -1598,9 +1607,7 @@ def _render_project_load_text(value: Any) -> str:
     # `notes` (which `_render_load_text` prints); no second line for it.
     if _field_present(value, "link"):
         link = _field_dict(value, "link")
-        status = _text_value(link, "status")
-        success = _flag_field(link, "success")
-        failed = status in FAILED_MUTATION_STATUSES or success is False
+        failed = _project_auto_link_failure(link)
         counted = _field_present(link, "linked") or _field_present(link, "unresolved")
         if failed and not counted:
             # A link that failed by exception carries no counters; `?` would
@@ -1613,7 +1620,7 @@ def _render_project_load_text(value: Any) -> str:
             text += (f"\nlinked: {_project_count_text(link, 'linked')} "
                      f"({_project_rows_count(link, 'unresolved')} unresolved)")
         if failed:
-            text += f"\nauto-link FAILED: {_escape_control_chars(status or '<unknown>')}"
+            text += f"\nauto-link FAILED: {_escape_control_chars(failed)}"
         message = _project_link_message(link)
         if message:
             text += f"\nauto-link note: {_escape_control_chars(message)}"
@@ -2117,6 +2124,7 @@ def _render_session_start_text(value: Any) -> str:
         for item in loaded:
             if isinstance(item, dict):
                 error = item.get("error")
+                notes = _field_list(item, "notes")
                 if error:
                     # #857 r4 minor: name the path actually TRIED. A restart
                     # reloads a saved target from its backing database, so
@@ -2151,9 +2159,16 @@ def _render_session_start_text(value: Any) -> str:
                     # count buried in `link` is not disclosure.
                     if _field_present(item, "link"):
                         link = _field_dict(item, "link")
+                        failure = _project_auto_link_failure(link)
+                        if failure:
+                            lines.append(f"  auto-link FAILED: {_escape_control_chars(failure)}")
+                            if not notes:
+                                reason = _text_value(link, "error") or _project_link_message(link)
+                                if reason:
+                                    lines.append(f"  auto-link note: {_escape_control_chars(reason)}")
                         lines.extend(_rebind_lines(link, changed_only=True))
                         lines.extend(_refused_library_lines(link))
-                for note in _field_list(item, "notes"):
+                for note in notes:
                     lines.append(f"  note: {note}")
             else:
                 lines.append(f"- {_render_fallback_text(item)}")
@@ -3164,23 +3179,20 @@ def _render_paged_list_text(
     return footer if body == _EMPTY_RESULT else f"{body}\n\n{footer}"
 
 
-_QUICK_PARTIAL_WARNING = (
-    "WARNING: target is quick-loaded; {what} is partial. "
-    "Run `bn refresh` for full analysis."
-)
-
-
-def _quick_partial_prefix(value: Any, what: str = "function list/count") -> str:
-    """A leading warning line when a read envelope is quick-loaded/partial
-    (#437), so a text reader doesn't trust a partial answer as a complete one.
-    Empty for a fully-analyzed view.
-
-    ``what`` names the partial artifact in the reader's own terms (#820): every
-    op that answers on a quick view now carries the same `partial` flag, so the
-    one message would otherwise tell a `decompile`/`types` reader that a "function list/count" was partial."""
-    if isinstance(value, dict) and value.get("partial"):
-        return _QUICK_PARTIAL_WARNING.format(what=what) + "\n"
-    return ""
+def _partial_analysis_prefix(value: Any, what: str = "function list/count") -> str:
+    """Warn before a partial answer, naming the affected artifact (#437, #820)."""
+    if not isinstance(value, dict) or not value.get("partial"):
+        return ""
+    if value.get("analysis_state") == "unanalyzed":
+        return (
+            f"WARNING: target is unanalyzed; {what} is partial. "
+            "The database restored only a raw container. "
+            "Load the original binary with `bn load <binary> --no-bndb`.\n"
+        )
+    return (
+        f"WARNING: target is quick-loaded; {what} is partial. "
+        "Run `bn refresh` for full analysis.\n"
+    )
 
 
 def _duplicate_starts_note(value: Any, *, total_key: str = "total") -> str:
@@ -3275,8 +3287,7 @@ def _duplicate_starts_scope(value: dict[str, Any], total_key: str) -> str:
 @_discloses
 def _render_function_count_text(value: Any, *, label: str = "Total functions",
                                 what: str = "function list/count") -> str:
-    """Render a `function list/search --count` result, prefixing the quick-load
-    partiality warning when the count is partial (#437).
+    """Render a `function list/search --count` result, warning on partial counts.
 
     ``what`` names the artifact in the warning text (#820); callers that reuse
     this renderer for non-function counts (e.g. ``types --count``) should pass
@@ -3295,7 +3306,7 @@ def _render_function_count_text(value: Any, *, label: str = "Total functions",
     widest raw count read left in the module.
     """
     count = _stated_count(value, "count")
-    line = f"{_quick_partial_prefix(value, what)}{label}: {count}"
+    line = f"{_partial_analysis_prefix(value, what)}{label}: {count}"
     # #883 item 4: the count IS the post-collapse count (#757), so the collapse
     # has to be visible beside it in text too -- "Total functions: 15" with no
     # trace of the 16th record is the JSON-only disclosure the text face was
@@ -3326,10 +3337,10 @@ def _render_function_list_text(value: Any, *, mangled: bool = False) -> str:
     remainder (#59). Prefers the canonical `items` key (every other list command
     uses it), falling back to the deprecated byte-identical `functions` alias for
     an older bridge that emits only the latter (#223). Rows show the demangled
-    display_name unless ``mangled`` (#978). A quick-loaded (partial) listing is
+    display_name unless ``mangled`` (#978). A partial listing is
     prefixed with a warning so the page isn't mistaken for the whole binary (#437)."""
     page_key = "items" if _field_declared(value, "items") else "functions"
-    body = _quick_partial_prefix(value) + _render_paged_list_text(
+    body = _partial_analysis_prefix(value) + _render_paged_list_text(
         value, page_key, lambda items: _render_name_address_rows(items, mangled=mangled))
     # The #757 collapse counts ride the ENVELOPE, not a row, so the note survives
     # `--offset`/`--limit` slicing and sits after the paging footer -- the same
@@ -3470,12 +3481,30 @@ def _render_xrefs_any_text(value: Any) -> str:
         if not isinstance(s, dict):
             continue
         if s.get("present"):
-            lines.append(
-                f"  {s.get('symbol')}: {s.get('code_ref_count', 0)} code refs across "
-                f"{s.get('caller_function_count', 0)} fn(s)  @ {s.get('address', '?')}"
-                + (" [string]" if s.get("target_kind") == "string" else ""))
+            if _flag_field(s, "ambiguous"):
+                note = _text_value(s, "note")
+                lines.append(f"  {s.get('symbol')}: present, ambiguous (counts unknown)"
+                             + (f" -- {note}" if note else ""))
+                continue
+            refs = s.get("code_ref_count")
+            callers = s.get("caller_function_count")
+            partial = _flag_field(s, "truncated")
+            if refs is None or callers is None or (partial and not refs):
+                counts = "counts unknown"
+            else:
+                counts = f"{refs} code refs across {callers} fn(s)"
+            if partial:
+                counts = f"TRUNCATED scan (partial): {counts}"
+            line = f"  {s.get('symbol')}: {counts}  @ {s.get('address', '?')}"
             if s.get("target_kind") == "string":
                 string_targets += 1
+                line += " [string]"
+            ambiguity = _field_dict(s, "ambiguous_symbol")
+            if ambiguity:
+                line += f" -- ambiguous: {ambiguity.get('note')}"
+            if partial and (note := _text_value(s, "scan_note")):
+                line += f" -- {note}"
+            lines.append(line)
         else:
             lines.append(f"  {s.get('symbol')}: absent")
     if string_targets:
@@ -4106,11 +4135,11 @@ def _render_values_text(value: Any) -> str:
 def _render_type_list_text(value: Any) -> str:
     # Paged envelope ({items,total,...}) -> render the page + the shared footer;
     # a bare list falls through to the per-item body below (back-compat) (#131).
-    # #820: the quick-load warning goes on the ENVELOPE branch only -- the
+    # #820: the partial-analysis warning goes on the ENVELOPE branch only -- the
     # recursive call is handed the bare `items` list, which carries no state (and
     # could not: a list has no place to record it), so it cannot double-prefix.
     if _field_declared(value, "items"):
-        return _quick_partial_prefix(value, "type list") + _render_paged_list_text(
+        return _partial_analysis_prefix(value, "type list") + _render_paged_list_text(
             value, "items", _render_type_list_text)
     if not isinstance(value, list):
         return _render_fallback_text(value)
@@ -5965,7 +5994,7 @@ def _overlap_listing(overlaps: Sequence[dict[str, Any]]) -> str:
 
 
 @_discloses
-def _render_mutation_text(value: Any) -> str:
+def _render_mutation_text(value: Any, *, full_diffs: bool = False) -> str:
     if not isinstance(value, dict):
         return _render_fallback_text(value)
 
@@ -6034,21 +6063,19 @@ def _render_mutation_text(value: Any) -> str:
 
     # Type and direct detail are independent: a mixed batch shows BOTH the type's
     # size/field delta + blast radius AND the direct ops' affected-function diffs.
-    # The blast radius replaces the per-function dump for type ops (which was
-    # either empty or a wall of unrelated callers).
+    # Inline, the blast radius replaces a wall of type-referencing callers.
+    # A detailed preview file also includes their individual diffs.
     if has_type_op:
         lines.extend(_types_affected_lines(value))
         blast = _blast_radius_line(value)
         if blast:
             lines.append(blast)
-    if has_direct_op:
+    show_reflow = has_type_op and preview and full_diffs
+    if has_direct_op or show_reflow:
         affected_functions = [a for a in (_field_list(value, "affected_functions")) if isinstance(a, dict)]
-        # In a mixed batch, only the direct-op targets belong here -- the type's
-        # reflowed callers are summarised by the blast-radius line above. With no
-        # type op, every changed function is a direct-op effect.
         changed_functions = [
             a for a in affected_functions
-            if a.get("changed") and (a.get("direct") if has_type_op else True)
+            if a.get("changed") and (not has_type_op or show_reflow or a.get("direct"))
         ]
         if changed_functions:
             lines.extend(["", f"affected functions ({len(changed_functions)}):"])

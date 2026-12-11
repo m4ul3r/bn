@@ -69,7 +69,7 @@ def _types_show(args: argparse.Namespace) -> int:
     )
 
 
-@command("types", "declare", help="Import C declarations as user types", target=True, fmt="json",
+@command("types", "declare", help="Import C declarations as user types", target=True, mutation=True,
          args=[
              preview_arg(), *mutation_output_args(),
              arg("--file", type=Path, help="Read declarations from a file"),
@@ -140,7 +140,7 @@ def _struct_show(args: argparse.Namespace) -> int:
     )
 
 
-@command("struct", "field", "set", help="Set or replace a field", target=True, fmt="json",
+@command("struct", "field", "set", help="Set or replace a field", target=True, mutation=True,
          args=[
              preview_arg(), *mutation_output_args(),
              arg("--no-overwrite", action="store_true"),
@@ -168,7 +168,7 @@ def _struct_field_set(args: argparse.Namespace) -> int:
     )
 
 
-@command("struct", "field", "rename", help="Rename a field", target=True, fmt="json",
+@command("struct", "field", "rename", help="Rename a field", target=True, mutation=True,
          args=[
              preview_arg(), *mutation_output_args(),
              arg("struct_name"),
@@ -196,7 +196,7 @@ def _struct_field_rename(args: argparse.Namespace) -> int:
     )
 
 
-@command("struct", "field", "delete", help="Delete a field", target=True, fmt="json",
+@command("struct", "field", "delete", help="Delete a field", target=True, mutation=True,
          args=[
              preview_arg(), *mutation_output_args(),
              arg("struct_name"),
@@ -216,7 +216,7 @@ def _struct_field_delete(args: argparse.Namespace) -> int:
 
 
 @command("data", "retype", help="Set the type of a data variable at an address",
-         target=True, fmt="json",
+         target=True, mutation=True,
          prefer_when="after `types declare` defines a struct, bind it to the address "
                      "of a recovered global/table (e.g. `cmd_entry[257]` at 0x460000) "
                      "through the verified mutation path instead of `py exec`",

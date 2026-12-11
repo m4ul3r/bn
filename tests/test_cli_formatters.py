@@ -180,8 +180,8 @@ def test_parser_default_formats():
     assert parser.parse_args(["skill", "uninstall"]).format == "text"
     assert parser.parse_args(["plugin", "uninstall"]).format == "text"
 
-    # Mutations default to JSON per the documented convention; the text
-    # summary is one --format text away when needed.
+    # The legacy parser default is JSON. The effective output default is
+    # compact text, checked against the capabilities catalog in test_cli_admin.
     assert parser.parse_args(["symbol", "rename", "sub_401000", "player_update"]).format == "json"
     assert parser.parse_args(["rename", "sub_401000", "player_update"]).format == "json"
     assert parser.parse_args(["types", "declare", "typedef struct Player { int hp; } Player;"]).format == "json"
@@ -248,7 +248,39 @@ def test_lines_flag_rejected_outside_text_mode(monkeypatch, capsys, argv):
     assert "Traceback" not in err
 
 
-def test_disasm_json_lines_are_sliced_by_bridge(fake_transport, capsys):
+@pytest.mark.parametrize("command", [["decompile"], ["il"], ["function", "structured-il"]])
+@pytest.mark.parametrize("suffix", ["json", "ndjson"])
+def test_inferred_machine_format_refuses_text_slice_before_send(
+    monkeypatch, tmp_path, capsys, command, suffix,
+):
+    _assert_no_bridge_call(monkeypatch)
+    out = tmp_path / f"body.{suffix}"
+
+    rc = bn.cli.main([*command, "main", "--lines", "1:5", "--out", str(out)])
+
+    assert rc == 2
+    stdout, stderr = capsys.readouterr()
+    error = json.loads(stdout)
+    assert error["ok"] is False
+    assert "--lines only applies to --format text" in error["error"]
+    assert error["error"] in stderr
+    assert not out.exists()
+
+
+def test_explicit_text_overrides_json_path_for_line_slice(fake_transport, tmp_path, capsys):
+    fake_transport({"decompile": {"ok": True, "result": {"text": "first\nsecond\nthird"}}})
+    out = tmp_path / "body.json"
+
+    rc = bn.cli.main(["decompile", "main", "-t", "active", "--lines", "2:2",
+                      "--out", str(out), "--format", "text"])
+
+    assert rc == 0
+    assert out.read_text() == "// lines 2-2 of 3\nsecond\n"
+    assert capsys.readouterr().err.count("warning: --out") == 1
+
+
+@pytest.mark.parametrize("suffix", [None, "json", "ndjson"])
+def test_disasm_json_lines_are_sliced_by_bridge(fake_transport, capsys, tmp_path, suffix):
     calls = fake_transport(
         {
             "disasm": {
@@ -263,23 +295,16 @@ def test_disasm_json_lines_are_sliced_by_bridge(fake_transport, capsys):
         }
     )
 
-    rc = bn.cli.main(
-        [
-            "disasm",
-            "sub_401000",
-            "--format",
-            "json",
-            "--lines",
-            "2:2",
-            "--target",
-            "active",
-        ]
-    )
+    out = tmp_path / f"listing.{suffix}" if suffix else None
+    output = ["--out", str(out)] if out else ["--format", "json"]
+    rc = bn.cli.main(["disasm", "sub_401000", "--lines", "2:2", "--target", "active", *output])
 
     assert rc == 0
     assert calls[-1]["params"]["line_start"] == 2
     assert calls[-1]["params"]["line_end"] == 2
-    assert json.loads(capsys.readouterr().out)["text"] == "line two"
+    payload = json.loads(out.read_text() if out else capsys.readouterr().out)
+    assert payload["text"] == "line two"
+    assert payload["line_range"] == {"start": 2, "end": 2}
 
 
 def test_json_format_error_emits_json_to_stdout(monkeypatch, capsys):
@@ -3821,7 +3846,9 @@ def test_the_function_count_line_never_states_a_count_it_could_not_read():
 # The payload's own counts are never read raw.
 # 39 -> 31: eight spellings went with the renderers that carried them.
 # 31 -> 16: the class, evidence, go, tag and orient renderers were removed.
-_RAW_COUNT_SPELLINGS = 16
+# 16 -> 14 (#1148): xrefs --any no longer defaults missing code-ref and
+# caller counts to zero for ambiguous symbols.
+_RAW_COUNT_SPELLINGS = 14
 
 
 def test_the_raw_count_residue_is_exactly_this_big():
@@ -4465,6 +4492,17 @@ def test_save_text_says_an_export_is_complete_but_not_the_targets_database():
     assert "reopens /ro/demod (the raw file, without this analysis)" in out
     plain = _render_save_text({"ok": True, "saved": True, "path": "/ro/demod.bndb"})
     assert plain == "saved: /ro/demod.bndb"
+
+
+def test_render_session_start_text_malformed_notes_do_not_hide_link_error():
+    from bn.formatters import _render_session_start_text
+
+    out = _render_session_start_text({
+        "loaded": [{"path": "/fw/app", "notes": "wrong shape",
+                    "link": {"success": False, "error": "provider unavailable"}}],
+    })
+    assert "! malformed notes" in out
+    assert "auto-link note: provider unavailable" in out
 
 
 def test_render_session_start_text_surfaces_reload_capture_failure():

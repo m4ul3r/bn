@@ -2068,6 +2068,66 @@ def test_session_restart_reloads_each_target_as_the_file_it_is_753(monkeypatch, 
     assert set(opened) == {"/fw/svc_a", "/fw/svc_a.bndb"}
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_session_restart_refuses_saved_raw_and_open_database_before_shutdown_1155(
+    monkeypatch, tmp_path, capsys, alias,
+):
+    database = tmp_path / "parser.bndb"
+    database.touch()
+    saved_path = database
+    if alias:
+        saved_path = tmp_path / "alias.bndb"
+        saved_path.symlink_to(database)
+    raw = {"filename": "/work/parser", "selector": "parser", "target_id": "t1",
+           "database_path": str(saved_path), "unsaved": False}
+    db = {"filename": str(database), "selector": "parser.bndb", "target_id": "t2",
+          "unsaved": False}
+    other = {"filename": "/work/helper", "selector": "helper", "unsaved": False}
+    rows = [db, other, raw] if alias else [raw, other, db]
+    calls = _unsaved_guard_fixture(monkeypatch, rows)
+
+    # Discarding unsaved changes does not consent to losing a view.
+    flags = ["--discard-unsaved"] if alias else []
+    assert bn.cli.main(["session", "restart", "fix-1", *flags]) == 2
+    assert [op for op, _ in calls] == ["list_targets"]
+    assert not _FakeSignaller.instances
+    err = capsys.readouterr().err
+    assert "-t parser " in err and "-t parser.bndb " in err
+    assert "/work/parser" in err and str(database) in err
+    assert "helper" not in err
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_session_restart_saved_raw_alone_restores_its_database_1155(
+    monkeypatch, capsys, available,
+):
+    raw = "/work/parser"
+    database = "/cache/parser.bndb"
+    _unsaved_guard_fixture(monkeypatch, [
+        {"filename": raw, "selector": "parser", "unsaved": False, "database_path": database},
+    ])
+    send = bn.cli.send_request
+
+    def reload(op, **kwargs):
+        if op != "load_binary":
+            return send(op, **kwargs)
+        if kwargs["params"]["path"] == database:
+            if not available:
+                raise bn.cli.BridgeError("database missing")
+            return {"ok": True, "result": {"path": database, "analysis_state": "full"}}
+        return {"ok": True, "result": {"path": raw, "analysis_state": "quick"}}
+
+    monkeypatch.setattr(bn.cli, "send_request", reload)
+    rc = bn.cli.main(["session", "restart", "fix-1", "--format", "json"])
+    loaded, = json.loads(capsys.readouterr().out)["loaded"]
+    if available:
+        assert rc == 0
+        assert loaded["path"] == database
+    else:
+        assert rc == 1
+        assert loaded == {"path": raw, "attempted_path": database, "error": "database missing"}
+
+
 def _restart_project_fixture(monkeypatch, *, meta, rows):
     """Fake registry + bridge for `session restart` with a project payload
     (project + project_targets registry keys). Returns the ordered `(op, params)` call log."""
@@ -2150,6 +2210,72 @@ def test_session_restart_replays_project_targets_by_file_id(monkeypatch, capsys)
     assert payload["project"] == {"path": "/proj/fw.bnpr", "opened": True}
     assert len(payload["loaded"]) == 2
     assert [x.get("project_file_id") for x in payload["loaded"]] == [None, _PROJECT_FILE_ID]
+
+
+@pytest.mark.parametrize("link, expected_rc", [
+    ({"success": False, "error": "provider unavailable"}, 1),
+    ({"success": 0, "error": "provider unavailable"}, 1),
+    ({"status": "verification_failed", "notes": ["binding mismatch"]}, 1),
+    (None, 0),
+    ({"success": True, "status": "verified"}, 0),
+    ({"success": 1}, 0),
+])
+def test_session_restart_project_auto_link_outcome(monkeypatch, capsys, link, expected_rc):
+    _restart_project_fixture(monkeypatch, meta=_PROJECT_META, rows=_PROJECT_ROWS)
+    inner = bn.cli.send_request
+
+    def with_link(op, **kwargs):
+        response = inner(op, **kwargs)
+        if op == "project_load":
+            response["result"].update(loaded=True, link=link, analyzed=False)
+        return response
+
+    monkeypatch.setattr(bn.cli, "send_request", with_link)
+    args = ["session", "restart", "keep-me"]
+    assert bn.cli.main(args) == expected_rc
+    out = capsys.readouterr().out
+    assert f"{_PROJECT_FILE_ID}  [not analyzed]" in out
+    if expected_rc:
+        assert f"auto-link FAILED: {link.get('status', '<unknown>')}" in out
+        assert (link.get("error") or link["notes"][0]) in out
+    else:
+        assert "auto-link FAILED" not in out
+
+    assert bn.cli.main([*args, "--format", "json"]) == expected_rc
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["restarted"] and payload["project"]["opened"]
+    replay = next(x for x in payload["loaded"] if x.get("project_file_id") == _PROJECT_FILE_ID)
+    assert replay["loaded"] and "error" not in replay
+    assert replay["link"] == link
+    assert replay.get("auto_link_failed", False) is bool(expected_rc)
+
+
+@pytest.mark.parametrize("result", [
+    [], {"loaded": True, "link": []},
+    {"link": {"status": []}}, {"link": {"status": {}}},
+    {"link": {"success": "false"}},
+])
+def test_session_restart_malformed_project_load_is_partial(monkeypatch, capsys, result):
+    _restart_project_fixture(monkeypatch, meta=_PROJECT_META, rows=_PROJECT_ROWS)
+    inner = bn.cli.send_request
+
+    def malformed(op, **kwargs):
+        if op == "project_load":
+            return {"ok": True, "result": result}
+        return inner(op, **kwargs)
+
+    monkeypatch.setattr(bn.cli, "send_request", malformed)
+    args = ["session", "restart", "keep-me"]
+    assert bn.cli.main(args) == 1
+    assert "/fw/svc_a [error: malformed project_load result" in capsys.readouterr().out
+
+    assert bn.cli.main([*args, "--format", "json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["restarted"] and payload["project"]["opened"]
+    plain, replay = payload["loaded"]
+    assert plain["path"] == "/fw/svc_b" and "error" not in plain
+    assert replay["project_file_id"] == _PROJECT_FILE_ID
+    assert "malformed project_load result" in replay["error"]
 
 
 def test_session_restart_lists_each_rebind_of_a_replayed_project_target_1078(monkeypatch, capsys):
@@ -3231,6 +3357,26 @@ def test_instance_use_clears_stale_target_pin_on_switch(tmp_session, monkeypatch
     assert "cleared stale target pin" in capsys.readouterr().out
 
 
+def test_instance_use_preserves_a_new_target_pinned_while_waiting_for_the_lock(
+    tmp_session, monkeypatch, capsys
+):
+    bn.session_state.update(instance_id="old", target="app")
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: [_fake_bridge_instance("new1")])
+    flock = bn.session_state.fcntl.flock
+
+    def competing_switch(fd, op):
+        # Another writer gets the lock first and sets both pins. Our switch
+        # is now a re-pin, even though the CLI started on the old instance.
+        monkeypatch.setattr(bn.session_state.fcntl, "flock", flock)
+        bn.session_state.update(instance_id="new1", target="chosen")
+        return flock(fd, op)
+
+    monkeypatch.setattr(bn.session_state.fcntl, "flock", competing_switch)
+    assert bn.cli.main(["instance", "use", "new1"]) == 0
+    assert bn.session_state.read()["target"] == "chosen"
+    assert "cleared stale target pin" not in capsys.readouterr().out
+
+
 def test_instance_use_keeps_target_pin_on_same_instance(tmp_session, monkeypatch, capsys):
     # Re-pinning the SAME instance keeps the target pin (not a switch).
     bn.session_state.update(instance_id="same1", target="recv_daemon")
@@ -3657,6 +3803,41 @@ def test_capabilities_json_index_is_registry_derived(capsys):
     assert "callsites" in by_cmd["xrefs"]["see_also"]
     assert "function search" in by_cmd["function list"]["see_also"]
     assert "function list" in by_cmd["function search"]["see_also"]
+
+
+def test_capabilities_mutation_formats_match_unflagged_results(fake_transport, capsys):
+    """#1159: agents use the catalog to choose a parser for committed results."""
+    assert bn.cli.main(["capabilities", "--format", "json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["items"]
+    formats = {row["command"]: row["default_format"] for row in rows}
+    for command, operands, op in [
+        ("comment set", ["0x1234", "note"], "set_comment"),
+        ("comment delete", ["0x1234"], "delete_comment"),
+        ("symbol rename", ["old", "new"], "rename_symbol"),
+        ("rename", ["old", "new"], "rename_symbol"),
+        ("proto set", ["run", "void run(void)"], "set_prototype"),
+        ("local rename", ["run", "tmp", "count"], "local_rename"),
+        ("local retype", ["run", "count", "int"], "local_retype"),
+        ("function create", ["0x1234"], "function_create"),
+        ("function delete", ["0x1234"], "function_delete"),
+        ("types declare", ["typedef int Count;"], "types_declare"),
+        ("data retype", ["0x1234", "Count"], "data_retype"),
+        ("struct field set", ["S", "0", "n", "int"], "struct_field_set"),
+        ("struct field rename", ["S", "n", "count"], "struct_field_rename"),
+        ("struct field delete", ["S", "count"], "struct_field_delete"),
+        ("project link", [], "project_link"),
+    ]:
+        result = {"success": True, "committed": True, "preview": False}
+        if op == "project_link":
+            result.update(status="verified", linked=1, relinked=0, rebound=0,
+                          already_linked=0, unresolved=[])
+        else:
+            result["results"] = [{"op": op, "status": "verified"}]
+        fake_transport({op: {"ok": True, "result": result}})
+        assert bn.cli.main([*command.split(), "-t", "active", *operands]) == 0, command
+        out = capsys.readouterr().out
+        assert out.startswith("mutation: committed") and "verified=1" in out, command
+        assert formats[command] == "text", command
 
 
 def test_capabilities_see_also_references_are_valid_commands(capsys):

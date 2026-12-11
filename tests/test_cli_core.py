@@ -348,8 +348,9 @@ def test_no_default_page_note_when_the_caller_chose_or_nothing_was_cut_1037(
     assert "default --limit" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("instance", [None, "lab-full"])
 def test_fanout_rows_the_default_page_cut_short_each_get_a_stderr_note_1037(
-        capsys, fake_transport, monkeypatch):
+        capsys, fake_transport, monkeypatch, instance):
     """#1048 review: `--all-targets` returned through the fan-out path before the
     single-target note, so a truncated JSON survey had an empty stderr."""
     def page(total, returned):
@@ -369,15 +370,16 @@ def test_fanout_rows_the_default_page_cut_short_each_get_a_stderr_note_1037(
         if op != "imports":
             return listed(op, target=target, **kwargs)
         asked.append((target, kwargs.get("params")))
-        return {"ok": True, "result": pages[target]}
+        return {"ok": True, "instance": instance, "result": pages[target]}
 
     monkeypatch.setattr(bn.cli, "send_request", send)
     assert bn.cli.main(["imports", "--all-targets", "--format", "json"]) == 0
 
     err = capsys.readouterr().err.splitlines()
     notes = [line for line in err if "default --limit 100" in line]
+    where = "instance lab-full, " if instance else ""
     assert notes == [
-        "note: target 1:2:2: the default --limit 100 cut this page "
+        f"note: {where}target 1:2:2: the default --limit 100 cut this page "
         "short (100 of 120); rerun with --offset 100, a larger --limit, or --out "
         "FILE for every row"], err
     assert sorted(target for target, _ in asked) == ["1:1:1", "1:2:2"]
@@ -1355,11 +1357,97 @@ def test_fanout_flag_not_on_write_or_per_function_commands():
         assert "--all-instances" not in buf.getvalue(), f"{argv[0]} must not be fannable"
 
 
+@pytest.mark.parametrize("flag", ["--all-targets", "--all-instances"])
+@pytest.mark.parametrize("child", [
+    ["declare", "typedef int Count;"],
+    ["declare", "-t", "one", "typedef int Count;"],
+    ["declare", "-t", "one", "--preview", "typedef int Count;"],
+    ["show", "Count"],
+])
+def test_fanout_refuses_inherited_flags_before_dispatch(flag, child, fake_transport,
+                                                       monkeypatch, capsys):
+    calls = fake_transport()
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: pytest.fail("enumerated instances"))
+
+    with pytest.raises(SystemExit) as refused:
+        bn.cli.main(["types", flag, *child, "--format", "json"])
+
+    assert refused.value.code == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert f"types {child[0]}" in error and flag in error
+    assert calls == []
+
+
+@pytest.mark.parametrize("flag", ["--all-targets", "--all-instances"])
+@pytest.mark.parametrize("command, child, op", [
+    ("types", [], "types"),
+    ("exports", ["list"], "list_exports"),
+])
+def test_fanout_keeps_eligible_group_and_child_surveys(
+        command, child, op, flag, fake_transport, monkeypatch, capsys):
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: [types.SimpleNamespace(instance_id="a")])
+    monkeypatch.setattr(bn.cli, "instance_selector", lambda inst: inst.instance_id)
+    fake_transport({
+        "list_targets": {"result": [{"target_id": "one"}, {"target_id": "two"}]},
+        op: {"result": {"items": [], "total": 0}},
+    })
+
+    assert bn.cli.main([command, flag, *child, "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["command"] == op
+    assert [row["target"] for row in result["instances"] if row["ok"]] == ["one", "two"]
+
+
 def test_fanout_no_instances_is_clean_error(monkeypatch):
     import bn.cli as cli
     monkeypatch.setattr(cli, "list_instances", lambda: [])
     rc = cli.main(["function", "list", "--all-instances"])
     assert rc == 2   # BridgeError -> exit 2
+
+
+@pytest.mark.parametrize("command, op", [
+    (["target", "list"], "list_targets"),
+    (["project", "files"], "project_files"),
+    (["sections", "--all-targets"], "sections"),
+])
+def test_multi_target_artifacts_do_not_inherit_an_ambient_target(
+    fake_transport, monkeypatch, tmp_path, capsys, command, op
+):
+    monkeypatch.setenv("BN_TARGET", "unrelated.bin")
+    replies = {"list_targets": {"instance": "lab-full", "result": [
+        {"target_id": "first"}, {"target_id": "second"},
+    ]}}
+    if op != "list_targets":
+        replies[op] = {"instance": "lab-full", "result": {"items": [], "total": 0}}
+    fake_transport(replies)
+    out = tmp_path / "survey.json"
+    assert bn.cli.main([*command, "--format", "json", "--out", str(out)]) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert "target" not in envelope
+    assert envelope["instance"] == "lab-full"
+    if op == "sections":
+        rows = json.loads(out.read_text())["instances"]
+        assert [(row["instance"], row["target"]) for row in rows] == [
+            ("lab-full", "first"), ("lab-full", "second")]
+
+
+@pytest.mark.parametrize("second", ["other", None])
+def test_survey_artifact_requires_a_common_answering_instance(
+    monkeypatch, tmp_path, capsys, second
+):
+    def send(op, *, target=None, **kwargs):
+        if op == "list_targets":
+            return {"instance": "peek", "result": [{"target_id": "a"}, {"target_id": "b"}]}
+        return {"instance": "lab-full" if target == "a" else second,
+                "result": {"items": [], "total": 0}}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    out = tmp_path / "survey.json"
+    assert bn.cli.main(["sections", "--all-targets", "--format", "json", "--out", str(out)]) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert "instance" not in envelope and "target" not in envelope
+    rows = json.loads(out.read_text())["instances"]
+    assert [row["instance"] for row in rows] == ["lab-full", second]
 
 
 def test_fanout_all_targets_within_instance(monkeypatch, capsys):

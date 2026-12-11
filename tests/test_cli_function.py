@@ -614,6 +614,60 @@ def test_function_count_text_warns_when_quick_loaded(fake_transport, capsys):
     assert "Total functions: 5" in out
 
 
+def test_raw_only_database_reads_stay_partial_after_refresh(monkeypatch, tmp_path, capsys):
+    """#1150: a zero from a failed restore isn't evidence the binary has no code."""
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    database = tmp_path / "sample.bndb"
+    database.touch()
+    raw = _FakeBV()
+    raw.view_type = "Raw"
+    raw.file = types.SimpleNamespace(filename=str(database), session_id="1", existing_views=["Raw"])
+    bridge.bn.load = lambda path, update_analysis=False: raw
+
+    def send(op, *, params=None, target=None, **kwargs):
+        return {"ok": True, "result": instance._dispatch_on_main(op, params or {}, target)}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    loaded = instance._load_binary(str(database), quick=True)
+    assert loaded["analysis_state"] == loaded["target"]["analysis_state"] == "unanalyzed"
+    assert not any("analyzed database" in note for note in loaded["notes"])
+    assert instance._list_functions("active", count_only=True)["partial"] is True
+    assert instance._refresh("active")["target"]["analysis_state"] == "unanalyzed"
+
+    for command, label in (
+        (["function", "list"], "Total functions"),
+        (["function", "search", "parse"], "Matching functions"),
+        (["types"], "Total types"),
+    ):
+        for count in ([], ["--count"]):
+            args = [*command, *count, "--target", "active"]
+            assert bn.cli.main([*args, "--format", "json"]) == 0
+            result = json.loads(capsys.readouterr().out)
+            assert result["analysis_state"] == "unanalyzed"
+            assert result["partial"] is True and result["total"] == 0
+            if count:
+                assert result["count"] == 0
+            else:
+                assert result["items"] == []
+
+            assert bn.cli.main(args) == 0
+            text = capsys.readouterr().out
+            assert text.startswith("WARNING: target is unanalyzed")
+            assert "partial" in text and "raw container" in text
+            assert "quick" not in text and "bn refresh" not in text
+            if count:
+                assert f"{label}: 0" in text
+
+    # An individual function can be present before a refresh clears the marker.
+    raw.functions.append(_FakeFunction(0x401000, "parse"))
+    assert bn.cli.main(["decompile", "parse", "--target", "active"]) == 0
+    assert "target is unanalyzed; decompile is partial" in capsys.readouterr().out
+    assert instance._refresh("active")["target"]["analysis_state"] == "full"
+    recovered = instance._list_functions("active", count_only=True)
+    assert recovered["count"] == 1 and recovered["partial"] is False
+
+
 def test_function_list_text_no_warning_when_full(fake_transport, capsys):
     fake_transport({"list_functions": {"ok": True, "result": {
         "kind": "functions",
@@ -1418,6 +1472,27 @@ def test_xrefs_json_limit_pages_instead_of_erroring(monkeypatch, capsys):
     assert captured["params"].get("limit") == 3
 
 
+@pytest.mark.parametrize(("suffix", "offset"), [("json", 0), ("ndjson", 2)])
+def test_xrefs_inferred_format_pages_the_artifact(fake_transport, tmp_path, capsys, suffix, offset):
+    out = tmp_path / f"refs.{suffix}"
+    item = {"kind": "code", "address": "0x401020", "function": "caller"}
+    page = {"kind": "xrefs", "offset": offset, "limit": 1, "returned": 1,
+            "total": 4, "has_more": True}
+    calls = fake_transport({"xrefs": {"ok": True, "result": {**page, "items": [item]}}})
+    argv = ["xrefs", "main", "-t", "active", "--limit", "1", "--out", str(out)]
+    if offset:
+        argv.extend(["--offset", str(offset)])
+
+    assert bn.cli.main(argv) == 0
+    assert calls[-1]["params"] == {"identifier": "main", "offset": offset, "limit": 1}
+    assert capsys.readouterr().err.count(f"inferring --format {suffix}") == 1
+    if suffix == "json":
+        assert json.loads(out.read_text()) == {**page, "items": [item]}
+    else:
+        assert [json.loads(line) for line in out.read_text().splitlines()] == [
+            item, {**page, "_meta": True}]
+
+
 def test_xrefs_function_pointer_scan_routes_to_bridge(monkeypatch, capsys):
     captured = _capture_xrefs_call(monkeypatch)
 
@@ -1657,6 +1732,33 @@ def test_xrefs_any_batch_probes_symbols(monkeypatch, capsys):
     assert "memcpy: 12 code refs across 4 fn(s)" in out
     assert "strcpy: absent" in out
     assert "--with-xrefs" not in out  # no string probed, no tip
+
+
+def test_xrefs_any_distinguishes_unknown_partial_and_zero_counts(fake_transport, capsys):
+    items = [
+        {"symbol": "dup", "present": True, "ambiguous": True, "note": "Ambiguous function: dup"},
+        {"symbol": "early", "present": True, "code_ref_count": 0, "caller_function_count": 0,
+         "truncated": True, "scan_note": "function budget reached"},
+        {"symbol": "late", "present": True, "code_ref_count": 3, "caller_function_count": 2,
+         "truncated": True, "scan_note": "instruction budget reached"},
+        {"symbol": "unused", "present": True, "code_ref_count": 0, "caller_function_count": 0},
+        {"symbol": "missing", "present": False},
+        {"symbol": "shared", "present": True, "code_ref_count": 2, "caller_function_count": 1,
+         "address": "0x401000", "ambiguous_symbol": {"note": "reporting only the thunk"}},
+    ]
+    fake_transport({"xrefs_any": {"ok": True, "result": {
+        "kind": "symbol_presence", "present": 5, "count": 6, "items": items,
+    }}})
+    assert bn.cli.main(["xrefs", "--target", "active", "--any", *(s["symbol"] for s in items)]) == 0
+    rows = {line.split(":")[0].strip(): line for line in capsys.readouterr().out.splitlines()}
+    assert "ambiguous" in rows["dup"] and "unknown" in rows["dup"] and "Ambiguous function" in rows["dup"]
+    assert "TRUNCATED" in rows["early"] and "function budget" in rows["early"]
+    assert "unknown" in rows["early"] and "0 code refs" not in rows["early"]
+    assert "partial" in rows["late"] and "instruction budget" in rows["late"]
+    assert "3 code refs across 2 fn(s)" in rows["late"]
+    assert "unused: 0 code refs across 0 fn(s)" in rows["unused"]
+    assert "missing: absent" in rows["missing"]
+    assert "2 code refs" in rows["shared"] and "reporting only the thunk" in rows["shared"]
 
 
 def test_xrefs_any_points_string_addresses_at_strings_with_xrefs(monkeypatch, capsys):
@@ -1920,6 +2022,138 @@ def test_function_search_auto_retries_as_regex_when_literal_empty(monkeypatch, c
     assert "regex" in err.lower()
 
 
+@pytest.mark.parametrize("survey", ["--all-targets", "--all-instances"])
+@pytest.mark.parametrize("mode", [[], ["--count"], ["--word"], ["--exact"], ["--regex"]])
+def test_function_search_survey_matches_single_read(monkeypatch, capsys, survey, mode):
+    """#1151: a survey of one view must answer the same question as -t."""
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: [types.SimpleNamespace(instance_id="demo")])
+    monkeypatch.setattr(bn.cli.session_state, "read", lambda: {})
+    searches = []
+
+    def send(op, *, params, instance_id=None, target=None, **kwargs):
+        if op == "list_targets":
+            return {"ok": True, "result": [{"target_id": "view"}]}
+        assert op == "search_functions" and target == "view" and instance_id == "demo"
+        searches.append(params)
+        matches = params["regex"] and params["query"] == "Parse|Render"
+        if params.get("count_only"):
+            return {"ok": True, "result": {"count": int(matches), "total": int(matches)}}
+        items = [{"name": "Render", "address": "0x1000"}] if matches else []
+        return {"ok": True, "result": {"kind": "functions", "items": items, "total": len(items)}}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    query = "Missing|Absent" if "--regex" in mode else "Parse|Render"
+    cmd = ["function", "search", query, "--format", "json", *mode]
+    assert bn.cli.main([*cmd, "-i", "demo", "-t", "view"]) == 0
+    single, single_err = capsys.readouterr()
+    ordinary = searches.copy()
+    searches.clear()
+    route = ["-i", "demo"] if survey == "--all-targets" else []
+    assert bn.cli.main([*cmd, survey, *route]) == 0
+    out, err = capsys.readouterr()
+    row, = json.loads(out)["instances"]
+    assert row["result"] == json.loads(single)
+    assert searches == ordinary
+    retried = not mode or mode == ["--count"]
+    assert row["result"]["regex_fallback"] is retried
+    assert row["result"]["total"] == int(retried)
+    assert len(searches) == (2 if retried else 1)
+    if "--count" in mode:
+        assert row["result"]["count"] == 1
+    assert err == single_err.replace("note: ", "note: instance demo, target view: ")
+    assert ("retried as a regex" if retried else "no regex fallback was attempted") in err
+
+
+def test_function_search_survey_mixes_literal_retry_and_failure(monkeypatch, capsys):
+    targets = ["hit", "retry", "failed", "empty"]
+
+    def send(op, *, params, target=None, **kwargs):
+        if op == "list_targets":
+            return {"ok": True, "result": [{"target_id": t} for t in targets]}
+        if target == "hit":
+            assert not params["regex"]
+            return {"ok": True, "result": {"count": 1, "total": 1}}
+        if not params["regex"]:
+            return {"ok": True, "result": {"count": 0, "total": 0}}
+        if target == "failed":
+            raise bn.cli.BridgeError("search unavailable")
+        count = 3 if target == "retry" else 0
+        return {"ok": True, "result": {"count": count, "total": count}}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    assert bn.cli.main(["function", "search", "Parse|Render", "--all-targets",
+                        "--count", "--format", "json"]) == 0
+    out, err = capsys.readouterr()
+    survey = json.loads(out)
+    assert survey["ok_count"] == 3
+    assert [r["target"] for r in survey["instances"]] == targets
+    hit, retry, failed, empty = survey["instances"]
+    assert hit["result"] == {"count": 1, "total": 1}
+    assert retry["result"] == {"count": 3, "total": 3, "regex_fallback": True}
+    assert not failed["ok"] and "search unavailable" in failed["error"]
+    assert empty["result"] == {"count": 0, "total": 0, "regex_fallback": True}
+    assert [line.split(": ")[1] for line in err.splitlines()] == ["target retry", "target empty"]
+
+
+@pytest.mark.parametrize("query", [
+    "Name[",
+    "Parse{4294967296}",
+    pytest.param("Parse{" + "9" * 5000 + "}", id="long-repeat"),
+    pytest.param("(" * 1000 + "Parse" + ")" * 1000, id="nested-groups"),
+])
+def test_function_search_invalid_pattern_only_fails_literal_misses(monkeypatch, capsys, query):
+    instances = [types.SimpleNamespace(instance_id=i) for i in ("literal", "miss")]
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: instances)
+
+    def send(op, *, params, instance_id, target, **kwargs):
+        assert not params["regex"]
+        count = int(instance_id == "literal")
+        return {"ok": True, "result": {"count": count, "total": count}}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    cmd = ["function", "search", query, "-t", "view", "--count"]
+    assert bn.cli.main([*cmd, "-i", "miss"]) == 2
+    single_err = capsys.readouterr().err
+    assert "invalid regex-like" in single_err and "--exact" in single_err
+
+    assert bn.cli.main([*cmd, "--all-instances", "--format", "json"]) == 0
+    out, err = capsys.readouterr()
+    hit, miss = json.loads(out)["instances"]
+    assert hit["result"]["count"] == 1 and hit["instance"] == "literal"
+    assert miss["target"] == "view" and miss["instance"] == "miss"
+    assert not miss["ok"] and "invalid regex-like" in miss["error"]
+    assert "retried" not in err
+
+
+@pytest.mark.parametrize("timeout,remaining", [("5", 2.0), ("3", 0.0), ("off", None)])
+def test_function_search_survey_retry_spends_only_remaining_budget(
+        monkeypatch, capsys, timeout, remaining):
+    now = 100.0
+    monkeypatch.setenv("BN_REQUEST_TIMEOUT", timeout)
+    monkeypatch.setattr(bn.cli, "time", types.SimpleNamespace(monotonic=lambda: now))
+    retries = []
+
+    def send(op, *, params, **kwargs):
+        nonlocal now
+        if op == "search_functions":
+            if params["regex"]:
+                retries.append((kwargs["resolved"], kwargs["timeout"]))
+            else:
+                now += 3.0
+        return _literal_zero_regex_match(op, params=params, **kwargs)
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    rc = bn.cli.main(["function", "search", "Parse|Process|Decode", "--all-targets"])
+    out, err = capsys.readouterr()
+    if remaining == 0:
+        assert rc == 2 and not retries
+        assert "BN_REQUEST_TIMEOUT" in out
+    else:
+        assert rc == 0 and retries == [(True, remaining)]
+        assert "Process" in out
+        assert 'target 1:1:1: "Parse|Process|Decode"' in err
+
+
 def test_function_search_no_retry_when_literal_matches(monkeypatch, capsys):
     """A metachar query that DOES match literally must not be re-run as regex."""
     seen = []
@@ -2041,6 +2275,22 @@ def test_function_search_json_marks_regex_fallback(monkeypatch, capsys, query):
     data = json.loads(out)
     assert data.get("regex_fallback") is True
     assert data.get("total") == 3
+
+
+def test_search_artifact_identifies_the_regex_retry_not_the_literal_request(
+    monkeypatch, tmp_path, capsys
+):
+    def search(op, **kwargs):
+        response = _literal_zero_regex_match(op, **kwargs)
+        response["instance"] = "retry" if kwargs["params"].get("regex") else "initial"
+        return response
+
+    monkeypatch.setattr(bn.cli, "send_request", search)
+    out = tmp_path / "matches.json"
+    assert bn.cli.main(["function", "search", "Parse|Decode", "-t", "demo.bin",
+                        "--out", str(out), "--format", "json"]) == 0
+    assert json.loads(out.read_text())["regex_fallback"] is True
+    assert json.loads(capsys.readouterr().out)["instance"] == "retry"
 
 
 def test_function_search_dot_retries_after_nonzero_literal_subset(
