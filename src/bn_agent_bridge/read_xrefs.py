@@ -94,7 +94,7 @@ def _xrefs(ctx, selector: str | None, identifier, *, offset: int = 0, limit: int
 def _xrefs_unnoted(ctx, selector: str | None, identifier, *, offset: int = 0,
                    limit: int | None = None, fn_pointer_scan: bool = False):
     bv = ctx._resolve_view(selector)
-    require_analysis(bv, "Cross-references")
+    require_analysis(bv, "Cross-references", plural=True)
     offset = _validate_count(offset, label="offset", minimum=0)
     limit = _validate_count(limit, label="limit", minimum=1, allow_none=True)
     literal_address = False
@@ -429,7 +429,7 @@ def _xrefs_any(ctx, selector: str | None, symbols: list[Any]) -> dict[str, Any]:
     symbols exist -- no `set -e` shell loop aborting on the first absent one
     (#218)."""
     bv = ctx._resolve_view(selector)
-    require_analysis(bv, "Cross-references")
+    require_analysis(bv, "Cross-references", plural=True)
     results: list[dict[str, Any]] = []
     present = 0
     for raw in symbols:

@@ -2346,7 +2346,9 @@ def test_load_binary_quick_skips_analysis(monkeypatch, tmp_path):
     result = instance._load_binary(str(raw), quick=True)
 
     assert result["analyzed"] is False
-    assert any("--quick" in note for note in result["notes"])
+    notes = " ".join(result["notes"])
+    assert "--quick" in notes and "bn refresh" in notes
+    assert "--force-analysis" not in notes
     assert bridge._headless_views[-1].analysis_updated is False  # heavy phase skipped
     bridge._headless_views.clear()
 
@@ -2734,7 +2736,8 @@ def test_il_function_for_rejects_unknown_view(monkeypatch):
     assert "garbage" in exc.value.message
 
 
-def test_decompile_force_requested_but_not_skipped_echoes_flag(monkeypatch):
+@pytest.mark.parametrize("quick", [False, True])
+def test_decompile_force_requested_but_not_skipped_explains_why(monkeypatch, quick):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     fn = _FakeFunction(0x401000, "small_fn")  # analysis_skipped defaults False
@@ -2746,13 +2749,23 @@ def test_decompile_force_requested_but_not_skipped_echoes_flag(monkeypatch):
         [[(0x401000, "int32_t small_fn()")], [(0x401000, "{")], [(0x401000, "}")]],
     )
 
-    result = instance._decompile("active", "small_fn", force_analysis=True)
+    if quick:
+        bridge._quick_loaded_views.add(bv)
+    try:
+        result = instance._decompile("active", "small_fn", force_analysis=True)
+    finally:
+        bridge._quick_loaded_views.discard(bv)
 
     # Nothing was skipped, so no reanalysis ran ...
     assert result["analysis_forced"] is False
     assert fn.reanalyzed is False
-    # ... but the echo confirms --force-analysis was honored, not silently ignored.
+    assert not getattr(bv, "analysis_updated", False)
+    assert result["partial"] is quick
     assert result["analysis_force_requested"] is True
+    row = next(w for w in result["warning_rows"] if w["code"] == "force_not_applied")
+    assert "not skipped" in row["summary"]
+    assert ("bn refresh" in row["summary"]) is quick
+    assert row["detail"] in result["warnings"]
 
 
 def test_function_info_requires_refresh_when_quick_loaded(monkeypatch):
@@ -3276,6 +3289,33 @@ def test_find_function_contained_address_outside_any_function_still_errors(monke
     # "nothing found" must stay distinct from "resolved to a container".
     with pytest.raises(RuntimeError, match="No function found at address 0xdeadbeef"):
         instance._find_function(bv, "0xdeadbeef", contained=True)
+
+
+@pytest.mark.parametrize("original", [0, 0x10000])
+def test_function_miss_suggests_rebased_address_without_resolving_it(monkeypatch, original):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, _ = _mid_function_bv()
+    bv.image_base = 0x400000
+    bv.original_image_base = original
+    for contained in (False, True):
+        with pytest.raises(RuntimeError) as exc:
+            instance._find_function(bv, hex(original + 0x1000), contained=contained)
+        message = str(exc.value)
+        assert f"No function found at address {hex(original + 0x1000)}" in message
+        assert "image base is 0x400000" in message
+        assert "try 0x401000" in message
+
+
+def test_function_miss_below_view_start_without_original_base(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, _ = _mid_function_bv()
+    bv.start = 0x400000
+    with pytest.raises(RuntimeError, match="image base of 0x400000.*bn target info"):
+        instance._find_function(bv, "4096", contained=True)
+    with pytest.raises(RuntimeError, match="^No function found at address 0x401010$"):
+        instance._find_function(bv, "0x401010")
 
 
 @pytest.mark.parametrize("call", [

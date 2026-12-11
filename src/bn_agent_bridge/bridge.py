@@ -3330,18 +3330,15 @@ class BinaryNinjaBridge:
                 if stamp_note:
                     notes.append(stamp_note)
 
-            # #369 (part 1): BN's format detection failed and fell back to a raw
-            # 'Raw'/'Mapped' view -- an empty/garbage/text file opened this way has
-            # no functions or symbols. Warn so an agent doesn't proceed against a
-            # 0-function phantom target thinking it loaded a real binary. The .bndb
-            # case is handled above with a stronger, restore-specific diagnostic.
+            # Warn about the loader fallback, not the function set: even a raw
+            # view can have functions, and analysis hasn't run yet (#369, #1136).
+            # The .bndb case has a stronger, restore-specific diagnostic above.
             view_type_name = str(getattr(bv, "view_type", "") or "")
             if view_type_name in ("Raw", "Mapped") and load_path.suffix != ".bndb":
                 notes.append(
                     f"{resolved.name} was opened as a raw '{view_type_name}' view -- "
-                    "its format was not recognized, so it has no functions/symbols to "
-                    "analyze. Confirm this is the binary you intended (or pass the "
-                    "correct file)."
+                    "its format was not recognized. Confirm this is the binary you "
+                    "intended (or pass the correct file)."
                 )
 
             quick_effective = quick and load_path.suffix != ".bndb"
@@ -3367,8 +3364,7 @@ class BinaryNinjaBridge:
             if quick_effective:
                 notes.append(
                     "loaded without analysis (--quick): sections/imports/symbols are ready; "
-                    "strings and the full function set need `bn refresh` (or "
-                    "`bn decompile <fn> --force-analysis` for a single function)"
+                    "strings and the full function set need `bn refresh`"
                 )
                 _quick_loaded_views.add(bv)
             else:

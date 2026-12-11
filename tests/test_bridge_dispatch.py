@@ -2320,12 +2320,11 @@ def test_load_binary_dedupes_gui_open_view(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, "ui", None)
 
 
-def test_load_binary_raw_mapped_view_warns(monkeypatch, tmp_path):
-    """A file opened as a raw Mapped/Raw view (unrecognized format) must emit a
-    warning so an agent doesn't proceed against a 0-function phantom target
-    (#369 part 1)."""
-    bridge, instance, loaded_paths = _setup_load_test(monkeypatch, view_type="Mapped")
-    raw = tmp_path / "garbage.elf"
+@pytest.mark.parametrize("view_type", ["Mapped", "Raw"])
+def test_load_binary_raw_mapped_view_warns(monkeypatch, tmp_path, view_type):
+    """Warn about an unrecognized format without claiming an empty view."""
+    bridge, instance, loaded_paths = _setup_load_test(monkeypatch, view_type=view_type)
+    raw = tmp_path / "sample.bin"
     raw.write_bytes(b"not a recognized binary")
 
     result = instance._load_binary(str(raw), prefer_bndb=False)
@@ -2334,6 +2333,8 @@ def test_load_binary_raw_mapped_view_warns(monkeypatch, tmp_path):
         "not recognized" in n.lower() and "raw" in n.lower()
         for n in result["notes"]
     ), result["notes"]
+    assert bridge._headless_views[-1].functions
+    assert not any("no functions" in n.lower() for n in result["notes"])
     bridge._headless_views.clear()
 
 

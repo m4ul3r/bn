@@ -78,6 +78,29 @@ def _address_is_mapped(bv, address: int) -> bool:
         return True
 
 
+def _image_base_hint(bv: Any, address: int) -> str:
+    """Suggest a view address on a miss, never silently rebase a selector."""
+    base = getattr(bv, "image_base", None)
+    if base is None:
+        base = getattr(bv, "start", None)  # also shown by `bn target info`
+    if base is None or address < 0:
+        return ""
+    original = getattr(bv, "original_image_base", None)
+    if original is not None and original != base and address >= original:
+        rebased = base + (address - original)
+        if _address_is_mapped(bv, rebased):
+            return (
+                f". This view's image base is {hex(base)} (originally {hex(original)}). "
+                f"If you used the original virtual address, try {hex(rebased)}"
+            )
+    if address < base:
+        return (
+            f". This is below the view's image base of {hex(base)} (`bn target info`). "
+            "For a PIE, add the image base to the relative virtual address, not a file offset"
+        )
+    return ""
+
+
 # Nested anonymous aggregates are expanded in the text layout and in the JSON
 # members[] tree so their inner members aren't invisible (#370.2). The depth is
 # capped only to bound recursion on a pathological (even self-referential)
@@ -446,7 +469,7 @@ class BridgeContext:
                         "pass an exact function start or a name"
                     )
             if looks_like_address:
-                raise RuntimeError(f"No function found at address {hex(addr)}")
+                raise RuntimeError(f"No function found at address {hex(addr)}{_image_base_hint(bv, addr)}")
 
         text = str(identifier)
         # The per-view name index serves the exact match, the casefolded match and

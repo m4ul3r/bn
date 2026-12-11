@@ -1461,8 +1461,11 @@ def test_xrefs_requires_refresh_when_quick_loaded(monkeypatch):
     # Quick-loaded: code-ref analysis hasn't run, so a 0/0 result reads as
     # "no xrefs" rather than "not analyzed". Refuse with a directive instead.
     bridge._quick_loaded_views.add(bv)
-    with pytest.raises(RuntimeError, match="loaded with --quick"):
+    refusal = "Cross-references are not available.*loaded with --quick"
+    with pytest.raises(RuntimeError, match=refusal):
         instance._xrefs(None, "main")
+    with pytest.raises(RuntimeError, match=refusal):
+        instance._xrefs_any(None, ["main"])
     bridge._quick_loaded_views.discard(bv)
 
 
