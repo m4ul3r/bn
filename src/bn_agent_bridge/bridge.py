@@ -1615,14 +1615,18 @@ class TargetManager:
                     vid: binding for vid, binding in self._project_bindings.items()
                     if vid in alive
                 }
-                # Provenance, opening annotations and live project bindings,
+                # The provenance verdicts and open-time annotation records,
                 # keyed on the file session id so a GUI tab's transient wrapper
                 # cannot lose one; pruned here (same complete-snapshot rule)
                 # since nothing else drops a closed view's entry.
                 open_sessions = {record.session_id for record in alive.values()}
-                for verdicts in (_source_verified, _opened_annotations, _project_links):
+                for verdicts in (_source_verified, _opened_annotations):
                     for key in [k for k in verdicts if k not in open_sessions]:
                         del verdicts[key]
+                # Discard unsaved provider assignments with their live views.
+                if _project_links:
+                    for key in _project_links.keys() - open_sessions:
+                        del _project_links[key]
             active = focused
             if active is None and len(self._records) == 1:
                 active = next(iter(self._records.values())).view
