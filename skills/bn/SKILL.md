@@ -39,7 +39,7 @@ Pass `-i <id>` on every later command. One open binary needs no `-t`; with sever
 - `--preview` applies a change, captures the diff, then attempts to revert it. Add `--verbose` for diffs; `--out FILE` keeps complete diffs. The default is compact status. Check for retained types or `rollback_failed` before continuing.
 - Changing a first user prototype and deleting a function cannot be previewed safely. Read back live edits before saving.
 - For `data retype`, use the variable's start, not an interior address. Rename or delete a field by unique name or offset; use names for union members sharing an offset. `struct field set` replaces all overlapping members unless you pass `--no-overwrite`.
-- `bn save` updates the target's database (default `<binary>.bndb`). `bn save <path>` elsewhere exports a complete copy with every change but leaves the target's unsaved state unchanged. `session stop` and `session restart` refuse unsaved changes unless you pass `--discard-unsaved`.
+- `bn save` updates the database (default `<binary>.bndb`). `bn save <path>` elsewhere exports a full copy with edits, preserving unsaved status. `session stop`/`session restart` refuse unsaved edits without `--discard-unsaved`.
 
 ## No command for it
 

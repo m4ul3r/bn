@@ -7339,6 +7339,17 @@ def test_imports_text_points_unattributed_rows_at_needed_libraries_969():
         {"total_symbols": 3, "by_library": {"(unattributed)": 3}})
 
 
+@pytest.mark.parametrize("source", ["project_link", "external-location"])
+def test_imports_summary_only_credits_reported_links(source):
+    from bn.formatters import _render_imports_summary_text
+
+    summary = {"total_symbols": 1, "by_library": {"libwidget.so": 1},
+               "by_library_source": {source: None}}
+    assert "BN link" not in _render_imports_summary_text(summary)
+    summary["by_library_source"][source] = 1
+    assert "BN link" in _render_imports_summary_text(summary)
+
+
 def _c_unescape(text: str) -> bytes:
     """A C string-literal body back to bytes, with C's own greedy rules: an
     octal escape takes up to three digits, `\\x` takes every hex digit."""

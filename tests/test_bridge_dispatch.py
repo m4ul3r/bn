@@ -7952,7 +7952,18 @@ def test_row_fields_promise_only_keys_every_row_carries_1037():
     probe = _annotate_row_fields({"kind": "imports", "items": [
         dict(base, provenance="relocation")]})
     assert "provenance" not in probe["row_fields"]
-    assert probe["row_fields_optional"]["provenance"].startswith("imports recovered")
+    reason = probe["row_fields_optional"]["provenance"]
+    assert "relocation for imports recovered only from relocations" in reason
+    assert "project_link for project-linked libraries" in reason
+
+    linked = _annotate_row_fields({"kind": "imports", "items": [
+        dict(base, library="libwidget.so", library_source="project_link",
+             provenance="project_link")]})
+    assert "provenance" not in linked["row_fields"]
+    assert linked["row_fields_optional"]["provenance"] == reason
+    assert "library_source" not in linked["row_fields"]
+    sources = linked["row_fields_optional"]["library_source"]
+    assert "project_link" in sources and "external-location" in sources
 
     page = _annotate_row_fields({"kind": "imports", "items": [
         dict(base, extra=1), dict(base)]})

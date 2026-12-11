@@ -4199,7 +4199,7 @@ def _render_imports_summary_text(value: Any) -> str:
     if any(lib != "(unattributed)" for lib in by_library):
         lines.append("")
         sources = _field_dict(value, "by_library_source")
-        if "project_link" in sources or "external-location" in sources:
+        if _field_present(sources, "project_link") or _field_present(sources, "external-location"):
             lines.append("by library (BN namespace, symbol version requirement or BN link):")
         else:
             lines.append("by library (BN namespace or symbol version requirement):")
