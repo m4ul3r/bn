@@ -184,6 +184,22 @@ def _instance_source_dir(instance: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _cwd_bn_checkout() -> Path | None:
+    """Recognize a bn worktree without mistaking an arbitrary git root for one."""
+    import tomllib
+
+    root = project_root()
+    manifest = root / "pyproject.toml"
+    if not (root / "src" / "bn").is_dir() or not manifest.is_file():
+        return None
+    try:
+        with manifest.open("rb") as stream:
+            project = tomllib.load(stream).get("project")
+    except (OSError, ValueError):
+        return None
+    return root if isinstance(project, dict) and project.get("name") == "bn" else None
+
+
 @command("doctor", help="Validate bridge discovery and installation")
 def _doctor(args: argparse.Namespace) -> int:
     install_dir = cli.plugin_install_dir()
@@ -198,12 +214,16 @@ def _doctor(args: argparse.Namespace) -> int:
     source_engine_id = cli.build_id_for_package(source_dir)
     requested = getattr(args, "instance", None)
     candidates = cli.list_instances()
-    if requested:
+    # A shared pin is something to diagnose, not a filter that can hide all
+    # other bridges or prevent doctor from running when the pin is stale.
+    sticky = requested if getattr(args, "_sticky_instance", False) else None
+    sticky_status = "missing" if sticky else None
+    if requested and not sticky:
         # Honor --instance: scope the report to the one bridge instead of dumping
         # every running instance (a wall of text on a busy host).
         candidates = [
             inst for inst in candidates
-            if inst.instance_id == requested or cli.instance_selector(inst) == requested
+            if cli.instance_selector(inst) == requested
         ]
         if not candidates:
             raise BridgeError(
@@ -240,6 +260,8 @@ def _doctor(args: argparse.Namespace) -> int:
         # could not tell a reachable instance from an unreachable one -- it had
         # to re-derive reachability from the absence of `doctor.error`. (L16)
         reachable = isinstance(ping, dict) and not ping.get("error")
+        if sticky and cli.instance_selector(instance) == sticky:
+            sticky_status = "ok" if reachable else "unreachable"
         meta = getattr(instance, "meta", None)
         meta = meta if isinstance(meta, dict) else {}
         # #992: which checkout this bridge's code came from, as it reports it
@@ -317,8 +339,20 @@ def _doctor(args: argparse.Namespace) -> int:
             }
         )
 
+    # Use the imported CLI itself, not the (possibly separate) plugin source.
+    # In a wheel there is no checkout root to report.
+    package = Path(cli.__file__).resolve().parent
+    cli_source = package.parent.parent if package.parent.name == "src" else package
+    checkout = _cwd_bn_checkout()
     result = {
         "cli_version": cli.VERSION,
+        "cli_source_dir": str(cli_source),
+        "cli_package_dir": str(package),
+        "cli_build_id": cli.build_id_for_package(package, recursive=True),
+        "cwd_checkout": str(checkout) if checkout else None,
+        "cwd_checkout_differs": checkout is not None and not _same_dir(str(cli_source), checkout),
+        "sticky_instance": sticky,
+        "sticky_instance_status": sticky_status,
         "plugin_source_dir": str(source_dir),
         "plugin_install_dir": str(install_dir),
         "plugin_source_build_id": source_build_id,

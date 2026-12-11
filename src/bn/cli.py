@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterable
 from . import session_state
 from .formatters import (
     FAILED_MUTATION_STATUSES,
+    _STICKY_INSTANCE_ADVICE,
     _add_mutation_ok,
     _format_operation_result,  # noqa: F401  -- re-exported for tests/scripts that monkeypatch bn.cli
     _mutation_summary,
@@ -3391,7 +3392,7 @@ def main(argv: list[str] | None = None) -> int:
     except BridgeError as exc:
         msg = _target_hint_message(args, str(exc))
         if getattr(args, "_sticky_instance", False) and _looks_like_dead_bridge(msg):
-            msg += "\n\nThis came from sticky state. Clear it with `bn instance clear`."
+            msg += "\n\nThis came from this project's sticky pin. " + _STICKY_INSTANCE_ADVICE
         status = getattr(exc, "status", None)
         requested = getattr(exc, "requested", None)
         observed = getattr(exc, "observed", None)

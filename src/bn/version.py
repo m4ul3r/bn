@@ -58,21 +58,20 @@ def build_id_for_file(path: Path) -> str | None:
     return hashlib.sha256(data).hexdigest()[:12]
 
 
-def build_id_for_package(directory: Path) -> str | None:
-    """Combined fingerprint of a bridge package: the sha256 of every ``*.py``
+def build_id_for_package(directory: Path, *, recursive: bool = False) -> str | None:
+    """Combined fingerprint of a package: the sha256 of every ``*.py``
     source plus every ``*.json`` in *directory*, hashed in sorted order
     (name + bytes). The single-file :func:`build_id_for_file` on ``bridge.py``
     misses edits to sibling modules, so a live session running an edited
     ``mutation_engine.py`` looked fresh; this whole-package hash lets ``doctor`` flag
     a stale *engine* (#161). Install ownership metadata is excluded.
+    Include subpackages for the CLI (notably ``bn.commands``); keep the
+    bridge's flat fingerprint independent of unrelated installation subtrees.
     Returns None if the directory can't be read."""
     try:
         files = sorted(
-            list(directory.glob("*.py")) + [
-                path for path in directory.glob("*.json")
-                if path.name != ".bn-copy-install.json"
-            ],
-            key=lambda p: p.name,
+            path for path in directory.glob("**/*" if recursive else "*")
+            if path.suffix in {".py", ".json"} and path.name != ".bn-copy-install.json"
         )
     except OSError:
         return None
@@ -84,7 +83,8 @@ def build_id_for_package(directory: Path) -> str | None:
             data = path.read_bytes()
         except OSError:
             return None
-        digest.update(path.name.encode("utf-8"))
+        name = path.relative_to(directory).as_posix() if recursive else path.name
+        digest.update(name.encode("utf-8"))
         digest.update(b"\0")
         digest.update(data)
         digest.update(b"\0")
