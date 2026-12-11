@@ -1135,6 +1135,91 @@ def test_link_records_providers_and_delete_refuses_a_linked_provider_1078(world)
     }]
 
 
+def test_transitive_provider_guard_follows_saved_target_across_reopen(world):
+    w = world
+    parent = library(w, "/lib/libparent.so", info=elf(
+        w, needed=["libchild.so", "libunused.so"]))
+    child = library(w, "/lib/libchild.so", info=elf(w, exports=exports("deep")), database=True)
+    unused = library(w, "/lib/libunused.so", info=elf(w, exports=exports("deep")))
+    manager = w.instance.projects
+    database = manager.resolve_file("/lib/libchild.so.bndb")
+    bv = target(w, [parent.name], ["deep"])
+
+    assert link(w, dry_run=True)["scope"] == [parent.name, child.name, unused.name]
+    assert not manager.get_links()["targets"]
+    assert link(w)["linked"] == 1
+    assert bv.locations[0].library.backing_file is database
+    assert manager.get_links()["targets"][bv.project_file.id]["providers"] == {
+        parent.name: parent.id, child.name: database.id,
+    }
+    assert _delete(w, unused.id)["ok"] is True
+    assert "/app (open as app; libchild.so)" in _delete(w, database.id)["error"]
+
+    saved = w.instance._save_database("app")
+    assert "/app.bndb (open as app.bndb; libchild.so)" in _delete(w, database.id)["error"]
+    w.instance._project_close()
+    manager.open(str(w.root), self_pid=os.getpid())
+    assert "/app.bndb (saved database; libchild.so)" in _delete(w, database.id)["error"]
+    forced = _delete(w, child.id, force=True)
+    assert forced["result"]["dependents"] == [{
+        "project_file_id": saved["project_file_id"], "project_path": "/app.bndb",
+        "libraries": [child.name], "open": False, "selector": None,
+        "provider_path": "/lib/libchild.so.bndb",
+    }]
+
+
+def test_load_recovers_actual_transitive_provider_from_already_linked_location(world):
+    w = world
+    parent = library(w, "/lib/libparent.so", info=elf(w, needed=["libchild.so"]))
+    candidate = library(w, "/first/libchild.so", info=elf(w, exports=exports("deep")))
+    bound = library(w, "/other/libchild.so", info=elf(w, exports=exports("deep")))
+    raw = target(w, [parent.name], ["deep"])
+    saved = w.instance._save_database("app")
+    w.instance._project_close()
+    manager = w.instance.projects
+    manager.open(str(w.root), self_pid=os.getpid())
+    # A database from before #1146 has the binding but no record of the child.
+    bv = LinkView(manager.resolve_file(saved["project_file_id"]), [parent.name], ["deep"])
+    bv.file.original_filename = raw.file.filename
+    bv.file.has_database = True
+    bv.externals[parent.name]._backing_file = parent
+    child = bv.add_external_library(bound.name)
+    child._backing_file = bound
+    bv.locations[0]._library = child
+    w.bn.load = lambda pf, **kw: bv
+
+    result = w.instance._project_load("app")
+
+    assert result["link"]["status"] == "noop" and result["link"]["already_linked"] == 1
+    assert _delete(w, candidate.id)["ok"] is True
+    assert "/app.bndb (open as app.bndb; libchild.so)" in _delete(w, bound.id)["error"]
+
+
+def test_relink_drops_transitive_provider_only_when_last_location_moves(world):
+    w = world
+    parent = library(w, "/lib/libparent.so", info=elf(w, needed=["libchild.so"]))
+    child = library(w, "/lib/libchild.so", info=elf(w, exports=exports("deep", "other")))
+    bv = target(w, [parent.name], ["deep", "other"])
+    bv.locations[0].reject = True
+    assert link(w)["status"] == "verification_failed"
+    assert not w.instance.projects.get_links()["targets"]
+    bv.locations[0].reject = False
+    result = link(w)
+    assert result["linked"] == 1 and result["already_linked"] == 1
+    assert _delete(w, child.id)["ok"] is False
+
+    w.infos[bv.file.filename].import_libraries["deep"] = parent.name
+    result = link(w, relink=True)
+    assert result["relinked"] == 1 and result["already_linked"] == 1
+    assert bv.locations[0].library.backing_file is parent
+    assert bv.locations[1].library.backing_file is child
+    assert _delete(w, child.id)["ok"] is False
+
+    w.infos[bv.file.filename].import_libraries["other"] = parent.name
+    assert link(w, relink=True)["relinked"] == 1
+    assert _delete(w, child.id)["ok"] is True
+
+
 def test_unread_version_requirements_never_guess_unrelated_exports(world):
     w = world
     library(w, "/lib/libunrelated.so", info=elf(w, exports=exports("call")))

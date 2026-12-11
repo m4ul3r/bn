@@ -397,6 +397,9 @@ class _Plan:
     assignments: list[tuple[Any, str, str, bool]] = field(default_factory=list)
     # (library name, backing project file) per rebinding; planning never writes.
     rebinds: list[tuple[str, Any]] = field(default_factory=list)
+    # Final backing files for direct dependencies and libraries actually used
+    # by locations. Publish only after successful apply/readback (#1146).
+    providers: dict[str, Any] = field(default_factory=dict)
     # {"name", "from_id", "from_path", "to_id", "to_path"} per rebinding --
     # the provider CHANGE, which a count alone hides (#1078).
     rebind_rows: list[dict[str, Any]] = field(default_factory=list)
@@ -511,10 +514,12 @@ def link_view(
         lib = _external_library(bv, name, create=False)
         lib_objects[name] = lib
         plan.libraries.append(_library_row(name, entry, plan.library_reasons.get(name)))
+        current = getattr(lib, "backing_file", None)
         if entry is None:
+            plan.providers[name] = current
             continue
         backing = entry.sibling if entry.sibling is not None else entry.pf
-        current = getattr(lib, "backing_file", None)
+        plan.providers[name] = backing
         if not _same_file(current, backing):
             plan.rebinds.append((name, backing))
             # Reported FROM what is known: BN's live backing, else the record.
@@ -577,7 +582,7 @@ def link_view(
         # databases included, which nothing else can see into (#1078).
         # Best-effort: a metadata hiccup must not fail a verified link.
         try:
-            _record_links(manager, pf, direct)
+            _record_links(manager, pf, plan.providers)
         except Exception as exc:  # noqa: BLE001
             plan.notes.append(f"link record not updated in project metadata: {exc}")
     return {
@@ -601,13 +606,12 @@ def link_view(
     }
 
 
-def _record_links(manager: Any, pf: Any, direct: dict[str, _Library | None]) -> None:
-    """Publish *pf*'s NEEDED -> provider file id map under `bn.links`.
+def _record_links(manager: Any, pf: Any, bindings: dict[str, Any]) -> None:
+    """Publish *pf*'s library -> provider file id map under `bn.links`.
 
-    A name resolved now updates its entry; a name left unresolved KEEPS the
-    provider recorded before -- that memory is what lets the next link (or
-    the next restart replay) tell a different-content alias from the file the
-    import was bound to, after BN itself has forgotten the deleted backing."""
+    Drop transitive names whose last location moved away. For a library
+    still needed but missing its backing, keep the previous provider so a
+    restart can distinguish a different-content alias from the deleted file."""
     if pf is None:
         return
     record = manager.get_links()
@@ -618,12 +622,12 @@ def _record_links(manager: Any, pf: Any, direct: dict[str, _Library | None]) -> 
         target_id: entry for target_id, entry in record["targets"].items()
         if target_id in live
     }
-    existing = targets.get(str(pf.id))
-    providers = dict(existing.get("providers") or {}) if isinstance(existing, dict) else {}
-    providers.update({
-        name: str((entry.sibling if entry.sibling is not None else entry.pf).id)
-        for name, entry in direct.items() if entry is not None
-    })
+    previous = targets.get(str(pf.id), {}).get("providers", {})
+    providers = {
+        name: str(backing.id) if backing is not None else previous[name]
+        for name, backing in bindings.items()
+        if backing is not None or name in previous
+    }
     targets[str(pf.id)] = {
         "project_path": manager.path_in_project(pf),
         "providers": providers,
@@ -975,21 +979,27 @@ def _plan_locations(
     for lib in scope:
         info = resolver.info(lib)
         exports.append((lib, info.exports if info is not None else {}))
-    # Transitive libraries that are not a direct NEEDED get an ExternalLibrary
-    # of their own when a symbol binds to them.
-    transitive: dict[str, Any] = {}
+
+    def keep_binding(lib: Any) -> str | None:
+        # An untouched location may point at a different file than a fresh
+        # lookup would select. Never override a planned library-wide rebind.
+        name = _library_name(lib)
+        if name and name not in plan.providers:
+            plan.providers[name] = getattr(lib, "backing_file", None)
+        return name
 
     for loc in _external_locations(bv):
         current = getattr(loc, "library", None)
         if current is not None and not relink:
             plan.already_linked += 1
-            plan.locations.append(_location_row(loc, _library_name(current), "already_linked"))
+            plan.locations.append(_location_row(loc, keep_binding(current), "already_linked"))
             continue
         target_symbol = getattr(loc, "target_symbol", None)
         source = getattr(loc, "source_symbol", None)
         raw = str(target_symbol or getattr(source, "name", "") or "")
         bare = raw.split("@", 1)[0]
         if not bare:
+            keep_binding(current)
             plan.unresolved.append({"symbol": raw, "reason": "location has no symbol name"})
             continue
         chosen: _Library | None = None
@@ -1002,6 +1012,7 @@ def _plan_locations(
                     chosen = lib
                     break
         if chosen is None:
+            keep_binding(current)
             reason = (
                 plan.library_reasons.get(verneed) or f"library {verneed} not in project"
                 if verneed is not None and direct.get(verneed) is None
@@ -1014,11 +1025,12 @@ def _plan_locations(
             )
             plan.unresolved.append({"symbol": bare, "reason": reason})
             continue
-        if chosen.needed_as not in lib_objects and chosen.needed_as not in transitive:
+        if chosen.needed_as not in lib_objects:
             lib_obj = _external_library(bv, chosen.needed_as, create=False)
-            transitive[chosen.needed_as] = lib_obj
+            lib_objects[chosen.needed_as] = lib_obj
             plan.libraries.append(_library_row(chosen.needed_as, chosen))
             backing = chosen.sibling if chosen.sibling is not None else chosen.pf
+            plan.providers[chosen.needed_as] = backing
             current_backing = getattr(lib_obj, "backing_file", None)
             if not _same_file(current_backing, backing):
                 plan.rebinds.append((chosen.needed_as, backing))
