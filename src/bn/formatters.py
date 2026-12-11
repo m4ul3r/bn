@@ -872,6 +872,14 @@ def _shown_name(entry: Any, *, mangled: bool = False, name_key: str = "name",
     return entry.get(name_key)
 
 
+def _stub_callers_note(value: dict[str, Any]) -> str:
+    stubs = _field_list(value, "stub_callers_via")
+    if not stubs:
+        return ""
+    noun = "stub" if len(stubs) == 1 else "stubs"
+    return f" (via PLT {noun} {', '.join(map(str, stubs))})"
+
+
 @_discloses
 def _render_function_info_text(value: Any, verbose: bool = False, mangled: bool = False) -> str:
     if not isinstance(value, dict):
@@ -884,7 +892,8 @@ def _render_function_info_text(value: Any, verbose: bool = False, mangled: bool 
         str(value.get("prototype", "")),
         f"calling convention: {value.get('calling_convention', '<unknown>')}",
         f"size: {value.get('size', '<unknown>')}",
-        f"xrefs: {value.get('xref_count', 0)}",
+        f"xrefs: {value.get('code_ref_count', '?')} code, "
+        f"{value.get('data_ref_count', '?')} data{_stub_callers_note(value)}",
     ]
 
     locals_only = _field_list(value, "locals")
@@ -3566,7 +3575,8 @@ def _render_xrefs_text(value: Any, limit: int | None = None, *, mangled: bool = 
             )
         return rendered
 
-    lines = [f"xrefs to {value.get('address', '<unknown>')} ({total_code} code, {total_data} data)", ""]
+    lines = [f"xrefs to {value.get('address', '<unknown>')} ({total_code} code, {total_data} data)"
+             f"{_stub_callers_note(value)}", ""]
     if import_label:
         lines.insert(0, import_label)
         lines.insert(1, "")

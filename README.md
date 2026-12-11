@@ -352,6 +352,10 @@ bn imports
 
 `bn function search` stays case-insensitive substring matching by default. Add `--regex` when you need regular expressions. `bn function list` and `bn function search` both accept `--min-address` and `--max-address` to filter by function start address.
 
+`bn function info` reports `code_ref_count` and `data_ref_count` separately, replacing the code-only `xref_count`. These are the same site counts as `bn xrefs` without `--fn-pointer-scan`. When an export has a unique local definition, both commands include code references through its same-name PLT stubs and list the contributing stub addresses in `stub_callers_via`. `bn proto get` includes direct calls to those stubs in its first-argument observations; call arity notes use the local definition's prototype.
+
+In position-independent code, a constructor may load a vtable through the global offset table (GOT) and then add an offset. If `bn xrefs` finds no code references to the vtable's address point, check the vtable symbol's base for a GOT slot, then run `bn xrefs <slot-address>` to find code that reads the slot.
+
 `bn callsites` is the direct-call lane for exact return-address recovery. It reports both the native `call_addr` and the post-call `caller_static`, where `caller_static = call_addr + instruction_length`. Scope it with `--within <function>` or `--within-file <path>`; the file format is one function identifier per non-empty line, with `#` comments ignored.
 
 Each callsite row also includes:

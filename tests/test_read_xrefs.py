@@ -1949,6 +1949,26 @@ def test_same_name_stub_functions_skips_ambiguous_multi_impl(monkeypatch):
     assert instance.ctx._same_name_stub_functions(bv, b) == []
 
 
+@pytest.mark.parametrize("suffix", ["", "@plt"])
+def test_function_info_counts_match_xrefs_including_stub_callers(monkeypatch, suffix):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, caller, stub, impl = _impl_stub_bv(stub_ref_addrs=[0x500010])
+    stub.raw_name = stub.name = impl.name + suffix
+    bv._data_refs[impl.start] = [0x601000, 0x601008]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    info = instance._function_info(None, "get_param")
+    refs = instance._xrefs(None, "get_param")
+    for row in (info, refs):
+        assert (row["code_ref_count"], row["data_ref_count"]) == (1, 2)
+        assert row["stub_callers_via"] == ["0x40f1a0"]
+
+    bv._code_refs.clear()
+    info = instance._function_info(None, "0x5c40")
+    assert (info["code_ref_count"], info["data_ref_count"]) == (0, 2)
+    assert "stub_callers_via" not in info
+
+
 def test_xrefs_by_name_unions_stub_callers(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()

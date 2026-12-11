@@ -531,6 +531,20 @@ class BridgeContext:
         ]
         return impls[0] if len(impls) == 1 else None
 
+    def _stub_body(self, bv, stub):
+        """Inverse of `_same_name_stub_functions` for call-site prototype reads.
+
+        A decorated PLT name is a spelling, not proof of forwarding. Require
+        the same stub symbol kind and unique local definition as `xrefs`.
+        """
+        if _symbol_type_name(stub) not in _STUB_SYMBOL_TYPE_NAMES:
+            return None
+        name = str(getattr(stub, "name", "") or "").removesuffix("@plt")
+        if not name:
+            return None
+        group = self._find_functions_by_name(bv, name, case_sensitive=True)
+        return self._resolve_impl_over_stub(group)
+
     def _same_name_stub_functions(self, bv, fn) -> list[Any]:
         """Same-name PLT/extern stub functions that shadow real body *fn*.
 
@@ -544,25 +558,24 @@ class BridgeContext:
         Returns the stub functions (empty when *fn* is itself the stub, has no
         name, or has no same-name stub sibling)."""
         name = getattr(fn, "name", None)
-        if not name:
+        if not name or _symbol_type_name(fn) in _STUB_SYMBOL_TYPE_NAMES:
             return []
         try:
             group = self._find_functions_by_name(bv, str(name), case_sensitive=True)
+            impl = self._resolve_impl_over_stub(group)
+            if impl is None or int(impl.start) != int(fn.start):
+                return []
+            # Some loaders retain the @plt decoration. Look it up here, not
+            # as an alias in general name resolution (also used for edits).
+            decorated = self._find_functions_by_name(bv, f"{name}@plt", case_sensitive=True)
         except Exception:
             return []
-        fn_start = int(getattr(fn, "start", -1))
-        # Only union when *fn* is the UNIQUE real definition for this name. With
-        # two or more real bodies the stub's forwarding target is ambiguous, so
-        # absorbing its callers into one of them would misattribute -- leave that
-        # to the existing ambiguous-symbol surfacing (#122) instead.
-        impls = [g for g in group if _symbol_type_name(g) not in _STUB_SYMBOL_TYPE_NAMES]
-        if len(impls) != 1 or int(getattr(impls[0], "start", -2)) != fn_start:
-            return []
-        return [
-            g for g in group
-            if int(getattr(g, "start", -2)) != fn_start
-            and _symbol_type_name(g) in _STUB_SYMBOL_TYPE_NAMES
-        ]
+        # A raw and a display spelling can put the same stub in both groups.
+        stubs = {int(g.start): g for g in group if int(g.start) != int(fn.start)}
+        for g in decorated:
+            if _symbol_type_name(g) in _STUB_SYMBOL_TYPE_NAMES:
+                stubs[int(g.start)] = g
+        return list(stubs.values())
 
     @staticmethod
     def _function_name_forms(fn) -> list[str]:

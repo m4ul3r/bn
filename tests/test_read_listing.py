@@ -1838,12 +1838,12 @@ def test_callsite_rows_carry_the_arity_finding_decompile_marks_1038(monkeypatch)
     finding = {"address": 0x401040, "target": 0x400e00, "label": "open @ 0x400e00",
                "rendered": 1, "expected": 3, "shape": "shortfall", "evidence": (),
                "missing": [("x1", "0x402000 (g_path)"), ("x2", None)]}
-    monkeypatch.setattr(call_arity, "_call_arity_findings", lambda bv, func: [finding])
+    monkeypatch.setattr(call_arity, "_call_arity_findings", lambda bv, func, ctx: [finding])
     # #1045 review: callsites must not depend on read_decompile (which imports
     # read_listing): with it unimportable, the rows still get their finding.
     monkeypatch.setitem(sys.modules, "bn_agent_bridge.read_decompile", None)
     rows = [{"call_addr": "0x401040"}, {"call_addr": "0x401080"}]
-    read_listing._attach_callsite_arity(None, None, rows)
+    read_listing._attach_callsite_arity(None, None, None, rows)
     assert rows[0]["arity"] == {
         "shape": "shortfall", "rendered": 1, "expected": 3,
         "missing": [{"register": "x1", "value": "0x402000 (g_path)"},

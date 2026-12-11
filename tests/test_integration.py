@@ -1139,6 +1139,15 @@ class TestTypeStringsAndInheritance:
 
 
 class TestPrototypeRecovery:
+    def test_function_info_counts_match_xrefs_for_a_vtable_method(self, shared_bn):
+        shared_bn.load(CLASSES_BINARY)
+        name = "svc::EchoHandler::name"
+        info = shared_bn.json("function", "info", name)
+        refs = shared_bn.json("xrefs", name)
+        assert info["data_ref_count"] >= 1
+        assert (info["code_ref_count"], info["data_ref_count"]) == (
+            refs["code_ref_count"], refs["data_ref_count"])
+
     def test_object_parameter_and_display_name(self, shared_bn):
         shared_bn.load(CLASSES_BINARY)
         got = shared_bn.json("proto", "get", "svc::EchoHandler::handle")

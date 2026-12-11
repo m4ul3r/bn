@@ -351,12 +351,12 @@ def _callsites_within_function(ctx, bv, callee, func, *, context: int,
             # decompilation for the rows paging then drops.
             rows[-1]["_excerpt_fn"] = func
     if rows:
-        _attach_callsite_arity(bv, func, rows)
+        _attach_callsite_arity(ctx, bv, func, rows)
     rows.sort(key=lambda item: int(item["call_addr"], 16))
     return rows
 
 
-def _attach_callsite_arity(bv, func, rows: list[dict[str, Any]]) -> None:
+def _attach_callsite_arity(ctx, bv, func, rows: list[dict[str, Any]]) -> None:
     """Give each callsite row the arity finding `decompile` marks on the same
     call, in place (#1038 item 6): the row is built from the HLIL statement,
     which renders exactly the arguments the callee's prototype declares, so
@@ -365,7 +365,7 @@ def _attach_callsite_arity(bv, func, rows: list[dict[str, Any]]) -> None:
     call when that is known, or says the rendered arguments are BN's guess
     (`call_arity._call_arity_findings`, shared with `decompile`). A row with
     no finding gets no key: nothing found is not "every argument is shown"."""
-    findings = {row["address"]: row for row in call_arity._call_arity_findings(bv, func)}
+    findings = {row["address"]: row for row in call_arity._call_arity_findings(bv, func, ctx=ctx)}
     for row in rows:
         found = findings.get(int(row["call_addr"], 16))
         if found is None:

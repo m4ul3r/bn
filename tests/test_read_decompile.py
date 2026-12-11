@@ -5568,7 +5568,7 @@ def test_a_note_leaves_stored_comments_redacted_and_session_ones_marked_1000(mon
     rows = [{"address": a, "target": 0x400e00, "label": "open @ 0x400e00", "rendered": 1,
              "expected": 2, "evidence": ("the call site writes x0, x1 just before it",),
              "missing": [("x1", None)]} for a in (0x401004, 0x401008)]
-    monkeypatch.setattr(bridge.read_decompile, "_call_arity_findings", lambda bv, func: rows)
+    monkeypatch.setattr(bridge.read_decompile, "_call_arity_findings", lambda bv, func, ctx: rows)
     instance.targets._ids_by_object[bv] = "v1"
     instance.targets.note_session_annotations(bv, [
         {"op": "set_comment", "status": "verified", "address": "0x401008",
@@ -5599,7 +5599,7 @@ def _scanned_decompile(monkeypatch, lines, arity_rows, comments):
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
     _install_fake_pseudo_c(monkeypatch, bridge, function, [lines])
     monkeypatch.setattr(bridge.read_decompile, "_call_arity_findings",
-                        lambda bv, func: arity_rows)
+                        lambda bv, func, ctx: arity_rows)
     scanned = []
     monkeypatch.setattr(bridge.read_decompile, "_raw_string_pointer_findings",
                         lambda bv, func, text: scanned.append(text) or {})
@@ -6142,6 +6142,48 @@ def _no_parameter_case(monkeypatch, setup, *, rendered, adjustment=None, variadi
     return bv, func
 
 
+@pytest.mark.parametrize("bodies", [0, 1, 2], ids=["external", "own-export", "ambiguous"])
+def test_decompile_uses_only_a_unique_local_body_for_plt_arity(monkeypatch, bodies):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    _, case = _arity_case(monkeypatch, [_set_reg("w3", _const(4))], rendered=3, raw_name="draw")
+    caller = _FakeFunction(case.start, "redraw")
+    caller.basic_blocks = [_FakeBasicBlock(case.start, case.start + 0x50)]
+    caller.llil = case.llil
+    caller.calling_convention = case.calling_convention
+    caller.get_call_type_adjustment = lambda address: None
+    stub = _FakeFunction(0x400e00, "draw")
+    stub.symbol = _FakeSymbol("ImportedFunctionSymbol")
+    stub.symbol.address = stub.start
+    stub.set_auto_type(_ProtoType([], "int32_t()"))
+    functions = [caller, stub]
+    for i in range(bodies):
+        body = _FakeFunction(0x402000 + i * 0x100, "draw")
+        body.symbol = _FakeSymbol("FunctionSymbol")
+        body.set_auto_type(_ProtoType([object()] * 3, "int32_t(int, int, int)"))
+        functions.append(body)
+    bv = _FakeBV(functions=functions, symbols=[stub.symbol], arch=_aarch64_arch())
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    _install_fake_pseudo_c(monkeypatch, bridge, caller, [[
+        (case.start, "  void redraw()"),
+        (case.start, "{"),
+        (0x401040, "    draw(1, 2, 3);"),
+        (0x401044, "}"),
+    ]])
+    result = instance._decompile(None, "redraw")
+    warnings = [r for r in result.get("warning_rows", []) if r["code"] == "arity"]
+    rows = [{"call_addr": "0x401040"}]
+    bridge.read_listing._attach_callsite_arity(instance.ctx, bv, caller, rows)
+    if bodies == 1:
+        assert not warnings
+        assert "arity" not in rows[0]
+        assert "prototype declares no params" not in result["text"]
+    else:
+        assert warnings[0]["calls"][0]["shape"] == "no_parameters"
+        assert rows[0]["arity"]["shape"] == "no_parameters"
+        assert "prototype declares no params" in result["text"]
+
+
 def test_a_no_parameter_prototype_marks_its_rendered_args_as_bns_guess_1038(monkeypatch):
     bv, func = _no_parameter_case(
         monkeypatch,
@@ -6465,6 +6507,28 @@ def test_proto_get_counts_call_sites_passing_the_callers_entry_value_1013(monkey
                            "caller's own entry value of rdi (SSA version 0)")
     assert "static" not in note
     assert "implicit_object_note" in got
+
+
+def test_proto_get_inspects_direct_stub_sites_with_one_shared_budget(monkeypatch):
+    param = types.SimpleNamespace(name="this", type=_cls_pointer())
+    instance = _proto_instance(monkeypatch, [param], [])
+    bv = instance.ctx._resolve_view(None)
+    stub = _FakeFunction(0x400800, bv.functions[0].name)
+    stub.symbol = _FakeSymbol("ImportedFunctionSymbol")
+    stub.caller_sites = [
+        _call_site(stub.start, arg=_ssa_reg(0)),
+        _call_site(stub.start, dest_op="MLIL_VAR_SSA", arg=_ssa_reg(0)),
+        _call_site(0x401000, arg=_ssa_reg(0)),
+    ]
+    bv.functions.append(stub)
+    got = instance._get_prototype(None, "0x401000")
+    fact = got["first_argument_entry_value"]
+    assert (fact["checked"], fact["entry_value"], fact["registers"]) == (1, 1, ["rdi"])
+    assert fact["stub_callers_via"] == ["0x400800"]
+    assert "via PLT" in got["first_argument_entry_value_note"]
+    bv.functions[0].caller_sites = [_call_site(0x401000, arg=_ssa_reg(1)) for _ in range(31)]
+    fact = instance._get_prototype(None, "0x401000")["first_argument_entry_value"]
+    assert (fact["direct_call_sites"], fact["checked"], fact["truncated"]) == (34, 32, True)
 
 
 def test_proto_get_entry_value_scan_is_capped_and_needs_a_parameter_1013(monkeypatch):
