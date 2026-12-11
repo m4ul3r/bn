@@ -1665,11 +1665,6 @@ def _session_stop(args: argparse.Namespace) -> int:
             signaller.close()
 
 
-def _project_load_link_failed(result: Any) -> bool:
-    link = result.get("link") if isinstance(result, dict) else None
-    return isinstance(link, dict) and project_auto_link_failed(link.get("status"), link.get("success"))
-
-
 @command("session", "restart", help="Stop a bridge session and respawn it (same id), reloading its targets",
          args=[
              arg(
@@ -1954,6 +1949,11 @@ def _session_restart(args: argparse.Namespace) -> int:
     cli._emit_result(args, result, text_renderer=_render_session_start_text, stem="session-restart")
     project_reopen_failed = project_result is not None and not project_result["opened"]
     return 1 if reload_failed or project_reopen_failed or association_error or reload_capture_failed else 0
+
+
+def _project_load_link_failed(result: Any) -> bool:
+    link = result.get("link") if isinstance(result, dict) else None
+    return isinstance(link, dict) and project_auto_link_failed(link.get("status"), link.get("success"))
 
 
 def _require_headless_lifecycle(inst: Any) -> None:
