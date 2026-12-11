@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .bridge_state import _project_links, view_session_key
 from .paths import bridge_registry_path, instances_dir
 from .proc_identity import identity_verdict
 
@@ -54,10 +55,8 @@ _ROOTFS_REINIT = ("this bn cannot rebuild an inventory it cannot read: upgrade b
 # What `_rootfs_raw` returns for an ABSENT key, so no stored value -- not even
 # a stored null -- can be mistaken for "this project records no rootfs".
 _NO_METADATA: Any = object()
-# Project metadata key recording, per linked target, which project file each
-# of its NEEDED libraries is bound to (#1078). Written by `project_link` and
-# the load-time auto-link; read by `project delete` to name the targets a
-# provider serves, saved databases included.
+# Provider file ids for direct dependencies and used transitive libraries
+# (#1078, #1146). A database's record describes the saved bindings only.
 LINKS_METADATA_KEY = "bn.links"
 LINKS_METADATA_VERSION = 1
 # Append-only finding revisions are managed by project_findings, never through
@@ -270,10 +269,22 @@ class LinkRecordUnreadable(RuntimeError):
             f"{detail}; it is left untouched")
 
 
+def _live_providers(session: str) -> dict[str, str] | None:
+    if session not in _project_links:
+        return None
+    providers = _project_links[session]
+    if providers is None:
+        raise LinkRecordUnreadable(
+            "live linked providers are unverified after a failed write; "
+            "retry project link or discard the affected view"
+        )
+    return providers
+
+
 def validate_link_record(raw: Any) -> dict[str, Any]:
     """*raw* (the decoded `bn.links` blob) as the version-1 record its readers
     index into -- `{"version": 1, "targets": {<file id>: {"project_path": str,
-    "providers": {<NEEDED name>: <file id>}}}}` -- or `LinkRecordUnreadable`
+    "providers": {<library name>: <file id>}}}}` -- or `LinkRecordUnreadable`
     naming the offending key.
 
     It is project-level data any tool or any other bn version can write, so
@@ -298,13 +309,16 @@ def validate_link_record(raw: Any) -> dict[str, Any]:
                 f"key '{where}' must be an object, got {type(entry).__name__}")
         if not isinstance(entry.get("project_path"), str):
             raise LinkRecordUnreadable(f"key '{where}.project_path' must be a string")
-        providers = entry.get("providers")
-        if not isinstance(providers, dict) or not all(
-            isinstance(name, str) and isinstance(provider, str)
-            for name, provider in providers.items()
-        ):
-            raise LinkRecordUnreadable(
-                f"key '{where}.providers' must map library names to file ids")
+        for key in ("providers", "pending_providers"):
+            if key == "pending_providers" and key not in entry:
+                continue
+            providers = entry.get(key)
+            if not isinstance(providers, dict) or not all(
+                isinstance(name, str) and isinstance(provider, str)
+                for name, provider in providers.items()
+            ):
+                raise LinkRecordUnreadable(
+                    f"key '{where}.{key}' must map library names to file ids")
     return raw
 
 
@@ -609,7 +623,7 @@ class ProjectManager:
 
     def get_links(self) -> dict[str, Any]:
         """The `bn.links` record, validated (`validate_link_record`): which
-        project file each linked target's NEEDED libraries are bound to
+        project file each linked target's libraries are bound to
         (#1078). A fresh empty record when the project stores none. The ONE
         gate: a record this bn cannot read raises `LinkRecordUnreadable`, so
         no reader indexes into a shape it did not check and no writer replaces
@@ -630,6 +644,20 @@ class ProjectManager:
 
     def set_links(self, value: dict[str, Any]) -> None:
         self._set_json_metadata(LINKS_METADATA_KEY, value, "link")
+
+    def record_links(self, file_id: str, path: str, providers: dict[str, str]) -> None:
+        """Replace one target's bindings, pruning targets no longer in the project."""
+        record = self.get_links()
+        targets = record["targets"]
+        live = {str(owned.id) for owned in self.files()}
+        stale = targets.keys() - live
+        entry = {"project_path": path, "providers": providers}
+        if not stale and targets.get(file_id) == entry:
+            return
+        for old_id in stale:
+            del targets[old_id]
+        targets[file_id] = entry
+        self.set_links(record)
 
     def _get_json_metadata(self, key: str) -> dict[str, Any] | None:
         """Raw decoded value of *key*, unvalidated: None for a missing key, bad
@@ -1422,7 +1450,7 @@ def linked_dependents(
     manager: Any, pf: Any, open_targets: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """The targets whose recorded links depend on project file *pf*: one row
-    per target with its project path, the NEEDED names concerned, and whether
+    per target with its project path, the library names concerned, and whether
     that target is open now or a saved database (#1078). Ordered by path.
 
     A library is ONE provider in two files: the raw file the inventory is
@@ -1445,21 +1473,33 @@ def linked_dependents(
     if path.endswith(".bndb"):
         for raw in index.get(path[: -len(".bndb")], []):
             related[str(raw.id)] = path[: -len(".bndb")]
-    open_ids = {
-        str(row.get("project_file_id")): row for row in (open_targets or [])
-        if row.get("project_file_id")
-    }
-    out: list[dict[str, Any]] = []
+    # Match each map separately before combining by name: a relink can move
+    # the same library to another provider while the database still uses the
+    # old one. Neither can be deleted silently until save or discard.
+    matched_by_id: dict[str, dict[str, str]] = {}
+
+    def collect(target_id: str, providers: dict[str, str]) -> None:
+        if target_id in live:
+            for name, provider in providers.items():
+                if provider in related:
+                    matched_by_id.setdefault(target_id, {})[name] = provider
+
     for target_id, entry in record["targets"].items():
-        if str(target_id) not in live:
-            continue
-        matched = {
-            name: provider for name, provider in entry["providers"].items()
-            if provider in related
-        }
-        if not matched:
-            continue
-        open_row = open_ids.get(str(target_id))
+        collect(target_id, entry["providers"])
+        if "pending_providers" in entry:
+            collect(target_id, entry["pending_providers"])
+    open_ids = {}
+    for row in open_targets or ():
+        target_id = row.get("project_file_id")
+        if target_id:
+            open_ids[target_id] = row
+            providers = _live_providers(row["session_id"])
+            if providers:
+                collect(target_id, providers)
+    out: list[dict[str, Any]] = []
+    for target_id, matched in matched_by_id.items():
+        open_row = open_ids.get(target_id)
+        entry = record["targets"].get(target_id) or open_row
         row = {
             "project_file_id": str(target_id),
             "project_path": entry["project_path"],
@@ -1526,16 +1566,49 @@ def save_project_database(bridge: Any, bv: Any, path: Any) -> dict[str, Any]:
                 f"Refusing to save {project_path}: another open target writes the same "
                 f"project database: {', '.join(writers)}. Close the duplicate targets first."
             )
+        # The snapshot and metadata writes are separate native operations.
+        # Guard both sets on disk first, so even an interrupted publication
+        # cannot leave a saved provider deletable. A retry finalizes the map.
+        providers = _live_providers(view_session_key(bv))
+        staged = False
+        if providers is not None:
+            links = manager.get_links()
+            entry = links["targets"].get(file_id)
+            if entry is None:
+                raise RuntimeError("Missing saved provider record; reopen the project before saving")
+            pending = entry.get("pending_providers")
+            if pending is not None and pending != providers:
+                raise RuntimeError(
+                    "Previous snapshot provider metadata is unresolved. Reopen the saved "
+                    "database without auto-linking and verify its bindings before saving."
+                )
+            if pending is not None or entry["providers"] != providers:
+                links["targets"][file_id] = {**entry, "pending_providers": providers}
+                manager.set_links(links)
+                staged = True
         try:
             ok = bv.file.save_auto_snapshot()
+            if ok is False:
+                raise RuntimeError("Binary Ninja could not write the project database snapshot")
         except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(
-                f"Failed to save project database snapshot: {exc}"
-            ) from exc
-        if ok is False:
-            raise RuntimeError(
-                "Binary Ninja could not write the project database snapshot"
-            )
+            if staged:
+                links["targets"][file_id] = entry
+                try:
+                    manager.set_links(links)
+                except RuntimeError as cleanup:
+                    raise RuntimeError(
+                        f"Snapshot failed ({exc}); both provider sets remain guarded: {cleanup}"
+                    ) from exc
+            raise RuntimeError(f"Failed to save project database snapshot: {exc}") from exc
+        if staged:
+            try:
+                manager.record_links(file_id, project_path, providers)
+            except RuntimeError as exc:
+                bridge.targets.mark_dirty(bv)
+                raise RuntimeError(
+                    f"Snapshot saved but provider metadata was not finalized; "
+                    f"both sets remain guarded. Retry save: {exc}"
+                ) from exc
         bridge.targets.clear_dirty(bv)
         return {
             "ok": True,

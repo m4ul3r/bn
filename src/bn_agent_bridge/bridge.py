@@ -1623,6 +1623,10 @@ class TargetManager:
                 for verdicts in (_source_verified, _opened_annotations):
                     for key in [k for k in verdicts if k not in open_sessions]:
                         del verdicts[key]
+                # Discard unsaved provider assignments with their live views.
+                if _project_links:
+                    for key in _project_links.keys() - open_sessions:
+                        del _project_links[key]
             active = focused
             if active is None and len(self._records) == 1:
                 active = next(iter(self._records.values())).view
@@ -5129,6 +5133,7 @@ from .bridge_state import (  # noqa: E402
     _quick_loaded_views,
     _opened_annotations,
     _progress_fragment,
+    _project_links,
     _refreshing_views,
     _source_verified,
     _unanalyzed_views,
