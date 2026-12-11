@@ -4070,7 +4070,7 @@ def _op_struct_field_set(ctx, bv, op: dict[str, Any]):
 
 def _resolve_struct_field(ctx, builder, resolved_name: str, locator: Any):
     """Resolve a struct-field locator (a field NAME, or an OFFSET like 0x8 /
-    8) to its ``(index, member)`` in *builder* from a SINGLE scan.
+    8) to its ``(index, member)`` in *builder* from a single member snapshot.
 
     Returning the index+member directly -- instead of a name that the caller
     re-looks-up -- is what makes ``rename``/``delete`` hit the right field
@@ -4078,7 +4078,7 @@ def _resolve_struct_field(ctx, builder, resolved_name: str, locator: Any):
     went through ``index_by_name`` (first-match), silently mutating the
     wrong field. The offset is parsed with ``_parse_address`` so the grammar
     is identical to ``struct field set`` (a zero-padded ``0008`` resolves the
-    same in all three). Raises invalid_request when nothing matches."""
+    same in all three). A name or offset must identify exactly one member."""
     text = str(locator)
     members = list(getattr(builder, "members", []) or [])
     by_name = [(i, m) for i, m in enumerate(members) if str(getattr(m, "name", "")) == text]
@@ -4096,9 +4096,16 @@ def _resolve_struct_field(ctx, builder, resolved_name: str, locator: Any):
     except ValueError:
         offset = None
     if offset is not None:
-        for index, member in enumerate(members):
-            if int(getattr(member, "offset", -1)) == offset:
-                return index, member
+        by_offset = [(i, m) for i, m in enumerate(members) if int(getattr(m, "offset", -1)) == offset]
+        if len(by_offset) > 1:
+            names = ", ".join(repr(str(getattr(m, "name", ""))) for _, m in by_offset)
+            raise OperationFailure(
+                "invalid_request",
+                f"{resolved_name} has {len(by_offset)} members at offset {hex(offset)} "
+                f"({names}); target one by its unique field name",
+            )
+        if by_offset:
+            return by_offset[0]
     raise OperationFailure(
         "invalid_request",
         f"no field named or at offset {text!r} in struct {resolved_name}",

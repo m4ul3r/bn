@@ -2462,6 +2462,33 @@ def test_struct_field_rename_by_ambiguous_name_is_invalid_request(monkeypatch):
     assert [(m.offset, m.name) for m in builder.members] == [(0, "dup"), (8, "dup")]
 
 
+@pytest.mark.parametrize("offset, locator", [(0, "0x0"), (8, "0008")])
+@pytest.mark.parametrize("op, key, expected", [
+    ({"op": "struct_field_rename", "new_name": "ratio"}, "old_name", ["count", "ratio", "tag"]),
+    ({"op": "struct_field_delete"}, "field_name", ["count", "tag"]),
+])
+def test_struct_field_shared_offset_requires_unique_name(monkeypatch, offset, locator, op, key, expected):
+    bridge, instance, builder = _struct_instance(monkeypatch, [
+        _FakeStructMember(offset, "count"),
+        _FakeStructMember(offset, "value", "float"),
+        _FakeStructMember(16, "tag"),
+    ])
+    bv = types.SimpleNamespace(get_type_by_name=lambda name: builder)
+    with pytest.raises(bridge.OperationFailure) as exc:
+        instance._apply_operation(bv, {**op, "struct_name": "S", key: locator})
+    assert exc.value.status == "invalid_request"
+    assert hex(offset) in exc.value.message
+    assert "count" in exc.value.message and "value" in exc.value.message
+    assert "tag" not in exc.value.message
+    assert [(m.offset, m.name) for m in builder.members] == [
+        (offset, "count"), (offset, "value"), (16, "tag")]
+
+    # The second member is still addressable by name despite sharing its offset.
+    result = instance._apply_operation(bv, {**op, "struct_name": "S", key: "value"})
+    assert instance._verify_operation(bv, result)["status"] == "verified"
+    assert [m.name for m in builder.members] == expected
+
+
 def test_struct_field_delete_trailing_shrinks_struct_width(monkeypatch):
     # #320: removing the field that reaches the struct end must shrink the width.
     # BN's builder.remove() leaves the width stale, so the delete would otherwise
