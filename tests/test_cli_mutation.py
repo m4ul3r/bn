@@ -3117,6 +3117,14 @@ def _arrange_spilled_status(monkeypatch, tmp_path) -> dict[str, object]:
     return {"spill_status": lambda result: {"kind": "mutation_summary", "measured": True}}
 
 
+def _arrange_failed_output(monkeypatch, tmp_path) -> dict[str, object]:
+    def fail_write(*args, **kwargs):
+        raise bn.cli.OutputWriteError("cannot write --out file")
+
+    monkeypatch.setattr(bn.cli, "write_output_result", fail_write)
+    return {}
+
+
 # The arrangement for each transform parameter's site. Checked against the live
 # signature below: a parameter with no arrangement here FAILS, because an
 # unexercised transform parameter is exactly an unguarded one.
@@ -3127,6 +3135,7 @@ _TRANSFORM_ARRANGEMENTS = {
     "spill_status": _arrange_always,
     "truncation_note": _arrange_piped_stdout,
     "spill_status_renderer": _arrange_spilled_status,
+    "out_failure_status": _arrange_failed_output,
 }
 
 

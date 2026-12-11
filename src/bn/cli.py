@@ -861,6 +861,7 @@ def _render_result(
     spill_context: Any = None,
     paged: bool = False,
     spill_status: tuple[Any, Callable[[Any], str] | None] | None = None,
+    out_failure_status: Callable[[Any], tuple[dict[str, Any], str]] | None = None,
     result_ok: bool | None = None,
     provenance: dict[str, Any] | None = None,
     slice_hint: str | None = None,
@@ -908,18 +909,27 @@ def _render_result(
                                                rerun_hint=slice_hint, result_ok=result_ok),
             value, f"serialize the {stem} result as {fmt}")
     except OutputWriteError as exc:
-        if not isinstance(status_value, dict):
+        # A command can have side effects without being a mutation whose
+        # compact status should replace the normal spill envelope.
+        if out_failure_status is not None:
+            status_value, status_text = _apply_result_transform(
+                out_failure_status, spill_context, f"summarize {stem} after --out failed")
+            advice = "Check the operation outcome before retrying."
+        elif isinstance(status_value, dict):
+            status_text = _apply_result_transform(
+                status_renderer or _render_mutation_summary_text, status_value,
+                f"render the {stem} status after --out failed")
+            advice = "Check the mutation outcome before retrying."
+        else:
             raise
         # The bridge already answered. A failed local file write is not a
         # rollback, and an automatic retry could repeat a committed mutation.
         observed = {**status_value, "request_sent": True, "written": False}
+        if out_failure_status is not None and result_ok is not None:
+            observed["result_ok"] = result_ok
         stamp_artifact_provenance(observed, provenance)
-        status_text = _apply_result_transform(
-            status_renderer or _render_mutation_summary_text, status_value,
-            f"render the {stem} status after --out failed")
         raise OutputWriteError(
-            f"{exc}\n{status_text.rstrip()}\nCheck the mutation outcome before retrying.",
-            observed=observed,
+            f"{exc}\n{status_text.rstrip()}\n{advice}", observed=observed,
         ) from exc
     if result.spilled and result.artifact and spill_status is not None:
         # #645: NEVER put a spill envelope on stdout for a mutation. A read that
@@ -2438,6 +2448,7 @@ def _call(
     op_default_timeout: float | None = None,
     spill_status: Callable[[Any], Any] | None = None,
     spill_status_renderer: Callable[[Any], str] | None = None,
+    out_failure_status: Callable[[Any], tuple[dict[str, Any], str]] | None = None,
     # #996: copy the answering instance (stamped by `send_request`) into a dict
     # result, so the output names which bridge answered.
     stamp_instance: bool = False,
@@ -2588,6 +2599,7 @@ def _call(
             (spill_status(spill_context), spill_status_renderer)
             if spill_status is not None else None
         ),
+        out_failure_status=out_failure_status,
         # An ambient target can also be present on project-wide commands and
         # loads. Only stamp a selector the op uses; close, save and refresh
         # allow the bridge to resolve it, so do not require one here.
