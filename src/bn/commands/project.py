@@ -70,7 +70,7 @@ def _pin_instance(instance: Any) -> str:
     """Pin the instance by SELECTOR, as `bn instance use` does: the fixed GUI
     bridge has instance_id=None and a None pin would delete the key."""
     selector = cli.instance_selector(instance)
-    cli.session_state.update(instance_id=selector)
+    cli.session_state.pin_instance(selector)
     return selector
 
 
@@ -120,7 +120,7 @@ def _attach_or_open(args: argparse.Namespace, path: str, op: str,
     pinned = answered if isinstance(answered, str) and answered else getattr(args, "instance", None)
     if pinned:
         _associate_project_roots(pinned, [os.getcwd()])
-        cli.session_state.update(instance_id=pinned)
+        cli.session_state.pin_instance(pinned)
         if isinstance(result, dict):
             result.setdefault("instance", pinned)
     return result, pinned, False

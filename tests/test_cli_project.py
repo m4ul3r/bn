@@ -33,14 +33,7 @@ def _instance(instance_id, pid, project=None, **meta):
 def _one_instance(monkeypatch, instance_id="bridge-a", project=None):
     inst = _instance(instance_id, 111, project=project)
     monkeypatch.setattr(bn.cli, "list_instances", lambda: [inst])
-    monkeypatch.setattr(bn.cli.session_state, "read", lambda: {})
     return inst
-
-
-def _capture_pins(monkeypatch):
-    pins = []
-    monkeypatch.setattr(bn.cli.session_state, "update", lambda **kw: pins.append(kw))
-    return pins
 
 
 def _project_info(path, **extra):
@@ -66,8 +59,7 @@ def test_project_open_attaches_to_the_owner_without_sending(
     owner = _instance("owner", 11, project={"path": canonical, "id": "p-1", "name": "fw.bnpr"})
     other = _instance("other", 22)
     monkeypatch.setattr(bn.cli, "list_instances", lambda: [other, owner])
-    monkeypatch.setattr(bn.cli.session_state, "read", lambda: {})
-    pins = _capture_pins(monkeypatch)
+    bn.cli.session_state.update(instance_id="other", target="app")
     calls = fake_transport()
 
     # The project.bnpm spelling normalises to its parent .bnpr directory.
@@ -75,7 +67,9 @@ def test_project_open_attaches_to_the_owner_without_sending(
 
     assert rc == 0
     assert calls == []
-    assert pins == [{"instance_id": "owner"}]
+    state = bn.cli.session_state.read()
+    assert state["instance_id"] == "owner"
+    assert "target" not in state
     out = capsys.readouterr().out
     assert "attached to instance owner" in out
 
@@ -87,7 +81,7 @@ def test_project_open_sends_and_pins_the_answering_instance(
     proj.mkdir()
     canonical = str(proj.resolve())
     _one_instance(monkeypatch)
-    pins = _capture_pins(monkeypatch)
+    bn.cli.session_state.update(target="app")
     calls = fake_transport({
         "project_open": {"ok": True, "result": _project_info(canonical, opened=True),
                          "instance": "bridge-a"},
@@ -103,7 +97,9 @@ def test_project_open_sends_and_pins_the_answering_instance(
     assert calls[0]["target"] is None
     assert calls[1]["params"] == {"roots": [os.getcwd()]}
     assert calls[1]["instance_id"] == "bridge-a"
-    assert pins == [{"instance_id": "bridge-a"}]
+    state = bn.cli.session_state.read()
+    assert state["instance_id"] == "bridge-a"
+    assert state["target"] == "app"
     out = capsys.readouterr().out
     assert "project: fw.bnpr" in out
     assert f"path: {canonical}" in out
@@ -116,8 +112,7 @@ def test_project_open_instance_id_spawns_named_bridge(fake_transport, monkeypatc
     monkeypatch.setattr(bn.cli, "list_instances", lambda: [
         _instance("one", 11), _instance("two", 22),
     ])
-    monkeypatch.setattr(bn.cli.session_state, "read", lambda: {})
-    _capture_pins(monkeypatch)
+    bn.cli.session_state.update(instance_id="one", target="app")
     calls = fake_transport({
         "project_open": {"ok": True, "result": _project_info(str(proj.resolve()))},
         "associate_project_roots": {"ok": True, "result": {"associated": []}},
@@ -129,6 +124,9 @@ def test_project_open_instance_id_spawns_named_bridge(fake_transport, monkeypatc
     assert calls[0]["op"] == "project_open"
     assert calls[0]["instance_id"] == "fresh"
     assert calls[0]["spawn_missing_named"] is True
+    state = bn.cli.session_state.read()
+    assert state["instance_id"] == "fresh"
+    assert "target" not in state
 
 
 def test_project_open_refuses_ambient_routing_with_multiple_instances(
@@ -158,7 +156,6 @@ def test_project_open_json_is_the_raw_bridge_result(fake_transport, monkeypatch,
     proj = tmp_path / "fw.bnpr"
     proj.mkdir()
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     info = _project_info(str(proj.resolve()), opened=True)
     fake_transport({
         "project_open": {"ok": True, "result": dict(info)},
@@ -173,34 +170,73 @@ def test_project_open_json_is_the_raw_bridge_result(fake_transport, monkeypatch,
     assert data["open_targets"] == info["open_targets"]
 
 
-def test_project_attach_pins_only(fake_transport, monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize("previous", [None, "owner"])
+def test_project_attach_keeps_target_without_a_switch(
+    fake_transport, monkeypatch, tmp_path, capsys, previous
+):
     proj = tmp_path / "fw.bnpr"
     proj.mkdir()
     canonical = str(proj.resolve())
     _one_instance(monkeypatch, "owner",
                   project={"path": canonical, "id": "p-1", "name": "fw.bnpr"})
-    pins = _capture_pins(monkeypatch)
+    bn.cli.session_state.update(instance_id=previous, target="app")
     calls = fake_transport()
 
     rc = bn.cli.main(["project", "attach", str(proj)])
 
     assert rc == 0
     assert calls == []
-    assert pins == [{"instance_id": "owner"}]
+    state = bn.cli.session_state.read()
+    assert state["instance_id"] == "owner"
+    assert state["target"] == "app"
     assert "attached to instance owner" in capsys.readouterr().out
+
+
+def test_project_attach_cannot_redirect_a_bare_save_to_a_namesake(
+    monkeypatch, tmp_path, capsys
+):
+    from _bridge_fakes import _FakeFileBV, _load_bridge, _register_views
+
+    proj = tmp_path / "fw.bnpr"
+    proj.mkdir()
+    owner = _instance("owner", 11, project={"path": str(proj.resolve())})
+    other = _instance("other", 22)
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: [other, owner])
+    bn.cli.session_state.update(instance_id="other", target="app")
+
+    # Bare save delegates target selection to the answering bridge.
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    _register_views(bridge, _FakeFileBV(str(tmp_path / "app"), session_id="1"),
+                    _FakeFileBV(str(tmp_path / "lib.so"), session_id="2"))
+
+    def send(op, *, params, target, instance_id, **kwargs):
+        assert instance_id == "owner"
+        reply = instance.dispatch({"op": op, "params": params, "target": target})
+        if not reply["ok"]:
+            raise BridgeError(reply["error"])
+        return reply
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+
+    assert bn.cli.main(["project", "attach", str(proj)]) == 0
+    assert bn.cli.main(["save"]) == 2
+    err = capsys.readouterr().err
+    assert "save_database needs an explicit target when multiple targets are open (2)" in err
+    assert "-t app" in err and "-t lib.so" in err
 
 
 def test_project_attach_errors_when_nobody_owns_it(fake_transport, monkeypatch, tmp_path, capsys):
     proj = tmp_path / "fw.bnpr"
     proj.mkdir()
     _one_instance(monkeypatch)
-    pins = _capture_pins(monkeypatch)
+    before = bn.cli.session_state.update(instance_id="bridge-a", target="app")
     fake_transport()
 
     rc = bn.cli.main(["project", "attach", str(proj)])
 
     assert rc == 2
-    assert pins == []
+    assert bn.cli.session_state.read() == before
     err = capsys.readouterr().err
     assert "no running bridge owns" in err
     assert "bn project open" in err
@@ -847,7 +883,6 @@ def test_project_init_creates_syncs_and_pins(fake_transport, monkeypatch, tmp_pa
     _patch_layout(monkeypatch, root)
     cache = _patch_projects_dir(monkeypatch, tmp_path)
     _one_instance(monkeypatch)
-    pins = _capture_pins(monkeypatch)
     project_path = root + ".bnpr"
     calls = fake_transport({
         "project_create": {"ok": True, "result": _project_info(project_path, created=True,
@@ -867,7 +902,7 @@ def test_project_init_creates_syncs_and_pins(fake_transport, monkeypatch, tmp_pa
     assert calls[0]["spawn_missing_named"] is True
     assert calls[2]["params"] == {"root": root, "platform": "linux", "dry_run": False}
     assert calls[2]["instance_id"] == "bridge-a"
-    assert pins == [{"instance_id": "bridge-a"}]
+    assert bn.cli.session_state.read()["instance_id"] == "bridge-a"
     out = capsys.readouterr().out
     assert f"project: {project_path}  [created]  instance: bridge-a" in out
     assert "platform: linux" in out
@@ -887,7 +922,6 @@ def test_project_init_name_override(fake_transport, monkeypatch, tmp_path):
     _patch_layout(monkeypatch, root)
     _patch_projects_dir(monkeypatch, tmp_path)
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     calls = fake_transport({
         "project_create": {"ok": True, "result": _project_info(root + ".bnpr", created=True)},
         "associate_project_roots": {"ok": True, "result": {"associated": []}},
@@ -906,7 +940,6 @@ def test_project_init_opens_existing_preferred_project(fake_transport, monkeypat
     project_path = root + ".bnpr"
     os.mkdir(project_path)
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     calls = fake_transport({
         "project_open": {"ok": True, "result": _project_info(project_path, opened=True),
                          "instance": "bridge-a"},
@@ -936,7 +969,6 @@ def test_project_init_prefers_existing_fallback_over_new_preferred(
     _preferred, fallback = rootfs_layout.project_location(root, str(cache))
     os.makedirs(fallback)
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     calls = fake_transport({
         "project_open": {"ok": True, "result": _project_info(fallback, opened=True)},
         "associate_project_roots": {"ok": True, "result": {"associated": []}},
@@ -972,7 +1004,6 @@ def test_project_init_falls_back_to_cache_when_parent_unwritable(
     cache = _patch_projects_dir(monkeypatch, tmp_path)
     _preferred, fallback = rootfs_layout.project_location(root, str(cache))
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     calls = fake_transport({
         "project_create": {"ok": True, "result": _project_info(fallback, created=True)},
         "associate_project_roots": {"ok": True, "result": {"associated": []}},
@@ -997,7 +1028,6 @@ def test_project_init_creates_the_cache_projects_dir_before_the_bridge_creates_1
     cache = _patch_projects_dir(monkeypatch, tmp_path)
     preferred, fallback = rootfs_layout.project_location(root, str(cache))
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     assert not cache.exists()
     seen = []
 
@@ -1144,8 +1174,7 @@ def test_project_init_attaches_to_the_owner_then_syncs(
     owner = _instance("owner", 11, project={"path": project_path, "id": "p-1", "name": "rootfs"})
     other = _instance("other", 22)
     monkeypatch.setattr(bn.cli, "list_instances", lambda: [other, owner])
-    monkeypatch.setattr(bn.cli.session_state, "read", lambda: {})
-    pins = _capture_pins(monkeypatch)
+    bn.cli.session_state.update(instance_id="other", target="app")
     calls = fake_transport({"project_sync_libs": {"ok": True, "result": _sync_result(root)}})
 
     rc = bn.cli.main(["project", "init", root])
@@ -1154,7 +1183,9 @@ def test_project_init_attaches_to_the_owner_then_syncs(
     # No project_open/create: the owner is pinned and only the sync is sent to it.
     assert [c["op"] for c in calls] == ["project_sync_libs"]
     assert calls[0]["instance_id"] == "owner"
-    assert pins == [{"instance_id": "owner"}]
+    state = bn.cli.session_state.read()
+    assert state["instance_id"] == "owner"
+    assert "target" not in state
     out = capsys.readouterr().out
     assert f"project: {project_path}  [attached]  instance: owner" in out
 
@@ -1165,7 +1196,6 @@ def test_project_init_no_libs_skips_sync(fake_transport, monkeypatch, tmp_path, 
     _patch_layout(monkeypatch, root)
     _patch_projects_dir(monkeypatch, tmp_path)
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     calls = fake_transport({
         "project_create": {"ok": True, "result": _project_info(root + ".bnpr", created=True),
                            "instance": "bridge-a"},
@@ -1187,7 +1217,6 @@ def test_project_init_unknown_platform_skips_sync(fake_transport, monkeypatch, t
     _patch_layout(monkeypatch, root, platform="unknown", candidates=0)
     _patch_projects_dir(monkeypatch, tmp_path)
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     calls = fake_transport({
         "project_create": {"ok": True, "result": _project_info(root + ".bnpr", created=True),
                            "instance": "bridge-a"},
@@ -1342,7 +1371,6 @@ def test_project_init_sync_failure_after_open_is_exit_1(
     _patch_layout(monkeypatch, root)
     _patch_projects_dir(monkeypatch, tmp_path)
     _one_instance(monkeypatch)
-    pins = _capture_pins(monkeypatch)
     project_path = root + ".bnpr"
     calls = []
 
@@ -1364,7 +1392,7 @@ def test_project_init_sync_failure_after_open_is_exit_1(
     assert rc == 1
     assert calls == ["project_create", "associate_project_roots", "project_sync_libs"]
     # The project is open and pinned; only the import step failed.
-    assert pins == [{"instance_id": "bridge-a"}]
+    assert bn.cli.session_state.read()["instance_id"] == "bridge-a"
     captured = capsys.readouterr()
     assert "error: project_sync_libs: Binary Ninja could not import" in captured.err
     assert f"project: {project_path}  [created]" in captured.out
@@ -1381,7 +1409,6 @@ def test_project_init_json_summary(fake_transport, monkeypatch, tmp_path, capsys
     _patch_layout(monkeypatch, root)
     _patch_projects_dir(monkeypatch, tmp_path)
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     fake_transport({
         "project_create": {"ok": True, "result": _project_info(root + ".bnpr", created=True),
                            "instance": "bridge-a"},
@@ -1509,7 +1536,6 @@ def test_project_init_text_also_caps_the_imported_listing_1096(
     _patch_layout(monkeypatch, root)
     _patch_projects_dir(monkeypatch, tmp_path)
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     fake_transport({
         "project_create": {"ok": True, "result": _project_info(root + ".bnpr", created=True),
                            "instance": "bridge-a"},
@@ -1769,7 +1795,6 @@ def test_project_init_text_keeps_the_planner_note_when_no_sync_is_rendered_1073(
     _touch(root, "etc/ld.so.conf", b"/lib\0evil\n/usr/lib\n")
     _patch_projects_dir(monkeypatch, tmp_path)
     _one_instance(monkeypatch)
-    _capture_pins(monkeypatch)
     project_path = str(root.resolve()) + ".bnpr"
     fake_transport({
         "project_create": {"ok": True, "result": _project_info(project_path, created=True),
@@ -1899,8 +1924,7 @@ def test_project_init_multiple_bridges_need_explicit_instance(
     _patch_projects_dir(monkeypatch, tmp_path)
     monkeypatch.setattr(bn.cli, "list_instances", lambda: [
         _instance("one", 11), _instance("two", 22)])
-    monkeypatch.setattr(bn.cli.session_state, "read", lambda: {})
-    _capture_pins(monkeypatch)
+    before = bn.cli.session_state.update(instance_id="one", target="app")
     calls = fake_transport({
         "project_create": {"ok": True, "result": _project_info(root + ".bnpr", created=True),
                            "instance": "fresh"},
@@ -1915,8 +1939,12 @@ def test_project_init_multiple_bridges_need_explicit_instance(
     if explicit:
         assert calls[0]["instance_id"] == "fresh"
         assert calls[0]["spawn_missing_named"] is True
+        state = bn.cli.session_state.read()
+        assert state["instance_id"] == "fresh"
+        assert "target" not in state
     else:
         assert calls == []
+        assert bn.cli.session_state.read() == before
         assert "bn project init refuses ambient instance routing" in capsys.readouterr().err
 
 
