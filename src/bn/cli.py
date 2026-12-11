@@ -1061,7 +1061,7 @@ _RESULT_ROW_KEY = "result"
 
 def _answering_instance(response: dict[str, Any], requested: str | None) -> str | None:
     """Use the final reply's transport stamp, not a discovery peek or a prefix."""
-    instance = response.get("instance")
+    instance = response.get("instance") if isinstance(response, dict) else None
     if isinstance(instance, str) and instance.strip():
         return instance
     return requested if isinstance(requested, str) and requested.strip() else None
@@ -2722,15 +2722,15 @@ def _fanout_call(
             response = send_request(
                 op, params=request_params, target=target, instance_id=iid, **timeout_kwargs
             )
-            row.update({"target": target, "ok": True,
+            iid = _answering_instance(response, iid)
+            row.update({"target": target, "instance": iid, "ok": True,
                         _RESULT_ROW_KEY: unwrap_result(response, op)})
-            row["instance"] = _answering_instance(response, iid)
             # #1037 item 4 review: the default-page note for THIS row, decided
             # from the same reply (the helper is pure), kept beside the rows
             # rather than in them so the fan-out envelope keeps its shape.
             note = _default_page_note(args, unwrap_result(response, op))
             if note:
-                page_notes[(row["instance"], target)] = note
+                page_notes[(iid, target)] = note
         except BridgeError as exc:
             # The row's error is a refusal for ONE (instance, target) call, so
             # its listing rows are respelled as that call (#1033 item 1).
