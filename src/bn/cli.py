@@ -779,7 +779,10 @@ def _build_from_commands(root: BnArgumentParser) -> None:
             # Output options belong to leaves. Dual-role nodes (e.g. types)
             # already have real options because they are also commands.
             if "--format" not in parser._option_string_actions:
+                # This diagnostic has no value to replay. Sharing the leaf
+                # destination would turn its default into an explicit flag.
                 parser.add_argument("--format", "--out", action=_MisplacedOutputOption,
+                                    dest=argparse.SUPPRESS, metavar="VALUE",
                                     default=argparse.SUPPRESS, help=argparse.SUPPRESS)
             subparser_actions[parent] = parser.add_subparsers(dest=dest)
         return subparser_actions[parent]

@@ -1245,6 +1245,8 @@ def test_stripped_close_refusal_is_spelled_as_the_command_that_was_run_996(
 
     for argv, expected in (
         (["close", "-t", "a/hello"], "`bn close -t 'a/hello db.bndb'`"),
+        (["close", "-t", "a/hello", "--format", "text"],
+         "`bn close --format=text -t 'a/hello db.bndb'`"),
         (["target", "close", "a/hello"], "`bn target close 'a/hello db.bndb'`"),
         (["-i", "demo", "target", "close", "a/hello"],
          "`bn -i demo target close 'a/hello db.bndb'`"),
