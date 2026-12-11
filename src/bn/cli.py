@@ -1481,7 +1481,7 @@ def _empty_target_message(
     )
 
 
-def _implicit_target(args: argparse.Namespace) -> str:
+def _implicit_target(args: argparse.Namespace, *, strict: bool = False) -> str:
     """Resolve the single open target to its pinned ``target_id``, else refuse.
 
     Returns the stable ``target_id`` from the peek row -- never the volatile
@@ -1489,6 +1489,9 @@ def _implicit_target(args: argparse.Namespace) -> str:
     op a concurrent close/load between peek and act would land the operation
     on a DIFFERENT binary (#690 R3). View ids are never reused, so a stale
     pinned id fails as a safe unknown-selector error instead.
+
+    Close needs a strict peek: once pinned, the request bypasses the
+    bridge's own sole-target check, so a partial GUI listing is unsafe.
     """
     _require_nonempty_instance(args)
     # THE refusal for a broken ambient default, and the only one left: this
@@ -1505,7 +1508,7 @@ def _implicit_target(args: argparse.Namespace) -> str:
         raise BridgeError(_empty_target_message(args))
     response = send_request(
         "list_targets",
-        params={},
+        params={"strict": True} if strict else {},
         target=None,
         instance_id=getattr(args, "instance", None),
     )
