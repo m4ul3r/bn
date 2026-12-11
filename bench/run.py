@@ -204,20 +204,35 @@ def marked(run: Path, rid: str, addr: int, tags: str) -> bool:
     return bool(comment.get("comment")) or hex(addr) in tags
 
 
-def usage(run: Path) -> tuple[int, float]:
-    """Total tokens and dollars the agent spent, summed over its turns."""
+def run_usage(run: Path) -> tuple[int, float, str | None]:
+    """Count all spending, but only the final assistant outcome can exclude a task."""
     tokens, dollars = 0, 0.0
+    error = None
     log = run / "agent.log"
-    for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
+    if not log.exists():
+        return tokens, dollars, error
+    for line in log.read_text(errors="replace").splitlines():
         try:
             event = json.loads(line)
         except ValueError:
+            if "flagged for possible cybersecurity risk" in line:
+                error = line.strip()
             continue
-        spent = event.get("message", {}).get("usage") if event.get("type") == "turn_end" else None
+        if not isinstance(event, dict):
+            continue
+        message = event.get("message")
+        if event.get("type") not in ("turn_end", "message_end") or not isinstance(message, dict):
+            continue
+        if message.get("role", "assistant") != "assistant":
+            continue
+        error = message.get("errorMessage") or None
+        if event["type"] != "turn_end":
+            continue
+        spent = message.get("usage")
         if spent:
             tokens += int(spent.get("totalTokens") or 0)
             dollars += float((spent.get("cost") or {}).get("total") or 0)
-    return tokens, dollars
+    return tokens, dollars, error
 
 
 def grade(task: dict[str, Any], run: Path) -> dict[str, Any]:
@@ -225,7 +240,7 @@ def grade(task: dict[str, Any], run: Path) -> dict[str, Any]:
     calls_log = run / "calls.log"
     calls = [line.split("\t")[1] for line in calls_log.read_text().splitlines()] if calls_log.exists() else []
     seconds_file = run / "seconds"
-    tokens, dollars = usage(run)
+    tokens, dollars, error = run_usage(run)
     row: dict[str, Any] = {
         "id": task["id"], "kind": task.get("kind", "locate"), "found": False, "rank": None, "calls": len(calls),
         "seconds": int(seconds_file.read_text()) if seconds_file.exists() else None,
@@ -239,14 +254,11 @@ def grade(task: dict[str, Any], run: Path) -> dict[str, Any]:
         report = {}
     if isinstance(report.get("tool_friction"), list):
         row["friction"] = report["tool_friction"]
-    log = run / "agent.log"
-    # A provider safety filter ending the run says nothing about bn; it is
-    # counted apart so it never reads as a miss. So is a provider error (an
-    # exhausted balance, an outage): a run it cut short is no evidence either.
-    text = log.read_text(errors="replace") if log.exists() else ""
-    row["refused"] = "flagged for possible cybersecurity risk" in text
-    error = None if row["refused"] else re.search(r'"errorMessage":"([^"]{0,200})', text)
-    row["provider_error"] = error.group(1) if error else None
+    row["refused"] = "flagged for possible cybersecurity risk" in (error or "")
+    row["provider_error"] = error[:200] if error and not row["refused"] else None
+    if error:
+        row["found"] = None
+        return row
     kind = row["kind"]
     if kind == "locate":
         for cand in report.get("candidates") or []:
@@ -312,12 +324,15 @@ def main() -> None:
     labels = {"model": args.model, "skill": str(args.skill or ""), "block": args.block, "extra_skill": args.extra_skill}
     previous = out / "results.json"
     if args.grade is not None and previous.exists():
-        labels = {key: json.loads(previous.read_text())["summary"].get(key) for key in labels}
+        prior = json.loads(previous.read_text())["summary"]
+        labels = {key: prior.get(key) for key in labels}
+    scored = [r for r in rows if r["found"] is not None]
     summary = {
         **labels,
-        "tasks": len(rows), "refused": sum(r["refused"] for r in rows),
+        "attempted": len(rows), "tasks": len(scored), "refused": sum(r["refused"] for r in rows),
         "provider_errors": sum(bool(r.get("provider_error")) for r in rows),
-        "found": sum(r["found"] for r in rows), "rank1": sum(r["rank"] == 1 for r in rows),
+        "found": sum(r["found"] for r in scored), "rank1": sum(r["rank"] == 1 for r in scored),
+        # Resource totals include every attempt, even when interrupted.
         "calls": sum(r["calls"] for r in rows), "seconds": sum(r["seconds"] or 0 for r in rows),
         "tokens": sum(r["tokens"] for r in rows), "dollars": round(sum(r["dollars"] for r in rows), 2),
     }
