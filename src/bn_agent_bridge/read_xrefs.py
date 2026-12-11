@@ -806,7 +806,7 @@ def _xrefs_import_symbol(ctx, bv, identifier: str, *, offset: int = 0, limit: in
     # import-specific handling unless it identifies the definition (#1110).
     if sym is None or sym.type == getattr(bn.SymbolType, "ImportAddressSymbol", None):
         try:
-            data_address, resolved = ctx._resolve_address_operand(bv, identifier, prefer_definition=True)
+            data_address, resolved = ctx._resolve_address_operand(bv, identifier, purpose="xref")
         except RuntimeError as exc:
             if "Ambiguous" in str(exc):
                 raise

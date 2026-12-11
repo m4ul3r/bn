@@ -21,7 +21,7 @@ import re
 import shlex
 import threading
 import weakref
-from typing import Any
+from typing import Any, Literal
 
 try:
     import binaryninja as bn
@@ -34,6 +34,7 @@ from ._shared import (
     _format_ambiguous_symbol_error,
     _parse_address,
     _placeholder_address,
+    _slot_carries_jump_slot_reloc,
     _symbol_type_name,
 )
 
@@ -989,8 +990,9 @@ class BridgeContext:
             matches.append(symbol)
         return matches
 
-    def _resolve_address_operand(self, bv, value: Any, *,
-                                 prefer_definition: bool = False) -> tuple[int, dict[str, Any] | None]:
+    def _resolve_address_operand(
+        self, bv, value: Any, *, purpose: Literal["read", "xref", "write"] = "write",
+    ) -> tuple[int, dict[str, Any] | None]:
         """``(address, resolved_symbol)`` for an operand that takes an address
         (#1042 item 2): `read`, `data vars`, `data retype`, xrefs' data fallback.
 
@@ -1028,12 +1030,20 @@ class BridgeContext:
         # the slot instead of refusing two "data" addresses.
         external = [s for s in symbols if _symbol_kind(s) == "ExternalSymbol"]
         data = [s for s in symbols if "Function" not in _symbol_kind(s) and s not in external]
-        if prefer_definition and len(data) == 2 and data[0].address != data[1].address:
-            pair = {_symbol_kind(s): int(s.address) for s in data}
-            if "DataSymbol" in pair and "ImportAddressSymbol" in pair:
-                address = pair["DataSymbol"]
-                return address, {"name": text, "kind": "data", "address": hex(address),
-                                 "import_address": hex(pair["ImportAddressSymbol"])}
+        if purpose != "write" and len(data) == 2 and data[0].address != data[1].address:
+            # Demangled display names alone cannot identify a PIC self-reference.
+            pair = {_symbol_kind(s): s for s in data}
+            definition, slot = pair.get("DataSymbol"), pair.get("ImportAddressSymbol")
+            raw = getattr(definition, "raw_name", None)
+            if raw and raw == getattr(slot, "raw_name", None):
+                if not _slot_carries_jump_slot_reloc(bv, slot.address):
+                    address = int(definition.address)
+                    return address, {"name": text, "kind": "data", "address": hex(address),
+                                     "import_address": hex(int(slot.address))}
+                # A callable import is not a data alias. Xrefs retain their
+                # import lookup even without a PLT function; reads stay ambiguous.
+                if purpose == "xref":
+                    data = [slot]
         functions = [s for s in symbols if "Function" in _symbol_kind(s)]
         for kind, group in (("data", data), ("function", functions), ("data", external)):
             addresses = {int(s.address) for s in group}

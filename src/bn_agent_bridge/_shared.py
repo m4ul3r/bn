@@ -239,6 +239,28 @@ IMPORT_SYMBOL_TYPE_NAMES = frozenset(
 )
 
 
+def _slot_carries_jump_slot_reloc(bv, addr: int) -> bool:
+    """True when the GOT slot at *addr* carries an ELF JUMP_SLOT relocation -- a
+    callable function import from ``.rela.plt``, even when BN recovered no PLT-stub
+    ImportedFunctionSymbol for it. Analysis-independent (relocations are parsed at
+    load), so it holds on the exact target where PLT-stub recovery failed. False for
+    GLOB_DAT data slots and for raw/non-ELF views with no relocation table (#478)."""
+    jump_slot = getattr(getattr(bn, "RelocationType", None), "ELFJumpSlotRelocationType", None)
+    reloc_at = getattr(bv, "relocations_at", None)
+    if jump_slot is None or reloc_at is None:
+        return False
+    try:
+        relocs = reloc_at(int(addr)) or []
+    except Exception:
+        return False
+    for r in relocs:
+        info = getattr(r, "info", None)
+        rtype = getattr(info, "type", None) if info is not None else getattr(r, "type", None)
+        if rtype == jump_slot:
+            return True
+    return False
+
+
 def is_imported_symbol(sym) -> bool:
     sym_type = getattr(sym, "type", None)
     return getattr(sym_type, "name", None) in IMPORT_SYMBOL_TYPE_NAMES

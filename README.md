@@ -365,7 +365,7 @@ Each callsite row also includes:
 
 `hlil_statement` is intentionally local-or-null. If the best available HLIL mapping expands to a broad whole-function or multi-statement blob, `bn callsites` suppresses it instead of returning noisy context.
 
-When a data name denotes both one local definition and one import slot, `bn read`, `bn data vars` and data-symbol `bn xrefs` prefer the definition and report the slot address (`import_address`). Pass that address to inspect the slot instead. For `bn data retype`, choose an address explicitly when the name is ambiguous.
+When one data definition and one non-callable import slot share a raw symbol name, `bn read`, `bn data vars` and data-symbol `bn xrefs` prefer the definition and report the slot address (`import_address`). Pass that address to inspect the slot instead. For `bn data retype`, choose an address explicitly when the name is ambiguous.
 
 ## Project Commands
 
