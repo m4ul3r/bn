@@ -5033,6 +5033,8 @@ class _DataVarBV(_FakeMutationBV):
     def __init__(self, *, data_vars=None, mapped=True, **kwargs):
         super().__init__(**kwargs)
         self._data_vars = dict(data_vars or {})
+        for address, var in self._data_vars.items():
+            var.address = address
         self._mapped = mapped
         self._journaled_data: list[tuple[str, dict]] = []
 
@@ -5046,7 +5048,9 @@ class _DataVarBV(_FakeMutationBV):
         return self._data_vars.get(int(address))
 
     def define_user_data_var(self, address, type_obj):
-        self._data_vars[int(address)] = _FakeDataVar(str(type_obj), auto_discovered=False)
+        var = _FakeDataVar(str(type_obj), auto_discovered=False)
+        var.address = int(address)
+        self._data_vars[var.address] = var
 
     def begin_undo_actions(self):
         state = super().begin_undo_actions()
@@ -5123,6 +5127,46 @@ def test_data_retype_same_type_is_noop_649(monkeypatch):
         {"op": "data_retype", "address": "0x460000", "new_type": "uint32_t[4]"}])
     assert result["results"][0]["status"] == "noop"
     assert result["success"] is True
+    assert result["results"][0]["observed"] == {"address": "0x460000", "type": "uint32_t[4]"}
+    assert bv.get_data_var_at(0x460000).auto_discovered is True
+
+
+@pytest.mark.parametrize("new_type", ["uint32_t[4]", "uint16_t"])
+def test_data_retype_refuses_interior_without_writing(monkeypatch, new_type):
+    bv = _DataVarBV()
+    array = _FakeDataVariable(0x460000, _FakeType("uint32_t[4]"))
+    bv.get_data_var_at = lambda address: array
+    bv.define_user_data_var = lambda *args: pytest.fail("attempted an overlapping definition")
+    _, instance = _data_retype_instance(monkeypatch, bv)
+
+    result = instance._mutation("active", False, [
+        {"op": "data_retype", "address": "0x460004", "new_type": new_type}])
+    row = result["results"][0]
+    assert result["committed"] is False
+    assert row["status"] == "invalid_request"
+    assert row["requested"]["address"] == "0x460004"
+    assert row["observed"] == {"address": "0x460000", "type": "uint32_t[4]"}
+    assert "0x460004" in row["message"] and "0x460000" in row["message"]
+
+
+@pytest.mark.parametrize("start", [0x460000, None])
+def test_data_retype_requires_exact_start_on_readback(monkeypatch, start):
+    """A matching type at another start is no more a success than a missing variable."""
+    bv = _DataVarBV()
+    readback = _FakeDataVariable(start, _FakeType("uint32_t[4]")) if start is not None else None
+    bv.get_data_var_at = lambda address: readback if address in bv._data_vars else None
+    _, instance = _data_retype_instance(monkeypatch, bv)
+
+    result = instance._mutation("active", False, [
+        {"op": "data_retype", "address": "0x460004", "new_type": "uint32_t[4]"}])
+    row = result["results"][0]
+    assert result["rolled_back"] is True and result["committed"] is False
+    assert not bv._data_vars
+    assert row["status"] == "verification_failed"
+    assert row["observed"] == {
+        "address": hex(start) if start is not None else None,
+        "type": "uint32_t[4]" if start is not None else None,
+    }
 
 
 def test_data_retype_unmapped_address_is_invalid_request_649(monkeypatch):

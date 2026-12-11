@@ -3846,9 +3846,19 @@ def _op_data_retype(ctx, bv, op: dict[str, Any]):
     _refuse_unmapped_mutation_address(
         ctx, bv, op, address, "no data variable can be defined there."
     )
-    expected_type, _ = _parse_concrete_type(ctx, bv, op, op["new_type"], label="type")
+    # get_data_var_at also returns a containing variable (#1154). Neither
+    # skipping the write nor defining an overlapping variable is a retype.
     before = bv.get_data_var_at(address)
     before_type = str(before.type) if before is not None else None
+    if before is not None and before.address != address:
+        raise OperationFailure(
+            "invalid_request",
+            f"Address {hex(address)} is inside a data variable of type {before_type!r}. "
+            f"Use its start address {hex(before.address)} to retype it.",
+            requested=_operation_requested(ctx, op),
+            observed={"address": hex(before.address), "type": before_type},
+        )
+    expected_type, _ = _parse_concrete_type(ctx, bv, op, op["new_type"], label="type")
     before_auto = bool(getattr(before, "auto_discovered", True)) if before is not None else None
     if before_type != str(expected_type):
         bv.define_user_data_var(address, expected_type)
@@ -3869,12 +3879,14 @@ def _verify_data_retype(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     expected = str(item["expected_type"])
     data_var = bv.get_data_var_at(address)
     observed = str(data_var.type) if data_var is not None else None
-    item["observed"] = {"address": item["address"], "type": observed}
-    if observed != expected:
+    start = data_var.address if data_var is not None else None
+    item["observed"] = {"address": hex(start) if start is not None else None, "type": observed}
+    if start != address or observed != expected:
+        actual = f"{observed!r} starting at {hex(start)}" if start is not None else "no data variable"
         raise OperationFailure(
             "verification_failed",
             f"Data variable type at {item['address']} did not land: requested "
-            f"{expected!r}, observed {observed!r}",
+            f"{expected!r}, observed {actual}",
             requested=item.get("requested"),
             observed=item["observed"],
         )

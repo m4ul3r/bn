@@ -120,7 +120,7 @@ Keys of `--format json --summary`. Default text shows fewer; full JSON is the de
 - Backtick-quote a `::`-qualified name inside a declaration body: ``struct `ns::Widget::VTable`* vtable;``. A struct/union/enum that is not also a typedef may need its tag keyword (`union pthread_mutex_t m;`).
 - A single-type argument (`struct field set`, `data retype`, `local retype`) also accepts the unquoted `ns::Widget::VTable*`.
 - A parse failure on an unknown name lists the closest existing types in the spelling that resolves.
-- `data retype` takes a data symbol name (or a `data_<hex>`) in place of the address. Declare a named type before binding it.
+- `data retype` takes an address, data symbol name or `data_<hex>`. For an existing variable, use its start; an interior address is refused and the error names the start. Declare a named type before binding it.
 
 **`proto set`**
 
