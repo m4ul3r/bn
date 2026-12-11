@@ -3646,6 +3646,47 @@ def test_render_mutation_text_field_rename_omits_unchanged_size_line():
     assert "referenced by 3 fns, 1 reflowed: user" in out
 
 
+def test_field_rename_preview_out_keeps_reflow_diff_and_layout(fake_transport, capsys, tmp_path):
+    diff = "\n".join([
+        "--- before:read_record", "+++ after:read_record", "@@ -1,80 +1,80 @@",
+        *(f"-use(record->flag, {i});" for i in range(80)),
+        *(f"+use(record->ready, {i});" for i in range(80)),
+        "@@ -100 +100 @@", "-return record->flag;", "+return record->ready;",
+    ])
+    fake_transport({"struct_field_rename": {"ok": True, "result": {
+        "preview": True, "success": True, "committed": False, "rolled_back": True,
+        "results": [{"op": "struct_field_rename", "struct_name": "Record", "status": "verified",
+                     "old_name": "flag", "new_name": "ready"}],
+        "affected_types": [{
+            "type_name": "Record", "changed": True,
+            "layout_diff": "--- before:Record\n+++ after:Record\n@@ -1 +1 @@\n"
+                           "-0x0000: uint8_t flag\n+0x0000: uint8_t ready",
+        }],
+        "affected_summary": {"referenced": 2, "reflowed": 1},
+        "affected_functions": [
+            {"address": "0x1000", "after_name": "read_record", "changed": True,
+             "direct": False, "diff": diff},
+            {"address": "0x2000", "after_name": "allocate_record", "changed": False},
+        ],
+    }}})
+    args = ["struct", "field", "rename", "--target", "active", "Record", "flag", "ready", "--preview"]
+    assert bn.cli.main([*args, "--verbose"]) == 0
+    inline = capsys.readouterr().out
+    assert "referenced by 2 fns, 1 reflowed" in inline
+    assert "affected functions" not in inline and "record->ready" not in inline
+
+    path = tmp_path / "preview.txt"
+    assert bn.cli.main([*args, "--out", str(path)]) == 0
+    text = path.read_text()
+    assert "+ 0x0000: uint8_t ready" in text and "referenced by 2 fns, 1 reflowed" in text
+    assert "affected functions (1):" in text and diff in text
+
+    summary = tmp_path / "summary.txt"
+    assert bn.cli.main([*args, "--summary", "--out", str(summary)]) == 0
+    compact = summary.read_text()
+    assert "verified=1" in compact and "record->ready" not in compact
+
+
 def test_render_mutation_text_mixed_batch_splits_type_and_direct_detail():
     """A mixed batch (types_declare + set_prototype) must show BOTH the type's
     blast radius AND the direct op's prototype/affected-function detail, and must

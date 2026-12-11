@@ -5966,7 +5966,7 @@ def _overlap_listing(overlaps: Sequence[dict[str, Any]]) -> str:
 
 
 @_discloses
-def _render_mutation_text(value: Any) -> str:
+def _render_mutation_text(value: Any, *, full_diffs: bool = False) -> str:
     if not isinstance(value, dict):
         return _render_fallback_text(value)
 
@@ -6035,21 +6035,19 @@ def _render_mutation_text(value: Any) -> str:
 
     # Type and direct detail are independent: a mixed batch shows BOTH the type's
     # size/field delta + blast radius AND the direct ops' affected-function diffs.
-    # The blast radius replaces the per-function dump for type ops (which was
-    # either empty or a wall of unrelated callers).
+    # Inline, the blast radius replaces a wall of type-referencing callers.
+    # A detailed preview file also includes their individual diffs.
     if has_type_op:
         lines.extend(_types_affected_lines(value))
         blast = _blast_radius_line(value)
         if blast:
             lines.append(blast)
-    if has_direct_op:
+    show_reflow = has_type_op and preview and full_diffs
+    if has_direct_op or show_reflow:
         affected_functions = [a for a in (_field_list(value, "affected_functions")) if isinstance(a, dict)]
-        # In a mixed batch, only the direct-op targets belong here -- the type's
-        # reflowed callers are summarised by the blast-radius line above. With no
-        # type op, every changed function is a direct-op effect.
         changed_functions = [
             a for a in affected_functions
-            if a.get("changed") and (a.get("direct") if has_type_op else True)
+            if a.get("changed") and (not has_type_op or show_reflow or a.get("direct"))
         ]
         if changed_functions:
             lines.extend(["", f"affected functions ({len(changed_functions)}):"])

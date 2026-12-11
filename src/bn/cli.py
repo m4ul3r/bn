@@ -2134,6 +2134,8 @@ def _mutate(
     if preview is not None and not compact and getattr(args, "out", None):
         # Only an explicit detail file opts out of the bridge's inline diff cap.
         params["full_diffs"] = True
+        if detail_renderer is None:
+            detail_renderer = functools.partial(_render_mutation_text, full_diffs=True)
     if not getattr(args, "_format_explicit", False):
         # These commands declare fmt="json" for back-compat of the parser default;
         # mutations now render as TEXT by default, mirroring the read commands.
