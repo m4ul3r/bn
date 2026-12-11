@@ -35,7 +35,7 @@ except ModuleNotFoundError:  # importable without the Binary Ninja runtime (test
 from . import il_format
 from . import read_xrefs
 from .bridge_state import analysis_unavailable, require_analysis
-from ._shared import OperationFailure, _validate_count
+from ._shared import OperationFailure, _project_file_of, _validate_count
 from .elf_dynamic import ElfDynamicInfo, parse_elf_dynamic
 
 _STRING_TYPE_NAMES: dict[int, str] = {
@@ -809,7 +809,10 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
             continue
         for sym in list(bv.get_symbols_of_type(sym_type)):
             name = read_xrefs._import_symbol_name(sym)
-            raw_name = str(getattr(sym, "raw_name", sym.name))
+            # Display spellings can still deduplicate rows, but must not
+            # masquerade as raw names when attributing a library.
+            raw = _raw_import_name(sym)
+            raw_name = raw or str(sym.name)
             # On a PIC shared object BN models the library's OWN defined+exported
             # symbols as import veneers (ImportedFunctionSymbol) plus GOT/GLOB_DAT
             # slots (ImportAddressSymbol) -- internal self-references, not genuine
@@ -856,7 +859,7 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
                     "address": hex(sym.address),
                     "library": None,
                     "namespace": namespace,
-                    "raw_name": raw_name,
+                    "raw_name": raw,
                     "kind": entry_kind,
                 }
             )
@@ -877,10 +880,8 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
         symbol = getattr(relocation, "symbol", None)
         if symbol is None:
             continue
-        raw_name = str(
-            getattr(symbol, "raw_name", "")
-            or getattr(symbol, "name", "")
-        )
+        raw = _raw_import_name(symbol)
+        raw_name = raw or str(getattr(symbol, "name", ""))
         if not raw_name or raw_name in defined_names or raw_name in emitted_names:
             continue
         info = getattr(relocation, "info", None)
@@ -904,7 +905,7 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
                 "address": hex(address),
                 "library": None,
                 "namespace": namespace,
-                "raw_name": raw_name,
+                "raw_name": raw,
                 "kind": entry_kind,
                 "provenance": "relocation",
             }
@@ -999,6 +1000,12 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
     return result
 
 
+def _raw_import_name(symbol: Any) -> str:
+    """Only BN's raw spelling identifies an import on either side of a link."""
+    raw = getattr(symbol, "raw_name", None)
+    return raw if isinstance(raw, str) else ""
+
+
 def _linked_import_libraries(bv: Any) -> tuple[dict[str, str | None], bool]:
     """Read BN's existing links, not a prediction of dynamic loader behavior.
 
@@ -1013,11 +1020,8 @@ def _linked_import_libraries(bv: Any) -> tuple[dict[str, str | None], bool]:
     linked: dict[str, str | None] = {}
     try:
         for location in getter() or ():
-            source = getattr(location, "source_symbol", None)
-            raw = getattr(source, "raw_name", None)
-            if raw is None:
-                raw = getattr(source, "name", None)
-            if not isinstance(raw, str) or not raw:
+            raw = _raw_import_name(getattr(location, "source_symbol", None))
+            if not raw:
                 continue
             library = getattr(location, "library", None)
             name = getattr(library, "name", library)
@@ -1025,7 +1029,7 @@ def _linked_import_libraries(bv: Any) -> tuple[dict[str, str | None], bool]:
                 name = None
             if linked.setdefault(raw, name) != name:
                 linked[raw] = None
-        return linked, bool(linked) and getattr(bv, "project_file", None) is not None
+        return linked, bool(linked) and _project_file_of(bv) is not None
     except (RuntimeError, OSError, ValueError):
         # An incomplete walk cannot establish agreement.
         return {}, False

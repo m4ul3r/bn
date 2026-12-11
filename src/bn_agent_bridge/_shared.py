@@ -39,6 +39,26 @@ except ModuleNotFoundError:  # no BN GUI runtime (tests, headless tooling): run 
         return True
 
 
+def _project_file_of(bv) -> Any | None:
+    """*bv*'s `ProjectFile` when it was loaded through a project, else None.
+
+    Judged by the real BN class, never by attribute presence: a fake view in a
+    test (or a wrapper with a permissive __getattr__) must not look
+    project-backed, because that diverts its save into the project API."""
+    try:
+        import binaryninja
+    except Exception:  # noqa: BLE001
+        return None
+    cls = getattr(binaryninja, "ProjectFile", None)
+    if not isinstance(cls, type):
+        return None
+    try:
+        pf = getattr(bv, "project_file", None)
+    except Exception:  # noqa: BLE001
+        return None
+    return pf if isinstance(pf, cls) else None
+
+
 def _json_response(
     *,
     ok: bool,

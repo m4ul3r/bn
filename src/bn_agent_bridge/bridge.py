@@ -44,6 +44,7 @@ from ._shared import (
     _annotate_row_fields,
     _json_response,
     _normalize_prototype,
+    _project_file_of,
     _residue_error_disclosure,
     _run_on_main_thread,
     _serialize_error,
@@ -708,26 +709,6 @@ def _project_components(path: str) -> tuple[str, ...]:
     """Components of a path IN a project (`/fw/app.bndb`), which BN joins with
     `/` on every platform -- unlike a filename, which splits on os.sep."""
     return tuple(p for p in (path or "").split("/") if p)
-
-
-def _project_file_of(bv) -> Any | None:
-    """*bv*'s `ProjectFile` when it was loaded through a project, else None.
-
-    Judged by the real BN class, never by attribute presence: a fake view in a
-    test (or a wrapper with a permissive __getattr__) must not look
-    project-backed, because that diverts its save into the project API."""
-    try:
-        import binaryninja
-    except Exception:  # noqa: BLE001
-        return None
-    cls = getattr(binaryninja, "ProjectFile", None)
-    if not isinstance(cls, type):
-        return None
-    try:
-        pf = getattr(bv, "project_file", None)
-    except Exception:  # noqa: BLE001
-        return None
-    return pf if isinstance(pf, cls) else None
 
 
 @dataclass(slots=True)

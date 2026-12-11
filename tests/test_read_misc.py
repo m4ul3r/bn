@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from _bridge_fakes import *  # noqa: F401,F403
+from _project_fakes import FakeProjectFile
 
 
 # --- I2: strings filtering ---
@@ -1024,7 +1025,8 @@ def test_imports_fall_back_to_live_project_links_1058(monkeypatch):
         ("printf", "libc.so.6"), ("_ZNSo3putEc", None), ("__gmon_start__", None)))
     bv = _versioned_import_bv(sys.modules["binaryninja"], image=image)
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-    bv.project_file = types.SimpleNamespace(id="app")
+    sys.modules["binaryninja"].ProjectFile = FakeProjectFile
+    bv.project_file = FakeProjectFile("app", None, "/project/data/app")
     ns = types.SimpleNamespace
     # BN links the external, not necessarily the displayed PLT entry.
     linked = ns(source_symbol=ns(raw_name="_ZNSo3putEc", name="put", address=0x5000),
@@ -1062,6 +1064,53 @@ def test_imports_do_not_guess_from_conflicting_or_partial_links_1058(monkeypatch
     assert row["library"] is None and "library_note" in row
 
 
+@pytest.mark.parametrize("missing", ["location", "import", "relocation"])
+def test_imports_never_bind_a_display_name_to_an_unrelated_raw_name_1058(monkeypatch, missing):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    sym = bn.Symbol(bn.SymbolType.ImportedFunctionSymbol, 0x1000, "put")
+    source = bn.Symbol(bn.SymbolType.ExternalSymbol, 0x2000, "put")
+    # A demangled C++ display name collides with a literal C import.
+    if missing == "location":
+        del source.raw_name
+    else:
+        del sym.raw_name
+    if missing == "relocation":
+        bv = _FakeBV()
+        bv.relocations = [_FakeReloc(bn.RelocationType.ELFJumpSlotRelocationType, sym)]
+    else:
+        bv = _FakeBV(symbols=[sym])
+    bv.get_external_locations = lambda: [types.SimpleNamespace(
+        source_symbol=source, library=types.SimpleNamespace(name="libother.so"))]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    row = instance._imports(None)["items"][0]
+    assert row["name"] == "put" and row["library"] is None
+    assert "library_note" in row and "library_source" not in row
+
+
+def test_imports_do_not_credit_a_standalone_wrappers_link_to_a_project_1058(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    bn.ProjectFile = FakeProjectFile
+
+    class Standalone(_FakeBV):
+        def __getattr__(self, name):
+            if name == "project_file":
+                return types.SimpleNamespace(id="unrelated")
+            raise AttributeError(name)
+
+    sym = bn.Symbol(bn.SymbolType.ImportedFunctionSymbol, 0x1000, "put")
+    bv = Standalone(symbols=[sym])
+    bv.get_external_locations = lambda: [types.SimpleNamespace(
+        source_symbol=sym, library=types.SimpleNamespace(name="librecord.so"))]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    row = instance._imports(None)["items"][0]
+    assert row["library"] == "librecord.so" and row["library_source"] == "external-location"
+    assert "provenance" not in row
+
+
 def test_imports_never_transfer_a_link_across_versions_or_a_partial_walk_1058(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
@@ -1096,7 +1145,8 @@ def test_imports_keep_relocation_origin_and_never_guess_a_project_1058(monkeypat
     row = instance._imports(None)["items"][0]
     assert row["library"] == "librecord.so" and row["library_source"] == "external-location"
     assert row["provenance"] == "relocation"
-    bv.project_file = ns(id="app")
+    bn.ProjectFile = FakeProjectFile
+    bv.project_file = FakeProjectFile("app", None, "/project/data/app")
     row = instance._imports(None)["items"][0]
     assert row["library_source"] == "project_link" and row["provenance"] == "relocation"
 
