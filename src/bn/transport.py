@@ -1379,12 +1379,6 @@ def _spawn_lock(timeout: float | None = SPAWN_LOCK_TIMEOUT):
                 break
             except BlockingIOError:
                 waited = time.monotonic() - started
-                if timeout is not None and waited >= timeout:
-                    raise BridgeError(
-                        f"Timed out waiting for the bridge spawn lock after "
-                        f"{timeout:g}s; another bridge is still starting. "
-                        "Retry with an explicit existing -i/--instance."
-                    ) from None
                 if not notified and waited >= 2.0:
                     print(
                         f"bn: waiting for another bridge spawn to finish ({waited:.0f}s)",
@@ -1392,7 +1386,17 @@ def _spawn_lock(timeout: float | None = SPAWN_LOCK_TIMEOUT):
                         flush=True,
                     )
                     notified = True
-                time.sleep(0.05 if timeout is None else min(0.05, timeout - waited))
+                if timeout is None or waited < timeout:
+                    time.sleep(0.05 if timeout is None else min(0.05, timeout - waited))
+                    # A descheduled contender can wake after the deadline to a
+                    # free lock. Only the initial nonblocking attempt is unconditional.
+                    waited = time.monotonic() - started
+                if timeout is not None and waited >= timeout:
+                    raise BridgeError(
+                        f"Timed out waiting for the bridge spawn lock after "
+                        f"{timeout:g}s; another operation held the lock. "
+                        "Retry with an explicit existing -i/--instance."
+                    ) from None
         try:
             yield time.monotonic() - started
         finally:

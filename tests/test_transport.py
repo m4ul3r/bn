@@ -563,6 +563,37 @@ def test_spawn_lock_timeout_is_bounded_and_actionable(tmp_path, monkeypatch):
     assert "0.05s" in str(errors[0])
 
 
+def test_spawn_does_not_start_when_lock_frees_after_deadline(tmp_path, monkeypatch):
+    import bn.transport as transport
+
+    now = 0.0
+    attempts = []
+
+    def flock(fd, operation):
+        if operation != transport.fcntl.LOCK_UN:
+            attempts.append(now)
+            if now == 0:
+                raise BlockingIOError
+
+    def oversleep(seconds):
+        nonlocal now
+        now += seconds + 1.0
+
+    monkeypatch.setenv("BN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(transport.time, "monotonic", lambda: now)
+    monkeypatch.setattr(transport.time, "sleep", oversleep)
+    monkeypatch.setattr(transport.fcntl, "flock", flock)
+    monkeypatch.setattr(
+        transport, "_spawn_instance_unlocked",
+        lambda *a, **kw: pytest.fail("started a child after the lock timeout"),
+    )
+
+    with pytest.raises(BridgeError, match="spawn lock after 1s"):
+        spawn_instance("queued", timeout=1.0)
+    assert now > 1.0
+    assert attempts == [0.0]
+
+
 def test_send_request_budget_covers_spawn_lock_contention(tmp_path, monkeypatch):
     monkeypatch.setenv("BN_CACHE_DIR", str(tmp_path))
     from bn.transport import _spawn_lock
