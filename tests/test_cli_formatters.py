@@ -3821,7 +3821,9 @@ def test_the_function_count_line_never_states_a_count_it_could_not_read():
 # The payload's own counts are never read raw.
 # 39 -> 31: eight spellings went with the renderers that carried them.
 # 31 -> 16: the class, evidence, go, tag and orient renderers were removed.
-_RAW_COUNT_SPELLINGS = 16
+# 16 -> 14 (#1148): xrefs --any no longer defaults missing code-ref and
+# caller counts to zero for ambiguous symbols.
+_RAW_COUNT_SPELLINGS = 14
 
 
 def test_the_raw_count_residue_is_exactly_this_big():
