@@ -3802,57 +3802,8 @@ def test_the_function_count_line_never_states_a_count_it_could_not_read():
         assert quiet == "Total functions: 0", (payload, quiet)
 
 
-# The raw numeric spellings this module still carries, MEASURED rather than
-# described. Each is a count read that does not go through `_count_field` --
-# `<payload lookup> or 0`, `.get(<literal>, 0)`, `int(<payload lookup>)` -- so
-# an unreadable value there is a fabricated number with nothing disclosed. The
-# routed audit converted the surfaces that state an ACTIONABLE number (the go
-# rename headline, the evidence card's resume offset); the rest are descriptive
-# counts on rows and summaries, and they are inventoried here so a NEW raw count
-# read arrives red instead of joining a prose claim.
-#
-# `_render_mutation_summary_text`'s `value.get('changed_count', 0)` is
-# deliberately in the residue: it reads a value the ALREADY-guarded summary
-# transform put there (`None` for a refused counter, which is why `changed=None`
-# prints), so a blanket zero-assertion would be wrong where an inventory is
-# right.
-# 48 -> 46 (#770): `_render_field_xrefs_text`'s bespoke paging footer read
-# `value.get('offset', 0)` twice (bare and `or 0`) to build its own note; the
-# renderer now delegates to `_paging_footer`, which reads all three counts
-# through the choke point, so both spellings are deliberately GONE.
-# 46 -> 45 (#795 round-4 review): `_render_function_count_text`'s
-# `value.get('count', 0)` was the widest raw count read left in the module --
-# three CLI surfaces install that renderer -- and now goes through
-# `_stated_count`.
-# 45 -> 39 (#795 round-6 review): `_render_class_list_text` stated SIX numbers
-# of its own raw -- the count-only headline, the non-class artifact share
-# beside it, and the three suppressed shares in the `hidden:` tail. The
-# headline now reads through `_stated_count` and the four cardinalities
-# through `_nonnegative_count`, so all six spellings are deliberately GONE.
-# 39 -> 38 (#795 round-7 review): the SEVENTH number in that renderer, the
-# per-ROW method count, which the round-6 repair walked past -- it rendered a
-# flag as a quantity and a container as a Python repr, undisclosed, in the
-# very renderer the round-6 major was filed against. Now `_stated_count`.
-# 38 -> 37 (#1036 item 5): `_render_orient_text`'s
-# `ea.get('analysis_cache_restored', False)` matched as a count spelling
-# (`False == 0`); the split database flags now read through `_flag_field`.
-# 37 -> 39 (#1068, pinned under #1070): `_project_link_summary` folds its four
-# counters with `counts[key] or 0` (linked/relinked/rebound) and
-# `counts['already_linked'] or 0`. Both read a LOCAL the transform already
-# guarded -- `_nonnegative_count` plus presence/skew checks leave `None` for a
-# refused counter, and any `None` makes the summary `measured: False` with
-# every derived count `None` -- so, like `changed_count` above, they are
-# residue over an already-disclosed value rather than a fabricated number.
-# The payload's own counts are never read raw.
-# 39 -> 31: eight spellings went with the renderers that carried them.
-# 31 -> 16: the class, evidence, go, tag and orient renderers were removed.
-# 16 -> 14 (#1148): xrefs --any no longer defaults missing code-ref and
-# caller counts to zero for ambiguous symbols.
-_RAW_COUNT_SPELLINGS = 14
-
-
-def test_the_raw_count_residue_is_exactly_this_big():
-    """The inventory, so the routed item above stops being a prose claim."""
+def test_no_new_raw_count_reads():
+    """Permit removal, never replacement or duplication, of legacy count reads."""
     import ast
     import inspect
 
@@ -3864,39 +3815,43 @@ def test_the_raw_count_residue_is_exactly_this_big():
         return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                 and node.func.attr in ("get", "pop"))
 
-    tree = ast.parse(inspect.getsource(formatters))
-    get_zero, or_zero, int_lookup = [], [], []
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "get" and len(node.args) == 2
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and isinstance(node.args[1], ast.Constant)
-                and node.args[1].value == 0):
-            get_zero.append(f"{ast.unparse(node)} at line {node.lineno}")
-        if (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)
-                and len(node.values) == 2
-                and isinstance(node.values[1], ast.Constant)
-                and node.values[1].value == 0
-                and is_lookup(node.values[0])):
-            or_zero.append(f"{ast.unparse(node)} at line {node.lineno}")
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "int" and node.args
-                and is_lookup(node.args[0])):
-            int_lookup.append(f"{ast.unparse(node)} at line {node.lineno}")
-    residue = get_zero + or_zero + int_lookup
-    assert len(residue) == _RAW_COUNT_SPELLINGS, (
-        f"the module carries {len(residue)} raw count spellings "
-        f"({len(get_zero)} `get(k, 0)`, {len(or_zero)} `or 0`, "
-        f"{len(int_lookup)} `int(lookup)`), not {_RAW_COUNT_SPELLINGS}. A NEW "
-        "one is a fabricated number with nothing disclosed -- route it through "
-        "`_count_field`/`_stated_count`; one you deliberately REMOVED moves "
-        f"this constant in the same commit. Current: {sorted(residue)}")
-    # `int(<payload lookup>)` is the spelling that RAISES rather than
-    # fabricating, and the module carries none: an arriving one costs a whole
-    # render, which is the harm `_count_field` exists to end.
-    assert not int_lookup, (
-        f"a payload lookup reaches bare `int()`, which raises: {int_lookup}")
+    def raw_count(node):
+        match node:
+            case ast.Call(func=ast.Attribute(attr="get"),
+                          args=[ast.Constant(value=str()), ast.Constant(value=0)]):
+                return True
+            case ast.BoolOp(op=ast.Or(), values=[lookup, ast.Constant(value=0)]):
+                return is_lookup(lookup)
+            case ast.Call(func=ast.Name(id="int"), args=[lookup, *_]):
+                return is_lookup(lookup)
+        return False
+
+    # Each exception belongs to one renderer and permits one occurrence.
+    # False also matches numeric zero in the existing spelling checks.
+    legacy = {
+        ("_render_target_summary", "prog.get('total') or 0"),
+        ("_render_instance_gc_text", "value.get('live_instances', 0)"),
+        ("_render_xrefs_any_text", "value.get('present', 0)"),
+        ("_render_imports_summary_text", "value.get('total_symbols', 0)"),
+        ("_mutation_summary", "value.get('committed', False)"),
+        ("_mutation_summary", "value.get('preview', False)"),
+        ("_project_link_summary", "counts[key] or 0"),
+        ("_project_link_summary", "counts['already_linked'] or 0"),
+        ("_render_mutation_summary_text", "value.get('changed_count', 0)"),
+        ("_render_mutation_summary_text", "value.get('verified_count', 0)"),
+        ("_render_mutation_summary_text", "value.get('noop_count', 0)"),
+        ("_render_mutation_summary_text", "value.get('failed_count', 0)"),
+        ("_render_mutation_text", "value.get('committed', False)"),
+    }
+    for owner in ast.parse(inspect.getsource(formatters)).body:
+        for node in ast.walk(owner):
+            if not raw_count(node):
+                continue
+            site = (getattr(owner, "name", None), ast.unparse(node))
+            assert site in legacy, (
+                f"New raw count read {site} at line {node.lineno}; "
+                "use `_count_field` or `_stated_count`")
+            legacy.remove(site)
 
 
 # The declared choke-point reads neither differential reaches, each with a
@@ -6356,14 +6311,9 @@ def test_no_renderer_mutates_the_payload_it_was_handed():
 #     BODY of an unreadable counter to match neither a real 0 nor a real 7.
 #     A trailing disclosure note cannot satisfy it, and every pair that leaves
 #     the differential is named with the reason it left.
-#   * THE RESIDUE INVENTORY. `test_the_raw_count_residue_is_exactly_this_big`
-#     counts the raw numeric spellings that remain -- `<lookup> or 0`,
-#     `.get(<literal>, 0)`, `int(<lookup>)` -- so a NEW raw count read arrives
-#     red instead of joining a prose claim. `_render_class_list_text` (seven)
-#     and `_render_data_symbols_text` are its largest members; these are
-#     DESCRIPTIVE row/summary counts, not numbers a caller acts on, which is
-#     why the contract above reaches the actionable ones and the inventory
-#     bounds the rest.
+#   * THE RESIDUE INVENTORY. `test_no_new_raw_count_reads` rejects new
+#     `<lookup> or 0`, `.get(<literal>, 0)` and `int(<lookup>)` reads even
+#     when an existing one goes away in the same change.
 #   * THE STRING-SHAPE POPULATION'S ALIAS BLINDNESS, which was the second
 #     routed item: `_classify_string_shape_guards` now resolves a module-level
 #     name bound to `str` (or to a tuple containing it), so a guard spelled

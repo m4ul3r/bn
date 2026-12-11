@@ -2113,6 +2113,20 @@ def _stub_call_fn(start, name, call_addr, target):
     return fn
 
 
+@pytest.mark.parametrize("suffix", ["", "@plt"])
+def test_imported_overload_does_not_supply_local_callers(monkeypatch, suffix):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, _, stub, impl = _impl_stub_bv(stub_ref_addrs=[0x500010])
+    stub.name = impl.name = "draw"
+    stub.raw_name = "_Z4drawi" + suffix
+    impl.raw_name = "_Z4drawd"
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    for result in (instance._function_info(None, impl.raw_name), instance._xrefs(None, impl.raw_name)):
+        assert result["code_ref_count"] == 0
+        assert "stub_callers_via" not in result
+
+
 def test_callsites_arity_reuses_one_validated_name_snapshot(monkeypatch):
     class Counted(_CountingFunctions):
         count_reads = 0

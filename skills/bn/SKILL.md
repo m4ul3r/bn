@@ -21,7 +21,7 @@ Pass `-i <id>` on every later command. One open binary needs no `-t`; with sever
 - `bn strings <text>` (or `--regex '<re>'`). `--with-xrefs` adds the functions that use each string. Likely-noise strings (code bytes, symbol names) are hidden unless you pass `--include-noise`.
 - `bn imports <name>`, then `bn callsites <import>`: every call site with its containing function; `--within <fn>` keeps one caller's sites.
 - `bn function list --sort size --reverse --limit 20`; `bn function search <name>`.
-- `bn xrefs <address>` (or a name): code and data references. Like `function info`, includes callers via same-name PLT stubs for a unique definition.
+- `bn xrefs <name|address>`: code and data refs, including PLT callers of unique definitions.
 
 ## Read
 

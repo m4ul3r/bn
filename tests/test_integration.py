@@ -1155,8 +1155,9 @@ class TestPrototypeRecovery:
             "int Painter::draw(int x) { return x + 1; }\n"
             "int Painter::paint(int x) { return draw(x) + 2; }\n")
         binary = tmp_path / "drawing.so"
-        build = subprocess.run(["c++", "-O0", "-shared", "-fPIC", "-o", str(binary), str(source)],
-                               capture_output=True, text=True)
+        build = subprocess.run(
+            [os.environ.get("CXX", "c++"), "-O0", "-shared", "-fPIC", "-o", str(binary), str(source)],
+            capture_output=True, text=True)
         assert build.returncode == 0, build.stderr
         shared_bn.load(binary)
         info = shared_bn.json("function", "info", "Painter::draw")
@@ -1169,6 +1170,26 @@ class TestPrototypeRecovery:
         fact = proto["first_argument_entry_value"]
         assert fact["checked"] == 1
         assert fact["stub_callers_via"] == info["stub_callers_via"]
+
+    def test_imported_overload_is_not_a_caller_of_the_local_definition(self, shared_bn, tmp_path):
+        source = tmp_path / "overloads.cpp"
+        source.write_text(
+            "extern int draw(int);\n"
+            "int draw(double x) { return x + 1; }\n"
+            'extern "C" int via_import(int x) { return draw(x) + 10; }\n')
+        binary = tmp_path / "overloads.so"
+        build = subprocess.run(
+            [os.environ.get("CXX", "c++"), "-fPIC", "-shared", "-O1", "-fno-inline",
+             "-o", str(binary), str(source)], capture_output=True, text=True)
+        assert build.returncode == 0, build.stderr
+        shared_bn.load(binary)
+        imported = shared_bn.json("callsites", "_Z4drawi")
+        assert [site["containing_function"]["name"] for site in imported["items"]] == ["via_import"]
+        assert shared_bn.json("callsites", "_Z4drawd")["items"] == []
+        for result in (shared_bn.json("function", "info", "_Z4drawd"),
+                       shared_bn.json("xrefs", "_Z4drawd")):
+            assert result["code_ref_count"] == 0, result
+            assert "stub_callers_via" not in result
 
     def test_object_parameter_and_display_name(self, shared_bn):
         shared_bn.load(CLASSES_BINARY)

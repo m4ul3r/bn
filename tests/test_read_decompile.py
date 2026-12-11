@@ -6143,8 +6143,8 @@ def _no_parameter_case(monkeypatch, setup, *, rendered, adjustment=None, variadi
 
 
 @pytest.mark.parametrize("names", [
-    [], ["draw"], ["draw", "draw"], ["draw", "_Z4drawi"],
-], ids=["external", "own-export", "ambiguous", "conflicting-spellings"])
+    [], ["_Z4drawi"], ["draw"], ["draw", "draw"], ["draw", "_Z4drawi"],
+], ids=["external", "own-export", "different-linkage", "ambiguous", "conflicting-spellings"])
 def test_decompile_uses_only_a_unique_local_body_for_plt_arity(monkeypatch, names):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
@@ -6177,7 +6177,7 @@ def test_decompile_uses_only_a_unique_local_body_for_plt_arity(monkeypatch, name
     warnings = [r for r in result.get("warning_rows", []) if r["code"] == "arity"]
     rows = [{"call_addr": "0x401040"}]
     bridge.read_listing._attach_callsite_arity(instance.ctx._stub_lookup(bv), bv, caller, rows)
-    if len(names) == 1:
+    if names == ["_Z4drawi"]:
         assert instance.ctx._same_name_stub_functions(bv, functions[2]) == [stub]
         assert not warnings
         assert "arity" not in rows[0]

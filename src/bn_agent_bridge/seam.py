@@ -324,8 +324,12 @@ class _StubLookup:
     def group(self, name: str) -> list[Any]:
         return self.ctx._scan_functions_by_name(self.bv, name, snapshot=self)[0]
 
+    @staticmethod
+    def _raw_name(fn) -> str | None:
+        return getattr(fn, "raw_name", None) or getattr(getattr(fn, "symbol", None), "raw_name", None)
+
     def body_for(self, stub):
-        """Only a unique body across *all* raw and display spellings qualifies."""
+        """Require one body across all spellings and no conflicting linker names."""
         if _symbol_type_name(stub) not in _STUB_SYMBOL_TYPE_NAMES:
             return None
         start = int(stub.start)
@@ -334,7 +338,14 @@ class _StubLookup:
             for spelling in self.ctx._function_name_forms(stub):
                 for fn in self.group(spelling.removesuffix("@plt")):
                     matches[int(fn.start)] = fn
-            self.bodies[start] = self.ctx._resolve_impl_over_stub(list(matches.values()))
+            body = self.ctx._resolve_impl_over_stub(list(matches.values()))
+            if body is not None:
+                # A unique local overload can share the import's demangled
+                # short name without being the definition the PLT calls.
+                imported, defined = self._raw_name(stub), self._raw_name(body)
+                if imported and defined and imported.removesuffix("@plt") != defined:
+                    body = None
+            self.bodies[start] = body
         return self.bodies[start]
 
 
