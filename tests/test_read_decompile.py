@@ -3381,6 +3381,24 @@ def test_read_verb_exact_start_has_no_resolved_from(monkeypatch):
     assert "resolved_from" not in result
 
 
+def test_disasm_tagged_thumb_entry_starts_at_entry_not_lower_block(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    arch = _FakeArch({0x8000: 2, 0x8040: 2}, name="thumb2")
+    fn = _FakeFunction(0x8040, "apply_gain", arch=arch)
+    fn.basic_blocks = [_FakeBasicBlock(0x8040, 0x8042), _FakeBasicBlock(0x8000, 0x8002)]
+    bv = _FakeBV(arch=arch, functions=[fn], memory={0x8000: b"\x00" * 0x42},
+                 disassembly={0x8000: "nop", 0x8040: "bx lr"})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    # disasm 0x8041 --count 1
+    row = instance._disasm(None, "0x8041", line_start=1, line_end=1)
+    assert row["resolved_from"]["offset"] == "+0x0"
+    assert row["from_address"] == "0x8040"
+    assert row["line_range"] == {"start": 2, "end": 2}
+    assert row["text"].startswith("0x8040") and row["text"].endswith("bx lr")
+
+
 def test_thumb_function_reads_use_normalized_address_for_offset_and_listing(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()

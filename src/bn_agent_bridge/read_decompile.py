@@ -2565,9 +2565,12 @@ def _cfg(ctx, selector: str | None, identifier, *, view: str = "asm"):
 
 
 def _listing_index_at(lines: list[str], resolution: dict[str, str] | None) -> int:
-    """Row of the instruction containing an interior address in a sorted
-    `addr  bytes  text` listing; 0 for a name or the function's own start."""
-    if not resolution or resolution["offset"] == "+0x0":
+    """Find the row for an interior address or normalized Thumb pointer.
+
+    A tagged entry still points at a specific instruction: even at offset
+    zero, address-sorted blocks can precede the function's entry.
+    """
+    if not resolution or ("normalized" not in resolution and resolution["offset"] == "+0x0"):
         return 0
     addr = int(resolution.get("normalized", resolution["requested_address"]), 16)
     index = 0
