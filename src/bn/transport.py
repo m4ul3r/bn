@@ -196,7 +196,7 @@ class BridgeInstance:
     instance_token: str | None = None
     # True when the registry resolved but its socket file is gone: the bridge
     # process may still be alive, yet nothing can be dispatched to it. Normal
-    # discovery hides these; only the lifecycle (admin) lookup returns them (#694).
+    # discovery hides these; lifecycle and diagnostic lookups include them (#694).
     unreachable: bool = False
 
 
@@ -880,7 +880,7 @@ def _load_instance(
         # That absence is evidence about SERVICE, not about the handle: a bridge
         # nothing can reach is exactly the process `bn session stop` must still
         # be able to name, so normal discovery and `bn session list` hide it
-        # while lifecycle lookups (include_unreachable=True) resolve it, and the
+        # while lifecycle and diagnostic lookups resolve it, and the
         # next discovery after that process is gone purges the record (#694).
         # Deleting it demands the same positive evidence as everywhere else:
         # purging on "unrecorded" took the only handle to a LIVE process away
@@ -960,9 +960,9 @@ def list_instances(
 
     ``include_unreachable`` adds registries whose socket file is gone but whose
     process is provably alive. Request routing must NEVER set it (nothing can be
-    dispatched to such a bridge); the two callers that must are the lifecycle
-    lookup behind `bn session stop`/`restart` and spawn collision detection,
-    which has to see a hidden record before reusing its instance id (#694).
+    dispatched to such a bridge). Doctor needs to report the failed endpoint,
+    stop/restart need the process handle, and spawn collision detection must
+    see the hidden record before reusing its instance id (#694).
     """
     instances: list[BridgeInstance] = []
     deadline = time.monotonic() + timeout if timeout is not None else None
@@ -1656,8 +1656,8 @@ def _send_request_to_instance(
             f"process state {process_state}; restart the instance"
         )
     if instance.unreachable:
-        # `unreachable` is a promise: this record resolved for the lifecycle
-        # lookup ONLY (#694) and nothing may be dispatched to it. Enforced here
+        # `unreachable` is a promise: this record resolved for lifecycle or
+        # diagnostics ONLY (#694) and nothing may be dispatched to it. Enforced here
         # instead of left to connect() failing, because the confinement arm
         # resolves records whose recorded path may well have something listening
         # on it -- a socket outside this user's cache, which is exactly the file
@@ -1667,8 +1667,8 @@ def _send_request_to_instance(
         raise BridgeUnreachableError(
             f"bridge_unreachable: Binary Ninja bridge instance "
             f"{instance_selector(instance)!r} (pid {instance.pid}) resolved for "
-            f"lifecycle commands only: its recorded socket is either gone or not "
-            f"one this cache can vouch for, so nothing may be dispatched to it "
+            f"diagnostics and lifecycle commands only: its recorded socket is "
+            f"either gone or not one this cache can vouch for, so nothing may be dispatched to it "
             f"-- stop it with `bn session stop {positional_selector(instance_selector(instance))}`"
         )
     expected_identity = _instance_identity(instance)

@@ -1677,7 +1677,7 @@ def test_doctor_identifies_cli_in_another_checkout(monkeypatch, tmp_path, capsys
     handler = package / "commands" / "admin.py"
     handler.write_text("X = 1\n")
     monkeypatch.setattr(bn.cli, "__file__", str(package / "cli.py"))
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [])
 
     assert bn.cli.main(["doctor", "--format", "json"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -1703,7 +1703,7 @@ def test_doctor_recognizes_own_checkout_through_symlink(monkeypatch, tmp_path, c
     link = tmp_path / "alias"
     link.symlink_to(root, target_is_directory=True)
     monkeypatch.chdir(link)
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [])
     assert bn.cli.main(["doctor", "--format", "json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["cwd_checkout"] == report["cli_source_dir"] == str(root)
@@ -1717,7 +1717,7 @@ def test_doctor_ignores_non_bn_project(monkeypatch, tmp_path, capsys, manifest):
     (tmp_path / "src" / "bn").mkdir(parents=True)
     (tmp_path / "pyproject.toml").write_text(manifest)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [])
     assert bn.cli.main(["doctor", "--format", "json"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["cwd_checkout"] is None
@@ -1730,7 +1730,7 @@ def test_doctor_diagnoses_pin_without_scoping_probes(tmp_session, monkeypatch, c
     instances = [_fake_bridge_instance("other")]
     if status != "missing":
         instances.append(_fake_bridge_instance("pinned", pid=222))
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: instances)
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: instances)
 
     def probe(instance, op, **kwargs):
         if instance.instance_id == "pinned" and status == "unreachable":
@@ -1757,9 +1757,36 @@ def test_doctor_diagnoses_pin_without_scoping_probes(tmp_session, monkeypatch, c
     assert bn.session_state.read()["instance_id"] == "pinned"
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_doctor_reports_socketless_live_pin_as_unreachable(tmp_session, monkeypatch, capsys, explicit):
+    from bn import paths, proc_identity
+
+    # Exercise real discovery and dispatch refusal, including on hosts without /proc.
+    monkeypatch.setattr(proc_identity, "boot_id", lambda: "test-boot")
+    monkeypatch.setattr(proc_identity, "process_start_ticks", lambda pid: 123)
+    registry = paths.bridge_registry_path("pinned")
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(json.dumps({
+        "instance_id": "pinned", "pid": os.getpid(),
+        "socket_path": str(registry.with_suffix(".sock")),
+        **proc_identity.identity_payload(),
+    }))
+    bn.session_state.update(instance_id="pinned")
+    assert bn.cli.list_instances() == []  # Still excluded from request routing.
+
+    flags = ["-i", "pinned"] if explicit else []
+    assert bn.cli.main([*flags, "doctor", "--format", "json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["sticky_instance_status"] == (None if explicit else "unreachable")
+    row, = report["instances"]
+    assert row["instance_id"] == "pinned" and row["reachable"] is False
+    assert "bridge_unreachable" in row["doctor"]["error"]
+    assert registry.exists()
+
+
 def test_doctor_missing_pin_with_no_instances(tmp_session, monkeypatch, capsys):
     bn.session_state.update(instance_id="gone")
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [])
     assert bn.cli.main(["doctor"]) == 0
     text = capsys.readouterr().out
     assert "sticky pin 'gone' is missing" in text and "instances:\n- none" in text
@@ -1768,7 +1795,7 @@ def test_doctor_missing_pin_with_no_instances(tmp_session, monkeypatch, capsys):
 @pytest.mark.parametrize("use_env", [False, True])
 def test_doctor_explicit_routing_stays_strict(tmp_session, monkeypatch, capsys, use_env):
     bn.session_state.update(instance_id="gone")
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [
         _fake_bridge_instance("one"), _fake_bridge_instance("two", pid=222)])
     monkeypatch.setattr(bn.cli, "_send_request_to_instance",
                         lambda *a, **kw: {"ok": True, "result": {}})
@@ -1807,7 +1834,7 @@ def test_doctor_reports_stale_loaded_plugin(monkeypatch, tmp_path, capsys):
         },
     )()
 
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [fake_instance])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [fake_instance])
     monkeypatch.setattr(bn.cli, "plugin_install_dir", lambda: install_dir)
     monkeypatch.setattr(bn.cli, "plugin_source_dir", lambda: source_dir)
     monkeypatch.setattr(
@@ -1853,7 +1880,7 @@ def test_doctor_flags_stale_engine(monkeypatch, tmp_path, capsys):
         "instance_id": "abc123", "pid": 123, "socket_path": tmp_path / "bridge.sock",
         "plugin_version": bn.cli.VERSION, "started_at": "2026-03-09T00:00:00+00:00",
     })()
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [fake_instance])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [fake_instance])
     monkeypatch.setattr(bn.cli, "plugin_install_dir", lambda: install_dir)
     monkeypatch.setattr(bn.cli, "plugin_source_dir", lambda: source_dir)
     monkeypatch.setattr(
@@ -1906,7 +1933,7 @@ def test_doctor_judges_headless_bridges_against_this_cli_checkout_992(
         "other": (bn.cli.build_id_for_file(other_dir / "bridge.py"),
                   bn.cli.build_id_for_package(other_dir)),
     }
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: instances)
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: instances)
     monkeypatch.setattr(bn.cli, "plugin_install_dir", lambda: install_dir)
     monkeypatch.setattr(bn.cli, "plugin_source_dir", lambda: source_dir)
     monkeypatch.setattr(
@@ -1968,7 +1995,7 @@ def test_doctor_gui_uses_reported_plugin_source_1020(
         instance.meta["source_dir"] = str(actual_dir)
     if changed_on_disk:
         (actual_dir / "bridge.py").write_text("BUILD = 'updated-gui'\n")
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [instance])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [instance])
     monkeypatch.setattr(bn.cli, "plugin_install_dir", lambda: install_dir)
     monkeypatch.setattr(bn.cli, "plugin_source_dir", lambda: source_dir)
     monkeypatch.setattr(
@@ -2015,7 +2042,7 @@ def test_doctor_legacy_headless_discloses_restart_checkout_1020(
         "plugin_build_id": "old-build" if stale else bn.cli.build_id_for_file(source_dir / "bridge.py"),
         "engine_build_id": "old-engine" if stale else bn.cli.build_id_for_package(source_dir),
     }
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [instance])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [instance])
     monkeypatch.setattr(bn.cli, "plugin_install_dir", lambda: tmp_path / "not-installed")
     monkeypatch.setattr(bn.cli, "plugin_source_dir", lambda: source_dir)
     monkeypatch.setattr(
@@ -2675,7 +2702,7 @@ def test_doctor_text_marks_healthy_instance_ok(monkeypatch, tmp_path, capsys):
         },
     )()
 
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [fake_instance])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [fake_instance])
     monkeypatch.setattr(bn.cli, "plugin_install_dir", lambda: install_dir)
     monkeypatch.setattr(bn.cli, "plugin_source_dir", lambda: source_dir)
     # Genuinely healthy: the loaded plugin_build_id matches what's on disk. The
@@ -2724,7 +2751,7 @@ def test_doctor_names_engine_version(monkeypatch, tmp_path, capsys):
         "plugin_version": bn.cli.VERSION, "started_at": "2026-03-09T00:00:00+00:00",
         "instance_id": "engine",
     })()
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [fake_instance])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [fake_instance])
     monkeypatch.setattr(bn.cli, "plugin_install_dir", lambda: install_dir)
     monkeypatch.setattr(bn.cli, "plugin_source_dir", lambda: source_dir)
     monkeypatch.setattr(
@@ -2767,7 +2794,7 @@ def test_doctor_json_carries_reachable_and_status(monkeypatch, tmp_path, capsys)
         })()
 
     ok_inst, bad_inst = _inst(1, "ok"), _inst(2, "bad")
-    monkeypatch.setattr(bn.cli, "list_instances", lambda: [ok_inst, bad_inst])
+    monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: [ok_inst, bad_inst])
     monkeypatch.setattr(bn.cli, "plugin_install_dir", lambda: install_dir)
     monkeypatch.setattr(bn.cli, "plugin_source_dir", lambda: source_dir)
 

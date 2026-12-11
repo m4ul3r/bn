@@ -9,6 +9,7 @@ import shlex
 import unicodedata
 from typing import Any, Callable, Iterator, Sequence
 
+from . import session_state
 from .target_hint import instance_option, open_target_lines, target_option, target_row
 from .transport import BridgeError
 
@@ -4787,13 +4788,6 @@ def _render_read_escaped_text(value: Any) -> str:
     return _with_resolved_notes(value, "\n".join(lines))
 
 
-
-_STICKY_INSTANCE_ADVICE = (
-    "Pass -i <instance> (see `bn session list`), or, if no one else uses this "
-    "project root, clear it with `bn instance clear`."
-)
-
-
 @_discloses
 def _render_doctor_text(value: Any) -> str:
     if not isinstance(value, dict):
@@ -4813,7 +4807,7 @@ def _render_doctor_text(value: Any) -> str:
     if value.get("sticky_instance_status") in ("missing", "unreachable"):
         lines.append(
             f"note: this project's sticky pin {value['sticky_instance']!r} is "
-            f"{value['sticky_instance_status']}. {_STICKY_INSTANCE_ADVICE}"
+            f"{value['sticky_instance_status']}. {session_state.STICKY_INSTANCE_ADVICE}"
         )
     lines.extend([
         f"plugin source: {value.get('plugin_source_dir', '<unknown>')}",

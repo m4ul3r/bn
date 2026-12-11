@@ -213,7 +213,9 @@ def _doctor(args: argparse.Namespace) -> int:
     install_engine_id = cli.build_id_for_package(install_dir)
     source_engine_id = cli.build_id_for_package(source_dir)
     requested = getattr(args, "instance", None)
-    candidates = cli.list_instances()
+    # A proven live owner whose socket vanished is unhealthy, not missing.
+    # Transport refuses these handles before connecting, even for a probe.
+    candidates = cli.list_instances(include_unreachable=True)
     # A shared pin is something to diagnose, not a filter that can hide all
     # other bridges or prevent doctor from running when the pin is stale.
     sticky = requested if getattr(args, "_sticky_instance", False) else None
