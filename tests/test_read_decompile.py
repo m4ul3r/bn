@@ -5563,6 +5563,36 @@ def test_call_arity_summary_says_which_calls_carry_the_inline_note_1000(monkeypa
     assert "inline" not in none["summary"] and "inline" not in none["detail"]
 
 
+@pytest.mark.parametrize("rendered,expected_shape", [(2, "shortfall"), (3, None), (4, "excess")])
+def test_literal_format_never_overrides_a_fixed_signature(monkeypatch, rendered, expected_shape):
+    bv, func = _arity_case(monkeypatch, [], rendered=rendered, raw_name="_Z6lookupPKcii",
+                           signature=(["key", "x", "y"], False))
+    func.llil[-1].mlil.params[0] = _op("MLIL_CONST_PTR", string=("%s", 0))
+    rows = call_arity._call_arity_findings(bv, func)
+    if expected_shape is None:
+        assert rows == []
+    else:
+        [row] = rows
+        assert row["shape"] == expected_shape and row["expected"] == 3
+        assert "demangled signature" in row["evidence"][0]
+
+
+def test_literal_format_ignores_fixed_parameters_and_variadic_tags(monkeypatch):
+    bv, func = _arity_case(monkeypatch, [], rendered=3, raw_name="lookup")
+    callee = bv.get_function_at(0x400e00)
+    bv.get_function_at = lambda a: callee
+    callee.type = types.SimpleNamespace(parameters=[object()] * 3, has_variable_arguments=False)
+    params = func.llil[-1].mlil.params
+    params[0] = _op("MLIL_CONST_PTR", string=("%s", 0))
+    assert call_arity._call_arity_findings(bv, func) == []
+    callee.type = types.SimpleNamespace(parameters=[object()] * 2, has_variable_arguments=True)
+    params[1] = _op("MLIL_CONST_PTR", string=("%d", 0))
+    assert call_arity._call_arity_findings(bv, func) == []
+    params[1] = _op("MLIL_CONST_PTR", string=("%d %d", 0))
+    [row] = call_arity._call_arity_findings(bv, func)
+    assert row["format"]["index"] == 1 and row["format"]["expected"] == 2
+
+
 @pytest.mark.parametrize("name,leading,shown", [("trace_event", 3, 0), ("printf", 0, 3)])
 def test_literal_format_marks_the_call_once_even_if_bn_guessed_its_args(
         monkeypatch, name, leading, shown):

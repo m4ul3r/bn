@@ -1860,6 +1860,23 @@ def _adrp_caller_fn(adrp_addr, add_addr, page_base, call_addr):
     return _Fn()
 
 
+@pytest.mark.parametrize("dest,returns", [("x0", []), ("x1", []), ("x9", ["x9"])])
+def test_pagebase_still_live_at_successor_return_is_genuine(monkeypatch, dest, returns):
+    bridge = _load_bridge(monkeypatch)
+    page = 0x438000
+    adrp = _adrp(dest, page)
+    owner = types.SimpleNamespace(return_regs=returns)
+    adrp.function = types.SimpleNamespace(source_function=owner)
+    offset = _LOp("LLIL_ADD", [_reg(dest), _const(8)])
+    successor = [_set_reg("x2", _LOp("LLIL_LOAD", [offset]), 1), _LOp("LLIL_RET", [_reg("lr")])]
+    root = types.SimpleNamespace(outgoing_edges=[types.SimpleNamespace(target=successor)])
+    spurious = bridge.read_xrefs._adrp_pagebase_is_spurious
+    assert not spurious(adrp, [], page, block=root)
+    # The return no longer carries the page if the result register changed.
+    successor.insert(1, _set_reg(dest, _const(0), 2))
+    assert spurious(adrp, [], page, block=root)
+
+
 def test_pagebase_follows_successors_before_hiding_a_reference(monkeypatch):
     bridge = _load_bridge(monkeypatch)
 

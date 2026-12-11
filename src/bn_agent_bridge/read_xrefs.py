@@ -262,6 +262,15 @@ def _adrp_pagebase_is_spurious(adrp_il, following_ils, page_base: int, *, block=
                 break
             if "CALL" in op and dest in ("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"):
                 return False  # implicit argument or clobber, not a known offset
+            if op == "LLIL_RET":
+                # RET names the link register, not the values returned to
+                # the caller. Keep either AAPCS64 result register, even if
+                # BN missed a return, and any custom result location it knows.
+                if dest in ("x0", "x1"):
+                    return False
+                owner = getattr(getattr(adrp_il, "function", None), "source_function", None)
+                if any(reg in (dest, low) for reg in getattr(owner, "return_regs", ())):
+                    return False
         else:
             for edge in getattr(block, "outgoing_edges", ()):
                 target = edge.target

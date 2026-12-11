@@ -293,7 +293,14 @@ def _call_arity_findings(bv, func) -> list[dict[str, Any]]:
             callee = bv.get_function_at(target) if target is not None else None
             kind = str(getattr(getattr(symbol, "type", None), "name", ""))
             raw_name = str(getattr(symbol, "raw_name", "") or getattr(callee, "name", "") or "")
-            mismatch = _format_mismatch(bv, params, raw_name)
+            if _SIZED_DELETE_RE.match(raw_name):
+                continue
+            no_body = kind in _IMPORT_SYMBOL_KINDS or bool(getattr(callee, "is_thunk", False))
+            signature = _demangled_arity(bv, raw_name)
+            setup, writes = _argument_setup_count(bv.arch, window, arg_regs) if arg_regs else (0, {})
+            unprototyped = (signature is None and rendered > 0
+                            and _declares_no_parameters(func, callee, address))
+            mismatch = _format_mismatch(bv, params, raw_name, callee, signature)
             if mismatch:
                 rows.append({
                     "address": address, "target": target,
@@ -303,13 +310,8 @@ def _call_arity_findings(bv, func) -> list[dict[str, Any]]:
                     "evidence": (_format_note(mismatch),), "missing": [],
                 })
                 continue
-            if target is None or _SIZED_DELETE_RE.match(raw_name):
+            if target is None:
                 continue
-            no_body = kind in _IMPORT_SYMBOL_KINDS or bool(getattr(callee, "is_thunk", False))
-            signature = _demangled_arity(bv, raw_name)
-            setup, writes = _argument_setup_count(bv.arch, window, arg_regs) if arg_regs else (0, {})
-            unprototyped = (signature is None and rendered > 0
-                            and _declares_no_parameters(func, callee, address))
         except Exception:  # noqa: BLE001 - one odd call must not hide the rest
             continue
         setup_text = f"the call site writes {', '.join(writes)} just before it"
@@ -562,13 +564,18 @@ def _window_values(bv, func, window: list, select_ids: set[int]) -> dict[str, st
     return {reg: (value[0] if value is not None else None) for reg, value in values.items()}
 
 
-def _format_mismatch(bv, params: list, raw_name: str) -> dict[str, int] | None:
+def _format_mismatch(bv, params: list, raw_name: str, callee,
+                     signature: tuple[int, int, bool] | None) -> dict[str, int] | None:
     """Compare a printf-like literal with the arguments following it (#1109).
 
     A known format position excludes strings passed as *values*. For unknown
     loggers take the first plausible format only. A scanf directive or a
     va_list does not obey printf's one-argument-per-conversion rule.
     """
+    # A literal can be ordinary data. It must not displace the demangler's
+    # evidence for a fixed signature or a variadic call missing fixed args.
+    if not params or (signature and (not signature[2] or len(params) < signature[0])):
+        return None
     name = il_format._normalize_libc_name(raw_name)
     family = il_format._variadic_format_family(name)
     if family and family[1]:
@@ -576,8 +583,17 @@ def _format_mismatch(bv, params: list, raw_name: str) -> dict[str, int] | None:
     if name.startswith("v") and (
             il_format._variadic_format_family(name[1:]) or name in {"vasprintf", "vasprintf_chk"}):
         return None
+    position = family[0] if family else None
+    if family is None:
+        declared = getattr(getattr(callee, "type", None), "parameters", None)
+        if declared:
+            if not signature and not il_format._function_is_variadic(callee):
+                return None
+            # In a typed variadic logger the format immediately precedes
+            # the ellipsis. Neither an earlier tag nor a value is a format.
+            position = len(declared) - 1
     for index, param in enumerate(params):
-        if family and index != family[0]:
+        if position is not None and index != position:
             continue
         if il_format._il_op_name(param) not in ("MLIL_CONST_PTR", "HLIL_CONST_PTR"):
             continue
