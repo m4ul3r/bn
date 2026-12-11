@@ -4618,8 +4618,8 @@ def _import_referenced_library_types(bv: Any, named_types: list, *, apply: bool 
     BN's import is the only path: bn never removes an imported type (BN would
     keep its imported-record and refuse to import it again), so the record and
     the view always agree and the import does what BN's parser would."""
-    # Import before registration so BN binds the references to their real
-    # IDs. The declaration's own definitions take precedence over namesakes.
+    # A declaration's own definitions take precedence over namesakes,
+    # including during preview when they are not yet registered.
     pending = [name for _, ty in named_types for name in _named_type_references(ty)]
     seen = {name for name, _ in named_types}
     missing: list[str] = []
@@ -5434,13 +5434,13 @@ def _op_types_declare(ctx, bv, op: dict[str, Any]):
         # with import_dependencies=False, which BN refuses for most library
         # uses; one it parses anyway (a tag only pointed at) is refused here.
         previewing = _PREVIEW_PARSE.get()
-        needed = _import_referenced_library_types(
-            bv, named_types, apply=not previewing)
-        if previewing and needed:
-            raise OperationFailure(
-                "unsupported", _preview_library_refusal(bv, needed),
-                requested=_operation_requested(ctx, op),
-                observed={"library_types": needed, "imported": False})
+        if previewing:
+            needed = _import_referenced_library_types(bv, named_types, apply=False)
+            if needed:
+                raise OperationFailure(
+                    "unsupported", _preview_library_refusal(bv, needed),
+                    requested=_operation_requested(ctx, op),
+                    observed={"library_types": needed, "imported": False})
         named_types = [(name, _scope_type_references(bv, ty)) for name, ty in named_types]
         definitions = [(_definition_key(bv, name), ty) for name, ty in named_types]
         qualified_definitions = {str(key): tuple(key.name) for key, _ in definitions
@@ -5452,6 +5452,11 @@ def _op_types_declare(ctx, bv, op: dict[str, Any]):
         else:
             for key, type_obj in definitions:
                 bv.define_user_type(key, type_obj)
+        if not previewing:
+            # BN resolves outstanding pointers when the import lands. Register
+            # local names first so recursive imports rename their dependencies
+            # instead of letting a typedef overwrite an imported identity.
+            _import_referenced_library_types(bv, named_types)
     # Read back only once everything is defined: a type rendered while a name it
     # uses was still missing (`void (*)(Leaf*)` before `struct Leaf` lands) reads
     # differently afterwards, and verification compares against the final view.

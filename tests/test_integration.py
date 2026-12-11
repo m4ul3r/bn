@@ -1098,6 +1098,19 @@ class TestTypeStringsAndInheritance:
         probe = shared_bn.run("py", "exec", "--code", "print(bv.get_type_by_name('passwd') is not None)")
         assert probe.stdout.strip().endswith("True"), probe.stdout
 
+    def test_pointer_import_respects_typedef_in_same_declaration_1102(self, shared_bn):
+        shared_bn.load(HELLO_BINARY)
+        decl = "typedef uint32_t __time_t; struct Holder { struct timespec *ts; };"
+        row = shared_bn.json("types", "declare", decl)["results"][0]
+        assert "timespec" in row["imported_from_library"], row
+        check = (
+            "local = bv.get_type_by_name('__time_t')\n"
+            "ts = bv.get_type_by_name('Holder').members[0].type.target.target(bv)\n"
+            "sec = next(m.type for m in ts.members if m.name == 'tv_sec')\n"
+            "result = [local.width, str(sec.name), sec.target(bv).width, "
+            "sec.type_id == bv.get_type_id('__time_t_1') != bv.get_type_id('__time_t')]")
+        assert shared_bn.json("py", "exec", check)["result"] == [4, "__time_t_1", 8, True]
+
     def test_every_pointer_reached_library_type_is_imported(self, shared_bn):
         """#993 review round 2: only the first of several library types
         reached through pointers was imported (the reference walk lost
@@ -1195,7 +1208,7 @@ class TestTypeStringsAndInheritance:
         shared_bn.json("types", "declare", "--file", str(outer))
         assert "stamp" in shared_bn.json("types", "show", "Timed")["layout"]
 
-    def test_scoped_library_pointer_imports_before_binding_and_preserves_layout_1102(self, shared_bn):
+    def test_scoped_library_pointer_binds_import_and_preserves_layout_1102(self, shared_bn):
         shared_bn.load(VCALLS_BINARY)  # links libstdc++ without using std::string
         ids = "result = sorted(bv.type_container.type_ids)"
         before = set(shared_bn.json("py", "exec", ids)["result"])
