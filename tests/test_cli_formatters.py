@@ -180,8 +180,8 @@ def test_parser_default_formats():
     assert parser.parse_args(["skill", "uninstall"]).format == "text"
     assert parser.parse_args(["plugin", "uninstall"]).format == "text"
 
-    # Mutations default to JSON per the documented convention; the text
-    # summary is one --format text away when needed.
+    # The legacy parser default is JSON. The effective output default is
+    # compact text, checked against the capabilities catalog in test_cli_admin.
     assert parser.parse_args(["symbol", "rename", "sub_401000", "player_update"]).format == "json"
     assert parser.parse_args(["rename", "sub_401000", "player_update"]).format == "json"
     assert parser.parse_args(["types", "declare", "typedef struct Player { int hp; } Player;"]).format == "json"
