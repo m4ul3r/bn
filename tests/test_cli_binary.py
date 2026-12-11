@@ -87,6 +87,17 @@ def test_instance_short_flag_shown_in_help(capsys):
     assert "BN_INSTANCE" in out
 
 
+@pytest.mark.parametrize("flag", ["--help", "--help-full"])
+def test_session_start_help_only_advertises_new_instance_naming(capsys, flag):
+    with pytest.raises(SystemExit) as exc:
+        bn.cli.main(["session", "start", flag])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--instance-id" in help_text
+    assert "--instance " not in help_text and "[-i " not in help_text
+    assert "BN_INSTANCE" not in help_text
+
+
 def test_target_flag_after_subcommand_still_works():
     parser = bn.cli.build_parser()
 
@@ -927,7 +938,8 @@ def test_close_bare_multiple_targets_requires_target(fake_transport, monkeypatch
         assert rc == 2, argv
         assert [c["op"] for c in calls] == ["list_targets"], argv
         err = capsys.readouterr().err
-        assert "requires --target when multiple targets are open" in err, argv
+        assert "multiple targets are open" in err, argv
+        assert ("requires --target" in err) == (argv == ["close"]), argv
         assert "alpha.so" in err and "beta.so" in err, argv
 
 
@@ -1504,6 +1516,45 @@ def test_save_rejects_explicit_empty_target(fake_transport, monkeypatch, capsys)
         assert "--target is empty" in err, sticky
 
 
+@pytest.mark.parametrize("argv", [["-t", "", "decompile", "main"], ["close", "-t", " "]])
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_empty_target_advice_uses_only_the_selected_bridge(monkeypatch, capsys, argv, count):
+    selected = _fake_bridge_instance("work")
+    calls = []
+
+    def choose(instance_id, **kwargs):
+        assert instance_id == "work" and not kwargs["auto_start"]
+        return selected
+
+    def send(instance, op, **kwargs):
+        assert instance is selected
+        calls.append((op, kwargs["target"]))
+        assert kwargs["params"]["strict"]
+        return {"ok": True, "result": _TWO_TARGETS["result"][:count]}
+
+    monkeypatch.setattr(bn.cli, "choose_instance", choose)
+    monkeypatch.setattr(bn.cli, "_send_request_to_instance", send)
+    _assert_no_bridge_call(monkeypatch)
+    assert bn.cli.main(["-i", "work", *argv]) == 2
+    assert calls == [("list_targets", None)]
+    err = capsys.readouterr().err
+    assert "--target is empty" in err
+    assert ("omit --target" in err) == (count == 1)
+    if count > 1:
+        assert "bn -t alpha.so -i work" in err and "bn -t beta.so -i work" in err
+
+
+def test_empty_target_does_not_spawn_or_assume_a_target(monkeypatch, capsys):
+    import bn.transport
+
+    monkeypatch.setattr(bn.transport, "list_instances", lambda **kwargs: [])
+    monkeypatch.setattr(bn.transport, "_auto_spawn_locked",
+                        lambda **kwargs: pytest.fail("empty selector started a bridge"))
+    assert bn.cli.main(["function", "list", "--target="]) == 2
+    err = capsys.readouterr().err
+    assert "--target is empty" in err and "omit --target" not in err
+
+
 def test_function_list_rejects_whitespace_target(fake_transport, monkeypatch, capsys):
     # The central rejection covers every command and the whitespace spelling.
     monkeypatch.setattr(bn.cli.session_state, "read", lambda: {})
@@ -1552,7 +1603,12 @@ def test_close_padded_active_is_forwarded_not_collapsed(fake_transport, monkeypa
     assert "Unknown target selector" in capsys.readouterr().err
 
 
-def test_close_explicit_active_refusal_explains_active(fake_transport, monkeypatch, capsys):
+@pytest.mark.parametrize("argv, spelling", [
+    (["close", "-t", "active"], "`-t active`"),
+    (["target", "close", "active"], "`active`"),
+])
+def test_close_explicit_active_refusal_explains_active(fake_transport, monkeypatch, capsys,
+                                                       argv, spelling):
     # #690 r3: when the user DID pass `-t active` and close refuses under
     # multiple targets, the generic "requires --target" hint alone is
     # misleading (they passed --target). The refusal must say the volatile
@@ -1563,13 +1619,14 @@ def test_close_explicit_active_refusal_explains_active(fake_transport, monkeypat
         "close_binary": {"ok": True, "result": {"closed": []}},
     })
 
-    rc = bn.cli.main(["close", "-t", "active", "--format", "text"])
+    rc = bn.cli.main([*argv, "--format", "text"])
 
     assert rc == 2
     assert [c["op"] for c in calls] == ["list_targets"]
     err = capsys.readouterr().err
-    assert "requires --target when multiple targets are open" in err
-    assert "active" in err and "not honored" in err
+    assert err.startswith(f"{spelling} is not honored for close")
+    assert "requires --target" not in err
+    assert "alpha.so" in err and "beta.so" in err and "--all" in err
 
 
 def test_bare_close_survives_malformed_list_targets_reply(monkeypatch, capsys):

@@ -2249,10 +2249,9 @@ def test_struct_field_set_rejects_negative_offset(monkeypatch):
     misleading 'No effective change detected' verification_failed that BN's silent
     add_member_at_offset no-op produced (#369)."""
     bridge, instance, builder, bv = _struct_set_instance(monkeypatch, [(0, "x")])
-    # both decimal (-8, parses negative) and hex (-0x8, which _parse_address
-    # rejects outright) must hit the same actionable ">= 0" message, and an
-    # int -8 from a raw-socket client too.
-    for bad in ("-8", "-0x8", -8):
+    # Both numeric spellings and raw-socket integers use the offset refusal,
+    # not the negative-address error.
+    for bad in ("-8", "-0x8", "- 8", -8):
         with pytest.raises(bridge.OperationFailure) as exc:
             instance._op_struct_field_set(bv, {
                 "struct_name": "S", "offset": bad, "field_name": "f",

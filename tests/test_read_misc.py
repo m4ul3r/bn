@@ -1194,6 +1194,32 @@ def test_read_accepts_decimal_address(monkeypatch):
     assert result["ascii"] == "ABCD"
 
 
+@pytest.mark.parametrize("op,params", [
+    ("read", {"address": "-16", "length": 8}),
+    ("read", {"address": -16, "length": 8}),
+    ("read", {"address": "-0x10", "length": 8}),
+    ("decompile", {"identifier": "-4096"}),
+    ("decompile", {"identifier": "-0X10"}),
+    ("disasm", {"identifier": "-16", "linear": 4}),
+    ("xrefs", {"identifier": "-16"}),
+])
+def test_negative_address_is_not_a_symbol_or_a_view_lookup(monkeypatch, op, params):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeBV(functions=[_FakeFunction(0x1000, "-16")])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    monkeypatch.setattr(bv, "read", lambda *a: pytest.fail("negative address reached read"))
+    monkeypatch.setattr(bv, "get_function_at",
+                        lambda *a: pytest.fail("negative address reached function lookup"))
+
+    response = instance.dispatch({"op": op, "params": params, "target": "active", "id": "neg"})
+
+    assert response["ok"] is False
+    assert response["status"] == "invalid_request"
+    assert response["error"].startswith("address must be non-negative")
+    assert repr(params.get("address", params.get("identifier"))) in response["error"]
+
+
 def test_read_unmapped_address_raises_naming_the_address(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()

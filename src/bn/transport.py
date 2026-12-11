@@ -59,7 +59,7 @@ class BridgeError(RuntimeError):
 
 
 class MultiTargetError(BridgeError):
-    """Refusal because several targets are open and no selector was given."""
+    """Refusal because several targets are open and no usable selector was given."""
 
 
 class BridgeUnreachableError(BridgeError):
@@ -1885,7 +1885,7 @@ def unwrap_result(response: Any, op: str) -> Any:
     return response["result"]
 
 
-def implicit_target_selector(response: Any) -> str:
+def implicit_target_selector(response: Any, *, headline: str | None = None) -> str:
     """Pin the sole listed view; never substitute the volatile GUI focus."""
     # Imported here because formatters itself uses BridgeError.
     from .formatters import _render_target_choices
@@ -1902,7 +1902,7 @@ def implicit_target_selector(response: Any) -> str:
     if len(targets) > 1:
         raise MultiTargetError(
             "\n".join([
-                "This command requires --target when multiple targets are open.",
+                headline or "This command requires --target when multiple targets are open.",
                 SELECT_HINT_LINE,
                 _render_target_choices(targets),
             ])

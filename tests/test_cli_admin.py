@@ -3065,14 +3065,18 @@ def test_session_stop_sends_shutdown(monkeypatch, capsys):
     assert parsed["instance_id"] == "abc123"
 
 
-def test_session_start_rejects_global_instance_selector(monkeypatch, capsys):
+@pytest.mark.parametrize("argv", [
+    ["-i", "named", "session", "start"],
+    ["session", "start", "--instance", "named"],
+])
+def test_session_start_rejects_global_instance_selector(monkeypatch, capsys, argv):
     monkeypatch.setattr(
         bn.cli,
         "spawn_instance",
         lambda *args, **kwargs: pytest.fail("session start spawned random instance"),
     )
 
-    rc = bn.cli.main(["-i", "named", "session", "start", "/bin/ls"])
+    rc = bn.cli.main([*argv, "/bin/ls"])
 
     assert rc == 2
     error = capsys.readouterr().err

@@ -56,6 +56,7 @@ from ._shared import (
     _named_type_references,
     _normalize_prototype,
     _parse_address,
+    _parse_number,
     _require_nonempty_name,
     _serialize_error,
     _split_qualified_name,
@@ -3955,23 +3956,16 @@ def _op_struct_field_set(ctx, bv, op: dict[str, Any]):
     # surfaced as a misleading "No effective change detected"; an absurd offset
     # (e.g. a mistyped 0xFFFFFFFF) explodes the struct into a multi-GB sparse type
     # that was applied + reported verified. Reject both with an actionable message
-    # instead (#369). A negative *hex* offset ("-0x8") doesn't even parse in
-    # _parse_address (its hex branch only accepts a leading "0x"), so catch the
-    # string sign before parsing so every negative form gets the same message.
+    # instead (#369).
     raw_offset = op["offset"]
-    if isinstance(raw_offset, str) and raw_offset.strip().startswith("-"):
+    if (isinstance(raw_offset, str) and raw_offset.strip().startswith("-")
+            or isinstance(raw_offset, int) and raw_offset < 0):
         raise OperationFailure(
             "invalid_request",
             f"offset must be >= 0; got {raw_offset!r}",
             requested=_operation_requested(ctx, op),
         )
-    offset = _parse_address(raw_offset)
-    if offset < 0:
-        raise OperationFailure(
-            "invalid_request",
-            f"offset must be >= 0; got {raw_offset!r}",
-            requested=_operation_requested(ctx, op),
-        )
+    offset = _parse_number(raw_offset)
     if offset > _MAX_STRUCT_FIELD_OFFSET:
         raise OperationFailure(
             "invalid_request",
@@ -4094,7 +4088,7 @@ def _resolve_struct_field(ctx, builder, resolved_name: str, locator: Any):
     re-looks-up -- is what makes ``rename``/``delete`` hit the right field
     when two members share a name at different offsets: a name round-trip
     went through ``index_by_name`` (first-match), silently mutating the
-    wrong field. The offset is parsed with ``_parse_address`` so the grammar
+    wrong field. The offset is parsed with ``_parse_number`` so the grammar
     is identical to ``struct field set`` (a zero-padded ``0008`` resolves the
     same in all three). A name or offset must identify exactly one member."""
     text = str(locator)
@@ -4110,7 +4104,7 @@ def _resolve_struct_field(ctx, builder, resolved_name: str, locator: Any):
     if by_name:
         return by_name[0]
     try:
-        offset = _parse_address(text)
+        offset = _parse_number(text)
     except ValueError:
         offset = None
     if offset is not None:

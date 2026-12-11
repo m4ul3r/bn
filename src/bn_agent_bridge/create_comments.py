@@ -637,7 +637,7 @@ def _split_host_baseline(ctx, bv, operations: list) -> dict[int, dict[str, Any]]
             continue
         try:
             addr = _parse_address(op["address"])
-        except ValueError:
+        except (ValueError, OperationFailure):
             continue
         for fn in ctx._functions_containing(bv, addr):
             start = int(fn.start)

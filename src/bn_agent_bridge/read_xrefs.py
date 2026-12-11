@@ -33,7 +33,7 @@ except ModuleNotFoundError:  # importable without the Binary Ninja runtime (test
 
 from . import il_format
 from . import il_walk
-from ._shared import _parse_address, _require_mapped_address, _validate_count
+from ._shared import _parse_address, _parse_number, _require_mapped_address, _validate_count
 from .bridge_state import require_analysis
 
 # THE definition of BN's import symbol-kind mapping -- the (SymbolType, kind)
@@ -100,7 +100,7 @@ def _xrefs_unnoted(ctx, selector: str | None, identifier, *, offset: int = 0,
     literal_address = False
     try:
         address = _parse_address(identifier)
-    except Exception:
+    except ValueError:
         # NAME path. A bare name can resolve to >=2 functions -- GCC emits a
         # 16-byte PLT-style thunk AND the real body under the same name in shared
         # libs. The thunk usually carries all the call traffic while the real body
@@ -1074,7 +1074,7 @@ def _resolve_type_field(ctx, bv, field_spec: str):
         return field_info(member, index)
 
     try:
-        requested_offset = _parse_address(field_name)
+        requested_offset = _parse_number(field_name)
     except Exception:
         requested_offset = None
     if requested_offset is not None:

@@ -263,6 +263,24 @@ def test_unrecognized_argument_at_root_routes_to_root_usage(capsys):
     assert "bn: error: unrecognized arguments: --bogus" in stderr
 
 
+@pytest.mark.parametrize("argv, flag", [
+    (["--format", "json", "function", "list"], "--format"),
+    (["-t", "function", "--format=ndjson", "function", "list"], "--format"),
+    (["function", "--format", "json", "list"], "--format"),
+    (["--out", "result", "function", "list", "--format", "json"], "--out"),
+])
+def test_misplaced_output_option_names_the_flag_not_its_value(capsys, argv, flag):
+    with pytest.raises(SystemExit) as exc:
+        bn.cli.main(argv)
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    envelope = json.loads(output.out)
+    assert envelope["ok"] is False
+    for error in (output.err, envelope["error"]):
+        assert f"place {flag} after the command" in error
+        assert "invalid choice" not in error
+
+
 def _parser_hint(capsys, argv: list[str]) -> str:
     """The last stderr line argparse printed for *argv* -- the targeted hint."""
     with pytest.raises(SystemExit) as exc_info:

@@ -679,11 +679,24 @@ def _named_type_references(type_obj) -> list[str]:
 
 
 def _parse_address(value: Any) -> int:
+    """Only a non-number (ValueError) may fall back to a symbol lookup."""
+    address = _parse_number(value)
+    if address < 0:
+        raise OperationFailure(
+            "invalid_request",
+            f"address must be non-negative; got {value!r}. "
+            "Use a decimal or 0x-prefixed hex value.",
+        )
+    return address
+
+
+def _parse_number(value: Any) -> int:
+    """Numeric syntax shared by addresses and independently checked field offsets."""
     if isinstance(value, int):
         return value
     text = str(value).strip()
     try:
-        if text.lower().startswith("0x"):
+        if text.lower().startswith(("0x", "-0x")):
             return int(text, 16)
         return int(text, 10)
     except ValueError:
