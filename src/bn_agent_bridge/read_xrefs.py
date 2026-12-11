@@ -33,7 +33,9 @@ except ModuleNotFoundError:  # importable without the Binary Ninja runtime (test
 
 from . import il_format
 from . import il_walk
-from ._shared import _parse_address, _parse_number, _require_mapped_address, _validate_count
+from ._shared import (
+    OperationFailure, _parse_address, _parse_number, _require_mapped_address, _validate_count,
+)
 from .bridge_state import require_analysis
 
 # THE definition of BN's import symbol-kind mapping -- the (SymbolType, kind)
@@ -436,6 +438,10 @@ def _xrefs_any(ctx, selector: str | None, symbols: list[Any]) -> dict[str, Any]:
         sym = str(raw)
         try:
             res = _xrefs(ctx, selector, sym)
+        except OperationFailure:
+            # A rejected operand (e.g. a negative address) is not evidence
+            # that a symbol is absent. Preserve its structured refusal.
+            raise
         except RuntimeError as exc:
             msg = str(exc)
             if "Ambiguous" in msg:
