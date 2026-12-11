@@ -12,7 +12,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from _bridge_fakes import _load_bridge, _register_views
+from _bridge_fakes import _RawView, _load_bridge, _register_views
 from _project_fakes import FakeProject, FakeProjectFile, SQLITE_MAGIC
 from test_bridge_project import FakeView
 
@@ -1182,6 +1182,7 @@ def test_load_recovers_actual_transitive_provider_from_already_linked_location(w
     bv = LinkView(manager.resolve_file(saved["project_file_id"]), [parent.name], ["deep"])
     bv.file.original_filename = raw.file.filename
     bv.file.has_database = True
+    bv.file.raw = _RawView(Path(raw.file.filename).read_bytes())
     bv.externals[parent.name]._backing_file = parent
     child = bv.add_external_library(bound.name)
     child._backing_file = bound
