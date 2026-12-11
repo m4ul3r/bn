@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .formatters import _escape_control_chars
 from .paths import ensure_private_dir, spill_root
 from .transport import BridgeError
 
@@ -521,6 +522,16 @@ def resolve_spill_limit() -> int | None:
 # simply gets no `rerun` key -- there is no command to name a flag for.
 
 
+def stamp_artifact_provenance(
+    artifact: dict[str, Any], provenance: dict[str, Any] | None,
+) -> None:
+    """Keep unknown fields absent and never overwrite artifact metadata."""
+    if provenance:
+        for key, val in provenance.items():
+            if val is not None:
+                artifact.setdefault(key, val)
+
+
 def _artifact_payload(
     *,
     artifact_path: Path,
@@ -547,9 +558,7 @@ def _artifact_payload(
     # different target, a different binary -- and concluded its own name recovery
     # covered 6 of 1006 functions. Nothing in the artifact made that detectable.
     # (`sha256` above is the digest of THIS artifact's bytes, not of the binary.)
-    for key, val in (provenance or {}).items():
-        if val is not None:
-            payload.setdefault(key, val)
+    stamp_artifact_provenance(payload, provenance)
     # Hoist the canonical logical total to the TOP LEVEL so `jq '.total'` returns
     # the real count whether or not the read spilled (#311). On a spilled
     # envelope the items live on disk at artifact_path, so `jq '.items'` reads
@@ -586,6 +595,9 @@ def render_artifact_envelope(payload: dict[str, Any]) -> str:
     for key in ("format", "bytes", "tokens", "tokenizer", "sha256"):
         if key in payload:
             lines.append(f"{key}: {payload[key]}")
+    for key in ("target", "instance"):
+        if payload.get(key) is not None:
+            lines.append(f"{key}: {_escape_control_chars(payload[key])}")
     # #409: surface the token threshold + the rerun/slicing hint so an agent bounds
     # the next read (only present on a spilled envelope).
     if "spill_token_limit" in payload:
@@ -866,6 +878,7 @@ def write_bytes_result(
     out_path: Path | None,
     fmt: str,
     summary: dict[str, Any] | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> OutputWriteResult:
     """Write raw *data* to *out_path* with the same guarantees as
     :func:`write_output_result`: create parent dirs, wrap OSError in a clean
@@ -893,6 +906,7 @@ def write_bytes_result(
     }
     if summary is not None:
         artifact["summary"] = summary
+    stamp_artifact_provenance(artifact, provenance)
     return OutputWriteResult(
         rendered=render_envelope(artifact, fmt),
         artifact=artifact,

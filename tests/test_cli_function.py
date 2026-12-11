@@ -2043,6 +2043,22 @@ def test_function_search_json_marks_regex_fallback(monkeypatch, capsys, query):
     assert data.get("total") == 3
 
 
+def test_search_artifact_identifies_the_regex_retry_not_the_literal_request(
+    monkeypatch, tmp_path, capsys
+):
+    def search(op, **kwargs):
+        response = _literal_zero_regex_match(op, **kwargs)
+        response["instance"] = "retry" if kwargs["params"].get("regex") else "initial"
+        return response
+
+    monkeypatch.setattr(bn.cli, "send_request", search)
+    out = tmp_path / "matches.json"
+    assert bn.cli.main(["function", "search", "Parse|Decode", "-t", "demo.bin",
+                        "--out", str(out), "--format", "json"]) == 0
+    assert json.loads(out.read_text())["regex_fallback"] is True
+    assert json.loads(capsys.readouterr().out)["instance"] == "retry"
+
+
 def test_function_search_dot_retries_after_nonzero_literal_subset(
     monkeypatch, capsys
 ):

@@ -1362,6 +1362,31 @@ def test_fanout_no_instances_is_clean_error(monkeypatch):
     assert rc == 2   # BridgeError -> exit 2
 
 
+@pytest.mark.parametrize("command, op", [
+    (["target", "list"], "list_targets"),
+    (["project", "files"], "project_files"),
+    (["sections", "--all-targets"], "sections"),
+])
+def test_multi_target_artifacts_do_not_inherit_an_ambient_target(
+    fake_transport, monkeypatch, tmp_path, capsys, command, op
+):
+    monkeypatch.setenv("BN_TARGET", "unrelated.bin")
+    replies = {"list_targets": {"instance": "lab-full", "result": [
+        {"target_id": "first"}, {"target_id": "second"},
+    ]}}
+    if op != "list_targets":
+        replies[op] = {"instance": "lab-full", "result": {"items": [], "total": 0}}
+    fake_transport(replies)
+    out = tmp_path / "survey.json"
+    assert bn.cli.main([*command, "--format", "json", "--out", str(out)]) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert "target" not in envelope
+    if op == "sections":
+        assert {row["target"] for row in json.loads(out.read_text())["instances"]} == {"first", "second"}
+    else:
+        assert envelope["instance"] == "lab-full"
+
+
 def test_fanout_all_targets_within_instance(monkeypatch, capsys):
     # #169 L1: --all-targets fans every open target IN one instance (no
     # --all-instances), one row per target, via list_targets.

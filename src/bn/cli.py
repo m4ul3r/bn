@@ -28,7 +28,7 @@ from .formatters import (
     command_routing,
 )
 from .output import (estimate_output_result, render_envelope, render_error, render_value,
-                     write_output_result)
+                     stamp_artifact_provenance, write_output_result)
 
 # The names below are re-exported through this module on purpose: command
 # handlers in bn.commands access them as `cli.<name>` so tests (and scripts)
@@ -867,9 +867,7 @@ def _render_result(
         artifact = dict(value)
         artifact.setdefault("ok", True)
         artifact.setdefault("spilled", False)
-        for key, val in (provenance or {}).items():   # #653.8
-            if val is not None:
-                artifact.setdefault(key, val)
+        stamp_artifact_provenance(artifact, provenance)
         sys.stdout.write(_apply_result_transform(
             lambda payload: render_envelope(payload, fmt), artifact,
             f"serialize the {stem} artifact envelope as {fmt}"))
@@ -1067,6 +1065,7 @@ def _emit_result(
     *,
     text_renderer: Callable[[Any], str] | None = None,
     stem: str,
+    instance: str | None = None,
 ) -> None:
     """Render a locally-built result for handlers that can't go through :func:`_call`.
 
@@ -1090,6 +1089,7 @@ def _emit_result(
         fmt=fmt,
         out_path=args.out,
         stem=stem,
+        provenance={"instance": instance} if instance else None,
         # These handlers assemble their own result instead of going through
         # `_call`, so the hint has to be derived here too -- otherwise their
         # envelope falls back to the stem guesses while their stderr note uses the
@@ -2293,6 +2293,14 @@ def _contextualize_diagnostic_hints(
     return value
 
 
+def _answering_instance(response: dict[str, Any], requested: str | None) -> str | None:
+    """Use the final reply's transport stamp, not a discovery peek or a prefix."""
+    instance = response.get("instance")
+    if isinstance(instance, str) and instance.strip():
+        return instance
+    return requested if isinstance(requested, str) and requested.strip() else None
+
+
 def _call(
     args: argparse.Namespace,
     op: str,
@@ -2519,10 +2527,14 @@ def _call(
             (spill_status(spill_context), spill_status_renderer)
             if spill_status is not None else None
         ),
-        # #653.8: stamp WHICH target/instance produced the artifact, so a stale or
-        # foreign `--out` file is detectable by inspection rather than by
-        # recognising unrelated symbol names.
-        provenance={"target": target, "instance": getattr(args, "instance", None)},
+        # An ambient target can also be present on project-wide commands and
+        # loads. Only stamp a selector the op uses; close, save and refresh
+        # allow the bridge to resolve it, so do not require one here.
+        provenance={
+            "target": target if require_target or op in (
+                "close_binary", "save_database", "refresh") else None,
+            "instance": _answering_instance(response, getattr(args, "instance", None)),
+        },
         slice_hint=slice_hint,
         # paged_spill is the "--limit/--offset to page" spill hint, set by the
         # commands (function list/search) that page bridge-side (#59).
