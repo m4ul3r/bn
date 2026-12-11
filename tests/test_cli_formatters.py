@@ -3724,9 +3724,6 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
     this run did`) otherwise hides every other counter's rendering behind it.
     """
     sites = _count_helper_sites()
-    # A disappearing read silently takes a case out of the differential.
-    # Review the skipped pairs below when adding or removing a counter.
-    assert len(sites) == 48, sorted(sites)
     keys_by_renderer = collections.defaultdict(set)
     for name, key in sites:
         keys_by_renderer[name].add(key)
@@ -3762,7 +3759,7 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
             return {"items": [], key: probe}
         return {**copy.deepcopy(ctx), key: probe}
 
-    fabricated, checked = [], 0
+    fabricated, checked = [], set()
     fragments, not_stated = set(), set()
     for name, key in sorted(sites):
         render = renderers.get(name)
@@ -3778,14 +3775,38 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
         if rendered[0] == rendered[7]:
             not_stated.add(f"{name}.{key}")
             continue
-        checked += 1
+        checked.add(f"{name}.{key}")
         impersonated = [str(probe) for probe in (0, 7)
                         if rendered["many"] == rendered[probe]]
         if impersonated:
             fabricated.append(
                 f"{name}({key}) renders an unreadable counter exactly like "
                 f"{'/'.join(impersonated)}: {rendered['many']!r}")
-    assert checked, "no harvested pair states a count, so this proves nothing"
+    # Pin the reviewed reads by identity, not population size: a new read
+    # must not compensate for a lost one. Probe every discovered pair above,
+    # so additions that state their counts safely need no exemption or repin.
+    required = {
+        "_render_data_symbols_text.offset", "_render_data_symbols_text.total",
+        "_render_function_count_text.count", "_render_imports_summary_text.self_defined_excluded",
+        "_render_instance_gc_text.last_used_removed", "_render_instance_gc_text.logs_removed",
+        "_render_instance_gc_text.registries_purged", "_render_instance_gc_text.sockets_removed",
+        "_render_mutation_summary_text.reverted_count",
+        "_render_name_address_list_text.library_unattributed",
+        "_render_name_address_list_text.self_defined_excluded",
+        "_render_project_files_text.files", "_render_project_files_text.folders",
+        "_render_project_files_text.offset", "_render_project_files_text.total",
+        "_render_project_init_text.candidate_libraries",
+        "_render_spill_gc_text.bytes", "_render_spill_gc_text.candidate_bytes",
+        "_render_spill_gc_text.candidate_count", "_render_spill_gc_text.files",
+        "_render_spill_gc_text.kept_count", "_render_spill_gc_text.reclaimed_bytes",
+        "_render_spill_gc_text.removed_count",
+        "_render_target_info_annotations_text.analyst_symbols",
+        "_render_target_info_annotations_text.comments",
+        "_render_target_info_annotations_text.function_comments",
+        "_render_target_info_annotations_text.placeholder_symbols",
+        "_render_target_info_annotations_text.user_symbols",
+    }
+    assert required <= checked, f"count probes lost: {sorted(required - checked)}"
     assert not fabricated, (
         "these render an unreadable counter byte-identically to a real number, "
         f"so the disclosure arrives after the decision: {fabricated}")
