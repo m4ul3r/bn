@@ -352,7 +352,9 @@ bn imports
 
 `bn function search` stays case-insensitive substring matching by default. Add `--regex` when you need regular expressions. `bn function list` and `bn function search` both accept `--min-address` and `--max-address` to filter by function start address.
 
-`bn callsites` is the direct-call lane for exact return-address recovery. It reports both the native `call_addr` and the post-call `caller_static`, where `caller_static = call_addr + instruction_length`. Scope it with `--within <function>` or `--within-file <path>`; the file format is one function identifier per non-empty line, with `#` comments ignored.
+`bn callsites` reports the native `call_addr` and, for ordinary calls, the post-call `caller_static = call_addr + instruction_length`. A tail jump (`call_kind: tailcall`) creates no return site, so `caller_static` is `null`. Use `--compact` for one text line per site: `caller_static | containing function @ address | HLIL statement`. A tail call shows its jump address beside `null`. JSON and NDJSON retain full detail.
+
+Scope the search with `--within <function>` or `--within-file <path>`; the file format is one function identifier per non-empty line, with `#` comments ignored. If code references a function without calling it directly, use `bn xrefs <function>` to inspect those references.
 
 Each callsite row also includes:
 
@@ -362,6 +364,8 @@ Each callsite row also includes:
 - `pre_branch_condition`: the nearest enclosing pre-call HLIL condition when it can be recovered confidently, otherwise `null`
 
 `hlil_statement` is intentionally local-or-null. If the best available HLIL mapping expands to a broad whole-function or multi-statement blob, `bn callsites` suppresses it instead of returning noisy context.
+
+When a data name denotes both one local definition and one import slot, `bn read`, `bn data vars` and data-symbol `bn xrefs` prefer the definition and report the slot address (`import_address`). Pass that address to inspect the slot instead. For `bn data retype`, choose an address explicitly when the name is ambiguous.
 
 ## Project Commands
 

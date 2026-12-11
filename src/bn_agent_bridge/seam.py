@@ -989,7 +989,8 @@ class BridgeContext:
             matches.append(symbol)
         return matches
 
-    def _resolve_address_operand(self, bv, value: Any) -> tuple[int, dict[str, Any] | None]:
+    def _resolve_address_operand(self, bv, value: Any, *,
+                                 prefer_definition: bool = False) -> tuple[int, dict[str, Any] | None]:
         """``(address, resolved_symbol)`` for an operand that takes an address
         (#1042 item 2): `read`, `data vars`, `data retype`, xrefs' data fallback.
 
@@ -997,8 +998,10 @@ class BridgeContext:
         None). A NAME resolves through the symbol table, data symbols first --
         these surfaces read data, and an import is a data slot and a stub under
         one spelling -- then function symbols. Several addresses under the one
-        winning kind are refused by name rather than picked. Only when NO symbol
-        carries the name (in any case) does a rendered `data_<hex>`/`sub_<hex>`
+        winning kind are refused by name rather than picked, except when a read
+        explicitly prefers a single data definition over its import slot. Writes
+        still require an unambiguous address. Only when NO symbol carries the name
+        (in any case) does a rendered `data_<hex>`/`sub_<hex>`
         placeholder resolve to the address it spells, and only if that address
         holds what the prefix claims -- mapped bytes for `data_`, a function
         start for `sub_`: a user may have named something `data_420010`, and
@@ -1025,6 +1028,12 @@ class BridgeContext:
         # the slot instead of refusing two "data" addresses.
         external = [s for s in symbols if _symbol_kind(s) == "ExternalSymbol"]
         data = [s for s in symbols if "Function" not in _symbol_kind(s) and s not in external]
+        if prefer_definition and len(data) == 2 and data[0].address != data[1].address:
+            pair = {_symbol_kind(s): int(s.address) for s in data}
+            if "DataSymbol" in pair and "ImportAddressSymbol" in pair:
+                address = pair["DataSymbol"]
+                return address, {"name": text, "kind": "data", "address": hex(address),
+                                 "import_address": hex(pair["ImportAddressSymbol"])}
         functions = [s for s in symbols if "Function" in _symbol_kind(s)]
         for kind, group in (("data", data), ("function", functions), ("data", external)):
             addresses = {int(s.address) for s in group}

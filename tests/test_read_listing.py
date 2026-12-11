@@ -1625,6 +1625,36 @@ def _null_statement_population(count: int, callee_addr: int = 0x5A10):
     return bv, callers
 
 
+def test_callsites_tail_jump_has_no_return_address(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, callers = _null_statement_population(2)
+    callers[1].low_level_il = [[_FakeLLILInstruction(
+        0x501010, _FakeConstPtr(0x5a10), operation="LLIL_TAILCALL")]]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    normal, tail = instance._callsites(None, "send_status", within_identifiers=[])["items"]
+    assert normal["caller_static"] == "0x500014"
+    assert tail["call_kind"] == "tailcall" and tail["call_addr"] == "0x501010"
+    assert tail["caller_static"] is None
+
+
+def test_callsites_code_reference_without_a_call_points_to_xrefs(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, callers = _null_statement_population(1)
+    callers[0].low_level_il = [[_FakeLLILInstruction(
+        0x500010, _FakeConstPtr(0x5a10), operation="LLIL_SET_REG")]]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    result = instance._callsites(None, "send_status", within_identifiers=[])
+    assert result["total"] == 0 and "`bn xrefs 0x5a10`" in result["note"]
+    scoped = instance._callsites(None, "send_status", within_identifiers=["handler_00"])
+    assert "note" not in scoped
+    unused = instance._callsites(None, "handler_00", within_identifiers=[])
+    assert "note" not in unused
+
+
 def _counting_decompile_text(monkeypatch, bridge, rendered: list[int]):
     """Replace the pseudo-C renderer with one that records WHICH function it was
     asked to render. Counting renders is the only way to see this contract: the

@@ -923,6 +923,40 @@ def test_callsites_routes_within_scope_and_renders_text(fake_transport, capsys):
             assert value == str(row[key]), key
 
 
+def test_callsites_compact_is_one_line_per_site_without_changing_json(fake_transport, capsys):
+    caller = {"name": "_Z4showv", "display_name": "show()", "address": "0x2200"}
+    rows = [
+        {"containing_function": caller, "call_addr": "0x2204", "caller_static": "0x2208",
+         "hlil_statement": "paint(\nlabel)", "previous_instructions": [{"text": "setup"}]},
+        {"containing_function": caller, "call_addr": "0x2210", "caller_static": None,
+         "call_kind": "tailcall", "hlil_statement": None, "hlil_statement_reason": "no_hlil_mapping"},
+    ]
+    calls = fake_transport({"callsites": {"ok": True, "result": {
+        "items": rows, "total": 3, "offset": 1, "has_more": False}}})
+    argv = ["callsites", "paint", "--compact", "--offset", "1", "-t", "active"]
+    assert bn.cli.main(argv) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:2] == [
+        r"0x2208 | show() @ 0x2200 | paint(\nlabel)",
+        "null [tailcall @ 0x2210] | show() @ 0x2200 | null (no_hlil_mapping)",
+    ]
+    assert "showing 2 of 3 callsites" in lines[-1]
+    assert bn.cli.main([*argv, "--mangled"]) == 0
+    assert "_Z4showv @ 0x2200" in capsys.readouterr().out
+    assert bn.cli.main([*argv, "--context", "2", "--format", "json"]) == 0
+    assert calls[-1]["params"]["context"] == 2
+    assert json.loads(capsys.readouterr().out)["items"] == rows
+
+
+def test_callsites_routes_empty_code_reference_hint(fake_transport, capsys):
+    fake_transport({"callsites": {"ok": True, "result": {
+        "items": [], "total": 0, "note": "Inspect `bn xrefs 0x2200`."}}})
+    assert bn.cli.main(["-i", "demo", "-t", "demo.so", "callsites", "show", "--compact"]) == 0
+    output = capsys.readouterr().out
+    assert "(no callsites)" in output
+    assert "`bn -i demo -t demo.so xrefs 0x2200`" in output
+
+
 _WIDGET = {"name": "_ZN4demo6Widget6handleEi", "display_name": "demo::Widget::handle",
            "address": "0x402a4c"}
 

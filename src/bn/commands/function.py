@@ -914,7 +914,7 @@ def _load_within_identifiers(path: Path) -> list[str]:
     return identifiers
 
 
-@command("callsites", help="Find direct native callsites and exact caller_static addresses (all callers by default)",
+@command("callsites", help="Find direct native calls and tail calls (all callers by default)",
          target=True, paged=True,
          prefer_when="exact caller->callsite address mapping; "
                      "use xrefs for general or data cross-references",
@@ -924,7 +924,9 @@ def _load_within_identifiers(path: Path) -> list[str]:
              arg("--context", type=_non_negative_int, default=3,
                  help="Number of previous and next instructions to include around each callsite"),
              arg("--caller-static", action="store_true",
-                 help="Prefer caller_static-first text output for return-address mapping workflows"),
+                 help="Show caller_static first in text (null for a tail call)"),
+             arg("--compact", action="store_true",
+                 help="One text line per site: caller_static | containing function | HLIL statement"),
              mangled_arg(),
          ],
          mutex_groups=[
@@ -950,7 +952,7 @@ def _callsites(args: argparse.Namespace) -> int:
     params: dict[str, Any] = {
         "callee": args.callee,
         "within_identifiers": within_identifiers,
-        "context": args.context,
+        "context": 0 if args.compact and args.format == "text" else args.context,
         "caller_static": bool(args.caller_static),
     }
     # #824: unconditional, like the sibling paged reads.
@@ -968,6 +970,7 @@ def _callsites(args: argparse.Namespace) -> int:
         text_renderer=lambda value: _render_callsites_text(
             value,
             prefer_caller_static=bool(args.caller_static),
+            compact=args.compact,
             mangled=bool(args.mangled),
             scoped=bool(within_identifiers),
         ),

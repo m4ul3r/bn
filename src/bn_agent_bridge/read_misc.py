@@ -1477,7 +1477,7 @@ def _data_vars(ctx, selector: str | None, *, start=None, end=None, at=None, limi
     resolved_symbols: list[dict[str, Any]] = []
 
     def _operand(value):
-        address, resolved = ctx._resolve_address_operand(bv, value)
+        address, resolved = ctx._resolve_address_operand(bv, value, prefer_definition=True)
         if resolved:
             resolved_symbols.append(resolved)
         return address
@@ -1623,7 +1623,7 @@ def _read(ctx, selector: str | None, address, length: int):
     # #1042 item 2: `bn read sock_path 8` -- a symbol name, or the
     # `data_<hex>` a decompile printed, resolves through the one shared
     # resolver `xrefs` uses, and the result says how it resolved.
-    addr, resolved = ctx._resolve_address_operand(bv, address)
+    addr, resolved = ctx._resolve_address_operand(bv, address, prefer_definition=True)
     if length < 0:
         raise RuntimeError(f"read length must be non-negative, got {length}")
     requested_length = length

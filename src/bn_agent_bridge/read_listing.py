@@ -278,7 +278,9 @@ def _callsites_within_function(ctx, bv, callee, func, *, context: int,
         call_kind = "tailcall" if "TAILCALL" in op_name else "call"
 
         instruction_length = il_format._instruction_length(bv, call_addr, arch=func_arch)
-        caller_static = call_addr + instruction_length
+        # A tail jump reuses its caller's return address; the following byte
+        # is not a return site for this call.
+        caller_static = None if call_kind == "tailcall" else hex(call_addr + instruction_length)
         # #816: a recovered call whose address is absent from this function's
         # structured-disasm index (the block walk never decoded an entry here --
         # a decode hole, or a call the walk's block ranges do not cover) used to
@@ -327,7 +329,7 @@ def _callsites_within_function(ctx, bv, callee, func, *, context: int,
                 "call_addr": hex(call_addr),
                 "call_kind": call_kind,
                 "instruction_length": instruction_length,
-                "caller_static": hex(caller_static),
+                "caller_static": caller_static,
                 "call_instruction": call_instruction,
                 "previous_instructions": previous,
                 "next_instructions": next_instructions,
@@ -931,6 +933,13 @@ def _callsites(
             **data_ref_fields,
         }
     )
+    if not rows and scope_functions and not within_identifiers:
+        # The unscoped enumeration found code references, not necessarily calls.
+        # Don't infer an address take (or an indirect caller) from a reference.
+        result["note"] = (
+            "Code references need not be calls. Inspect uses of the callee's "
+            f"address with `bn xrefs {hex(int(callee.start))}`."
+        )
     _attach_callsite_excerpts(bv, result["items"])
     return result
 
