@@ -1279,48 +1279,32 @@ def _import_source(requested: Path, root: str | None) -> tuple[Path, bool]:
     named through a directory alias, and collapsing `..` before following
     the preceding link would change the source.
     """
-    if root:
-        if not os.path.isabs(root) or "\0" in root:
-            raise RuntimeError("project_import: invalid recorded rootfs directory")
-        base = Path(root)
-        absolute = requested.absolute()
-        if absolute.is_relative_to(base):
-            relative = absolute.relative_to(base)
-        else:
-            relative = None
-            for parent in reversed(absolute.parents):
-                resolved = parent.resolve()
-                if resolved.is_relative_to(base):
-                    refuse_raw_project_path(parent, "import")
-                    relative = resolved.relative_to(base) / absolute.relative_to(parent)
-                    break
-        if relative is not None:
-            # The writer records a canonical root. If that directory has
-            # since become a link, even the first lookup could leave it.
-            if base.resolve() != base:
-                raise RuntimeError(f"project_import: recorded rootfs {root} now resolves elsewhere")
-            followed_link = False
+    if not root:
+        refuse_raw_project_path(requested, "import")
+        return requested.resolve(), requested.is_symlink()
+    if not os.path.isabs(root) or "\0" in root or os.path.normpath(root) != root:
+        raise RuntimeError("project_import: invalid recorded rootfs directory")
+    followed_link = False
 
-            def check_storage(candidate: Path) -> None:
-                if (ancestor := _storage_ancestor(candidate)) is not None:
-                    raise RuntimeError(_STORAGE_REFUSALS["import"].format(
-                        path=requested, project=ancestor))
+    def check_storage(candidate: Path) -> None:
+        if (ancestor := _storage_ancestor(candidate)) is not None:
+            raise RuntimeError(_STORAGE_REFUSALS["import"].format(
+                path=requested, project=ancestor))
 
-            def check_link(path: str, leaf: bool) -> None:
-                nonlocal followed_link
-                check_storage(Path(path))
-                followed_link |= leaf
+    def check_link(path: str, leaf: bool) -> None:
+        nonlocal followed_link
+        check_storage(Path(path))
+        followed_link |= leaf
 
-            try:
-                source = Path(_resolve_in_root(root, str(relative), on_link=check_link))
-            except OSError as exc:
-                raise RuntimeError(
-                    f"project_import: cannot resolve {requested} inside rootfs {root}: "
-                    f"{exc.strerror}") from exc
-            check_storage(source)
-            return source, followed_link
-    refuse_raw_project_path(requested, "import")
-    return requested.resolve(), requested.is_symlink()
+    try:
+        source = Path(_resolve_in_root(
+            root, str(requested.absolute()), from_host=True, on_link=check_link))
+    except OSError as exc:
+        raise RuntimeError(
+            f"project_import: cannot resolve {requested} (links inside rootfs {root} "
+            f"are root-relative): {exc.strerror}") from exc
+    check_storage(source)
+    return source, followed_link
 
 
 def project_import(

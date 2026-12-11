@@ -264,15 +264,20 @@ _ELF_MAGIC = b"\x7fELF"
 
 
 def _resolve_in_root(
-    root: str, rel: str, *, on_link: Callable[[str, bool], None] | None = None,
+    root: str, rel: str, *, from_host: bool = False,
+    on_link: Callable[[str, bool], None] | None = None,
 ) -> str:
     """Resolve an existing firmware path without letting the host follow links.
 
+    With ``from_host``, start at the host's ``/`` and switch permanently to
+    firmware semantics as soon as a component reaches the canonical root,
+    including in a symlink expansion. Both legs share the same link limit.
     An importer can check each link's location before following it. The
     second argument is true for a leaf link, false for a directory prefix.
     """
     if _invalid_path(rel):
         raise OSError(errno.EINVAL, "embedded NUL in firmware path")
+    anchor = "/" if from_host else root
     pending = deque(rel.split("/"))
     parts: list[str] = []
     links = 0
@@ -283,12 +288,16 @@ def _resolve_in_root(
             continue
         if part == "..":
             if not parts:
+                if anchor != root:  # /.. is / on the host
+                    continue
                 raise OSError(errno.EXDEV, "resolves outside the root", rel)
             parts.pop()
             continue
-        path = os.path.join(root, *parts, part)
+        path = os.path.join(anchor, *parts, part)
         mode = os.lstat(path).st_mode
         if stat.S_ISLNK(mode):
+            if anchor != root and (path == root or root.startswith(path + "/")):
+                raise OSError(errno.ESTALE, f"recorded rootfs {root} now resolves elsewhere", path)
             links += 1
             if links > 40:
                 raise OSError(errno.ELOOP, "too many firmware symlinks", rel)
@@ -301,8 +310,12 @@ def _resolve_in_root(
             continue
         if pending and not stat.S_ISDIR(mode):
             raise OSError(errno.ENOTDIR, "not a directory", path)
-        parts.append(part)
-    return os.path.join(root, *parts)
+        if anchor != root and path == root:
+            anchor = root
+            parts.clear()
+        else:
+            parts.append(part)
+    return os.path.join(anchor, *parts)
 
 
 def _resolved_path(root: str, rel: str) -> str | None:

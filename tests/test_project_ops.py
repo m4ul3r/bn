@@ -1271,6 +1271,51 @@ def test_project_import_rebases_absolute_links_under_the_recorded_root_1096(
     assert Path(manager.resolve_file("/record").path_on_disk).read_bytes() == b"firmware"
 
 
+@pytest.mark.parametrize("leaf_alias", [False, True])
+def test_project_import_switches_roots_during_host_link_expansion_1096(
+    po, populated, tmp_path, leaf_alias,
+):
+    manager, project, _ = populated
+    root = tmp_path / "image"
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "player").write_bytes(b"host")
+    firmware = root / host.relative_to("/") / "player"
+    firmware.parent.mkdir(parents=True)
+    firmware.write_bytes(b"firmware")
+    (root / "sbin").symlink_to(host)
+    project.query_metadata = lambda key: {"version": 1, "root": str(root), "libs": {}}
+    # Expanding either host alias reaches image before sbin. Resolving the
+    # alias wholesale would follow sbin's absolute link on the host.
+    tools = tmp_path / "tools"
+    if leaf_alias:
+        tools.symlink_to("image/sbin/player")
+        source = tools
+    else:
+        tools.symlink_to(root / "sbin")
+        source = tools / "player"
+    row = po.project_import(_bridge_with_rows(manager, []), str(source))
+    assert ("source_symlink" in row) is leaf_alias
+    assert Path(manager.resolve_file(row["id"]).path_on_disk).read_bytes() == b"firmware"
+
+
+def test_project_import_shares_link_limit_across_root_boundary_1096(po, populated, tmp_path):
+    manager, project, _ = populated
+    root = tmp_path / "image"
+    root.mkdir()
+    project.query_metadata = lambda key: {"version": 1, "root": str(root), "libs": {}}
+    bridge = _bridge_with_rows(manager, [])
+    (root / "player").write_bytes(b"firmware")
+    (tmp_path / "tools").symlink_to(root / "link0")
+    for i in range(39):
+        (root / f"link{i}").symlink_to(f"link{i + 1}" if i < 38 else "player")
+    row = po.project_import(bridge, str(tmp_path / "tools"))
+    assert Path(manager.resolve_file(row["id"]).path_on_disk).read_bytes() == b"firmware"
+    (tmp_path / "extra").symlink_to("tools")
+    with pytest.raises(RuntimeError, match="too many .*symlinks"):
+        po.project_import(bridge, str(tmp_path / "extra"))
+
+
 @pytest.mark.parametrize("target", ["absolute", "escape", "loop", "project"])
 def test_project_import_never_falls_back_to_host_bytes_1096(po, populated, tmp_path, target):
     manager, project, _ = populated
