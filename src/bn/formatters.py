@@ -2982,6 +2982,11 @@ def _render_name_address_list_text(value: Any, *, mangled: bool = False) -> str:
         note = ("// the payload's self-defined-excluded count is not a number "
                 "that can be read (use --format json)")
         body = note if body == _EMPTY_RESULT else f"{body}\n{note}"
+    collapsed = _stated_count(value, "duplicates_collapsed")
+    if collapsed != "0":
+        note = (f"// {collapsed} duplicate symbol record(s) collapsed "
+                "(one row per address + raw name + kind)")
+        body = note if body == _EMPTY_RESULT else f"{body}\n{note}"
     # #969: `library: null` rows are imports no ELF symbol version binds to a
     # library; name the DT_NEEDED list they can come from, so the null points at
     # the answer rather than reading as "no dependency".
@@ -4496,7 +4501,8 @@ def _render_cfg_text(value: Any) -> str:
     parts = [f"{func.get('name', '?')} @ {func.get('address', '?')} ({value.get('view', '?')})"]
     for warning in _field_list(value, "warnings"):
         parts.append(f"// {warning}")
-    for block in _field_list(value, "blocks"):
+    blocks = _field_list(value, "blocks")
+    for block in blocks:
         parts.append("")
         if not isinstance(block, dict):
             parts.append(f"block {block!r}")
@@ -4519,6 +4525,19 @@ def _render_cfg_text(value: Any) -> str:
         # known successors and undetermined ones.
         if block.get("undetermined_edges"):
             parts.append("  -> <undetermined> (analysis could not resolve the successors)")
+    if "total_blocks" in value:
+        total = _stated_count(value, "total_blocks")
+        matched = _stated_count(value, "matched_blocks")
+        offset = _stated_count(value, "offset")
+        returned = _stated_count(value, "returned")
+        window = _field_list(value, "address_window")
+        if window or offset != "0" or returned != total or "?" in (total, matched, returned):
+            scope = f"{matched} in window {':'.join(map(str, window))}" if window else matched
+            line = (f"// showing {returned} block(s) from offset {offset} of {scope} "
+                    f"(function has {total})")
+            if _flag_field(value, "has_more") and "?" not in (offset, returned) and blocks:
+                line += f"; rerun with --offset {int(offset) + len(blocks)} for the next page"
+            parts.extend(("", line))
     return "\n".join(parts)
 
 
@@ -4613,8 +4632,7 @@ def _render_resolved_symbol_notes(value: Any) -> str:
 
 @_discloses
 def _render_data_symbols_text(value: Any) -> str:
-    """Render the data_symbols listing, with a paging footer when the caller
-    asked for a bounded page (`--limit`/`--offset`) and more remain."""
+    """Render named data symbols with the shared page footer."""
     if not isinstance(value, dict):
         return _render_fallback_text(value)
     syms = _field_list(value, "items")  # #275: was `syms`
@@ -4632,20 +4650,8 @@ def _render_data_symbols_text(value: Any) -> str:
     body = "\n".join(
         f"{sym.get('a', '?')}  {sym.get('n', '')}" if isinstance(sym, dict) else f"  {sym!r}"
         for sym in syms)
-    if value.get("has_more"):
-        # Reaches arithmetic, so it goes through the count choke point rather
-        # than a silent default: one count contract, not two (#619).
-        shown = _count_field(value, "offset") + len(syms)
-        if _field_skewed("offset"):
-            # An ACTIONABLE number: a resume offset fabricated from an
-            # unreadable page position sends a pager back over a window it
-            # already read, or loops it on page one (#722's harm class).
-            body += (f"\n// showing {len(syms)} of {value.get('total', '?')}"
-                     f"; page position unreadable -- re-read with --format json")
-        else:
-            body += (f"\n// showing {shown} of {value.get('total', '?')}"
-                     f"; resume with --offset {shown}")
-    return body
+    footer = _paging_footer(value, syms, _field_skewed("items"))
+    return body if footer is None else f"{body}\n\n{footer}"
 
 
 @_discloses

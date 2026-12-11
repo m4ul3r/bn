@@ -1713,6 +1713,33 @@ def test_imports_external_dedups_against_got_only_imports(monkeypatch):
     assert result["total"] == 2                        # not 3 (no double-list)
 
 
+def test_exports_collapse_a_definition_listed_twice_and_count_it(monkeypatch):
+    """Namespace duplicates collapse, but aliases and other kinds remain."""
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fake_bn = sys.modules["binaryninja"]
+
+    def handler():
+        return fake_bn.Symbol(fake_bn.SymbolType.FunctionSymbol, 0x1000, "on_packet",
+                              binding=fake_bn.SymbolBinding.GlobalBinding)
+
+    data = fake_bn.Symbol(fake_bn.SymbolType.DataSymbol, 0x1000, "on_packet",
+                          binding=fake_bn.SymbolBinding.GlobalBinding)
+    alias = handler()
+    alias.raw_name = "on_packet_v2"
+    bv = _FakeBV(symbols=[handler(), handler(), alias, data])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    result = instance._exports(None)
+    assert [(it["raw_name"], it["kind"]) for it in result["items"]] == [
+        ("on_packet", "function"), ("on_packet_v2", "function"), ("on_packet", "data")]
+    assert (result["total"], result["duplicates_collapsed"]) == (3, 1)
+    page = instance._exports(None, offset=1, limit=2)
+    assert page["items"] == result["items"][1:] and not page["has_more"]
+    counted = instance._exports(None, count_only=True)
+    assert (counted["count"], counted["total"], counted["duplicates_collapsed"]) == (3, 3, 1)
+
+
 def test_exports_lists_global_weak_definitions_only(monkeypatch):
     """`bn exports` lists global/weak definitions from any symbol table;
     local definitions are excluded, without proving loader visibility (#921)."""

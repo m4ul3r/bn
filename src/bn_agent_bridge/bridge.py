@@ -5628,7 +5628,11 @@ def _bind_possible_values(bridge, params, target):
 
 @op("cfg", lock="read")
 def _bind_cfg(bridge, params, target):
-    return bridge._cfg(target, params["identifier"], view=str(params.get("view", "asm")))
+    return bridge._cfg(
+        target, params["identifier"], view=str(params.get("view", "asm")),
+        offset=params.get("offset", 0), limit=params.get("limit"),
+        address_window=params.get("address_window"),
+    )
 
 
 @op("data_vars", lock="read")

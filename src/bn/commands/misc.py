@@ -211,7 +211,11 @@ def _plain_count_text(label: str, value: Any) -> str:
 
 @_discloses
 def _exports_count_text(value: Any) -> str:
-    return _plain_count_text("Total exports", value)
+    line = _plain_count_text("Total exports", value)
+    collapsed = _stated_count(value, "duplicates_collapsed")
+    if collapsed != "0":
+        line += f" ({collapsed} duplicate symbol record(s) collapsed)"
+    return line
 
 
 @_discloses
@@ -287,7 +291,8 @@ _EXPORT_ARGS = [
         "--count",
         action="store_true",
         default=False,
-        help="Count global/weak definitions from any symbol table, not loader-visible exports",
+        help="Count unique global/weak definitions by address, raw name and kind "
+             "across all symbol tables, not loader-visible exports",
     ),
     mangled_arg(),
 ]

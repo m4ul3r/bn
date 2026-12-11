@@ -914,6 +914,17 @@ def test_render_data_symbols_empty_page_past_the_end_discloses_the_total():
     assert "past the end" in out
 
 
+def test_data_symbols_footer_states_the_rows_shown_and_the_next_offset():
+    # the second page of three printed "showing 6 of 21" -- the next
+    # offset where the row count belongs. The footer is the shared one.
+    from bn.formatters import _render_data_symbols_text
+    page = {"kind": "data_symbols", "items": [{"a": "0x404010", "n": f"g_slot{i}"}
+                                              for i in range(3)],
+            "total": 21, "offset": 3, "limit": 3, "returned": 3, "has_more": True}
+    assert _render_data_symbols_text(page).splitlines()[-1] == (
+        "// showing 3 of 21 (15 more); rerun with --offset 6 or a larger --limit")
+
+
 def test_render_data_symbols_genuinely_empty_view_stays_bare_none():
     # Must-not-fire twin: a view with NO data symbols is not an over-shot page,
     # so it must not grow a spurious "past the end" note.

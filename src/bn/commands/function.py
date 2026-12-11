@@ -738,13 +738,28 @@ def _disasm(args: argparse.Namespace) -> int:
                       "targets are IL instruction indexes (hex), not addresses -- "
                       "first-line addresses collide when one instruction expands to "
                       "several IL blocks; per-line addresses stay real at every level"),
+             arg("--limit", type=_positive_int, metavar="N",
+                 help="Return at most N whole blocks in block-start order (default all); "
+                      "outgoing edges may point outside the page"),
+             arg("--offset", type=_non_negative_int, default=0,
+                 help="Skip this many matching blocks before applying --limit"),
+             arg("--address-window", metavar="A:B",
+                 help="Keep blocks overlapping [A, B) in asm, or containing an instruction "
+                      "address in [A, B) in IL (decimal or 0x-prefixed hex)"),
          ],
          estimable=True)
 def _function_cfg(args: argparse.Namespace) -> int:
+    params: dict[str, Any] = {"identifier": args.identifier, "view": args.view}
+    if args.offset:
+        params["offset"] = args.offset
+    if args.limit is not None:
+        params["limit"] = args.limit
+    if args.address_window is not None:
+        params["address_window"] = args.address_window
     return _call(
         args,
         "cfg",
-        {"identifier": args.identifier, "view": args.view},
+        params,
         require_target=True,
         text_renderer=lambda value: _resolution_note(value) + _render_cfg_text(value),
         stem="cfg",
