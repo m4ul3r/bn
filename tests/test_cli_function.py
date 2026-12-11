@@ -2022,6 +2022,138 @@ def test_function_search_auto_retries_as_regex_when_literal_empty(monkeypatch, c
     assert "regex" in err.lower()
 
 
+@pytest.mark.parametrize("survey", ["--all-targets", "--all-instances"])
+@pytest.mark.parametrize("mode", [[], ["--count"], ["--word"], ["--exact"], ["--regex"]])
+def test_function_search_survey_matches_single_read(monkeypatch, capsys, survey, mode):
+    """#1151: a survey of one view must answer the same question as -t."""
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: [types.SimpleNamespace(instance_id="demo")])
+    monkeypatch.setattr(bn.cli.session_state, "read", lambda: {})
+    searches = []
+
+    def send(op, *, params, instance_id=None, target=None, **kwargs):
+        if op == "list_targets":
+            return {"ok": True, "result": [{"target_id": "view"}]}
+        assert op == "search_functions" and target == "view" and instance_id == "demo"
+        searches.append(params)
+        matches = params["regex"] and params["query"] == "Parse|Render"
+        if params.get("count_only"):
+            return {"ok": True, "result": {"count": int(matches), "total": int(matches)}}
+        items = [{"name": "Render", "address": "0x1000"}] if matches else []
+        return {"ok": True, "result": {"kind": "functions", "items": items, "total": len(items)}}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    query = "Missing|Absent" if "--regex" in mode else "Parse|Render"
+    cmd = ["function", "search", query, "--format", "json", *mode]
+    assert bn.cli.main([*cmd, "-i", "demo", "-t", "view"]) == 0
+    single, single_err = capsys.readouterr()
+    ordinary = searches.copy()
+    searches.clear()
+    route = ["-i", "demo"] if survey == "--all-targets" else []
+    assert bn.cli.main([*cmd, survey, *route]) == 0
+    out, err = capsys.readouterr()
+    row, = json.loads(out)["instances"]
+    assert row["result"] == json.loads(single)
+    assert searches == ordinary
+    retried = not mode or mode == ["--count"]
+    assert row["result"]["regex_fallback"] is retried
+    assert row["result"]["total"] == int(retried)
+    assert len(searches) == (2 if retried else 1)
+    if "--count" in mode:
+        assert row["result"]["count"] == 1
+    assert err == single_err.replace("note: ", "note: instance demo, target view: ")
+    assert ("retried as a regex" if retried else "no regex fallback was attempted") in err
+
+
+def test_function_search_survey_mixes_literal_retry_and_failure(monkeypatch, capsys):
+    targets = ["hit", "retry", "failed", "empty"]
+
+    def send(op, *, params, target=None, **kwargs):
+        if op == "list_targets":
+            return {"ok": True, "result": [{"target_id": t} for t in targets]}
+        if target == "hit":
+            assert not params["regex"]
+            return {"ok": True, "result": {"count": 1, "total": 1}}
+        if not params["regex"]:
+            return {"ok": True, "result": {"count": 0, "total": 0}}
+        if target == "failed":
+            raise bn.cli.BridgeError("search unavailable")
+        count = 3 if target == "retry" else 0
+        return {"ok": True, "result": {"count": count, "total": count}}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    assert bn.cli.main(["function", "search", "Parse|Render", "--all-targets",
+                        "--count", "--format", "json"]) == 0
+    out, err = capsys.readouterr()
+    survey = json.loads(out)
+    assert survey["ok_count"] == 3
+    assert [r["target"] for r in survey["instances"]] == targets
+    hit, retry, failed, empty = survey["instances"]
+    assert hit["result"] == {"count": 1, "total": 1}
+    assert retry["result"] == {"count": 3, "total": 3, "regex_fallback": True}
+    assert not failed["ok"] and "search unavailable" in failed["error"]
+    assert empty["result"] == {"count": 0, "total": 0, "regex_fallback": True}
+    assert [line.split(": ")[1] for line in err.splitlines()] == ["target retry", "target empty"]
+
+
+@pytest.mark.parametrize("query", [
+    "Name[",
+    "Parse{4294967296}",
+    pytest.param("Parse{" + "9" * 5000 + "}", id="long-repeat"),
+    pytest.param("(" * 1000 + "Parse" + ")" * 1000, id="nested-groups"),
+])
+def test_function_search_invalid_pattern_only_fails_literal_misses(monkeypatch, capsys, query):
+    instances = [types.SimpleNamespace(instance_id=i) for i in ("literal", "miss")]
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: instances)
+
+    def send(op, *, params, instance_id, target, **kwargs):
+        assert not params["regex"]
+        count = int(instance_id == "literal")
+        return {"ok": True, "result": {"count": count, "total": count}}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    cmd = ["function", "search", query, "-t", "view", "--count"]
+    assert bn.cli.main([*cmd, "-i", "miss"]) == 2
+    single_err = capsys.readouterr().err
+    assert "invalid regex-like" in single_err and "--exact" in single_err
+
+    assert bn.cli.main([*cmd, "--all-instances", "--format", "json"]) == 0
+    out, err = capsys.readouterr()
+    hit, miss = json.loads(out)["instances"]
+    assert hit["result"]["count"] == 1 and hit["instance"] == "literal"
+    assert miss["target"] == "view" and miss["instance"] == "miss"
+    assert not miss["ok"] and "invalid regex-like" in miss["error"]
+    assert "retried" not in err
+
+
+@pytest.mark.parametrize("timeout,remaining", [("5", 2.0), ("3", 0.0), ("off", None)])
+def test_function_search_survey_retry_spends_only_remaining_budget(
+        monkeypatch, capsys, timeout, remaining):
+    now = 100.0
+    monkeypatch.setenv("BN_REQUEST_TIMEOUT", timeout)
+    monkeypatch.setattr(bn.cli, "time", types.SimpleNamespace(monotonic=lambda: now))
+    retries = []
+
+    def send(op, *, params, **kwargs):
+        nonlocal now
+        if op == "search_functions":
+            if params["regex"]:
+                retries.append((kwargs["resolved"], kwargs["timeout"]))
+            else:
+                now += 3.0
+        return _literal_zero_regex_match(op, params=params, **kwargs)
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    rc = bn.cli.main(["function", "search", "Parse|Process|Decode", "--all-targets"])
+    out, err = capsys.readouterr()
+    if remaining == 0:
+        assert rc == 2 and not retries
+        assert "BN_REQUEST_TIMEOUT" in out
+    else:
+        assert rc == 0 and retries == [(True, remaining)]
+        assert "Process" in out
+        assert 'target 1:1:1: "Parse|Process|Decode"' in err
+
+
 def test_function_search_no_retry_when_literal_matches(monkeypatch, capsys):
     """A metachar query that DOES match literally must not be re-run as regex."""
     seen = []
