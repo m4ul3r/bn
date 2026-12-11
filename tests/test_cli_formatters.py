@@ -6364,9 +6364,10 @@ def test_no_renderer_mutates_the_payload_it_was_handed():
 #   * ITS DIFFERENTIAL, which is the part that cannot go stale:
 #     `test_no_renderer_states_a_count_it_could_not_read_as_a_real_number`
 #     harvests every `(renderer, literal key)` the module reads through a count
-#     helper and requires the rendered BODY of an unreadable counter to
-#     match neither a real 0 nor a real 7. It bounds the number of unprobed
-#     fragments and requires a minimum number of actual differentials.
+#     helper and bounds how many may go untested. It requires the rendered
+#     BODY of an unreadable counter to match neither a real 0 nor a real 7.
+#     If an exclusion budget is exceeded, every pair excluded from
+#     the differential is named with the reason it left.
 #   * THE RESIDUE INVENTORY. `test_the_raw_count_residue_is_exactly_this_big`
 #     counts the raw numeric spellings that remain -- `<lookup> or 0`,
 #     `.get(<literal>, 0)`, `int(<lookup>)` -- so a NEW raw count read arrives
