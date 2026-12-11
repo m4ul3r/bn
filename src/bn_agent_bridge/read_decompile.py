@@ -453,26 +453,25 @@ def _flattened_guard_warning(bv, func) -> dict[str, Any] | None:
     sites.sort()
     where = ", ".join(hex(a) for a in sites[:3]) + (
         f" +{len(sites) - 3} more" if len(sites) > 3 else "")
-    # #1058 item 12: a printed command runs as printed. It names the function's
-    # own ENTRY, not a select site: `bn disasm` resolves an interior address by
-    # containment and refuses one inside a block two functions share (a select
-    # in a shared tail), while the entry always resolves and lists the same
-    # code. The sites are the addresses to look for in that listing; text mode
-    # shows the first three, JSON carries them all.
+    # A shared tail can make function lookup at a site ambiguous. Linear
+    # decoding needs no unique owner and starts at a known instruction here.
+    # Keep the entry listing for the preceding instructions and other sites.
+    window = f"bn disasm {hex(sites[0])} --linear 16"
     entry = hex(int(func.start))
     return _warning_row(
         "select",
         f"branch-free {names} at {where}: a guard there may read as a ternary or "
-        f"flag math; confirm it in `bn disasm {entry}`",
+        f"flag math; first site: `{window}`; full function: `bn disasm {entry}`",
         f"branch-free conditional(s) in this function ({names}): Pseudo-C "
         f"renders these as ternaries, folds them into one compound condition, "
         f"or decomposes them into raw flag arithmetic (`v`/`z`/`n` locals) -- "
         f"a two-sided range guard can come out as none of the three shapes a "
         f"reader is looking for, so a bound that IS enforced can read as one "
-        f"that never fires. Confirm each site ({where}; `--format json` lists "
-        f"every one under `warning_rows[].addresses`) in this function's "
-        f"listing, `bn disasm {entry}`, before concluding on an "
-        f"off-by-one, truncation or missing check.",
+        f"that never fires. `{window}` shows a short window starting at the "
+        f"first site, independent of function boundaries. Use `bn disasm {entry}` "
+        f"for the preceding context and check each site ({where}; `--format json` "
+        f"lists every one under `warning_rows[].addresses`) before concluding "
+        f"on an off-by-one, truncation or missing check.",
         addresses=[hex(a) for a in sites],
     )
 
@@ -1269,8 +1268,8 @@ def _read_only_data(bv, address: int) -> bool:
 
 
 def _undefined_c_string(bv, address: int, *, min_length: int) -> str | None:
-    """The printable NUL-terminated string at *address*, when BN defined none
-    and it is at least *min_length* characters long."""
+    """Printable bytes up to the first NUL where BN defined no string.
+    Neither the bytes nor a guessed parameter type establish a C string."""
     if bv.get_string_at(address) is not None:
         return None
     var = bv.get_data_var_at(address)
@@ -1360,8 +1359,8 @@ def _libc_char_pointer(bv, raw_name: str, index: int, memo: dict[str, Any]) -> b
 
 
 def _raw_string_pointer_findings(bv, func, text: str) -> dict[int, tuple[str, list[int]]]:
-    """Call arguments rendered as a raw address that point at a short C
-    string BN never defined (#970): ``{address: (value, [call addresses])}``.
+    """Preview printable bytes at raw call arguments (#970, #1019):
+    ``{address: (value, [call addresses])}``.
 
     BN's string scan has a minimum length, so `" -n"` in `s << "cat " << f <<
     " -n"` stays an untyped address: decompile prints `0x402ae0` and `strings`
@@ -1371,13 +1370,13 @@ def _raw_string_pointer_findings(bv, func, text: str) -> dict[int, tuple[str, li
 
     Printable bytes before a NUL are weak evidence on their own: an `int[]`, a
     UTF-16 string and a struct all start that way (#985 review). So a run is
-    reported at any length only when the callee takes a `char *` there, and
-    otherwise only from `_UNTYPED_STRING_MIN` characters.
+    worth showing even below `_UNTYPED_STRING_MIN` only with a `char *` hint.
+    The hint controls noise, not the interpretation of the bytes.
 
     Each call is judged on its own (#1045 review round 3): the calls listed
     for an address are the ones that themselves pass this rule, so a note on
     one call's line never rests on another call's evidence.
-    Read-only: defining the string is the caller's choice (`bn data retype`)."""
+    """
     try:
         mlil = getattr(func, "mlil", None) or getattr(func, "medium_level_il", None)
         instructions = list(mlil.instructions) if mlil is not None else []
@@ -1438,10 +1437,9 @@ def _raw_string_pointer_note(bv, func, text: str,
         found = _raw_string_pointer_findings(bv, func, text)
     if not found:
         return None
-    rows = [f"{hex(a)} = {_c_quote(v)} (call at {hex(calls[0])})"
+    rows = [f"{_byte_preview(a, v)} (call at {hex(calls[0])})"
             for a, (v, calls) in found.items()]
-    first, (value, _) = next(iter(found.items()))
-    retype = f"bn data retype {hex(first)} 'char[{len(value) + 1}]'"
+    inspect = f"bn read {hex(next(iter(found)))} {_SHORT_STRING_MAX}"
     marked = sum(1 for address in found if address in inline)
     if marked == len(found):
         where = ", each marked inline at its call"
@@ -1452,26 +1450,25 @@ def _raw_string_pointer_note(bv, func, text: str,
     rest = (f"; +{len(found) - 2} more (--explain lists all)" if len(found) > 2 else "")
     return _warning_row(
         "string",
-        f"{len(found)} raw address(es) hold an undefined string{where}: {'; '.join(rows[:2])}"
-        + rest + f"; define with `{retype}`",
-        f"raw string pointer(s): {len(found)} call argument(s) render as an address "
-        f"that holds a NUL-terminated string BN did not define (so `bn strings` does not "
-        f"list it either): {'; '.join(rows)}. "
-        + ("A `/* bn: <address> = \"...\" */` note on a call's line gives the value "
-           "there. " if marked else "")
-        + f"To render it inline, define it: `{retype}`.",
+        f"printable bytes at {len(found)} raw address(es){where}: {'; '.join(rows[:2])}"
+        + rest + f"; inspect with `{inspect}`",
+        f"Possible strings at raw call arguments: {'; '.join(rows)}. "
+        "These previews stop at the first NUL. An integer array or struct can "
+        "start with the same bytes, even when BN infers a `char *` parameter. "
+        f"Check the surrounding bytes (`{inspect}` for the first address) and "
+        "how the callee uses them before assigning a type.",
         strings=[{"address": hex(a), "value": v, "call": hex(calls[0]),
-                  "inline": a in inline}
+                  "evidence": "printable_bytes_before_nul", "inline": a in inline}
                  for a, (v, calls) in found.items()],
     )
 
 
-def _c_quote(value: str) -> str:
+def _byte_preview(address: int, value: str) -> str:
     escaped = (value.replace("\\", "\\\\").replace('"', '\\"')
                .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
                # It goes inside a `/* bn: ... */` note, which a `*/` would end.
                .replace("*/", "*\\/"))
-    return f'"{escaped}"'
+    return f'{hex(address)}: "{escaped}" + NUL'
 
 
 _RESOLVED_JUMP_OPS = ("HLIL_CONST", "HLIL_CONST_PTR", "HLIL_IMPORT", "HLIL_EXTERN_PTR")
@@ -1502,9 +1499,8 @@ def _unresolved_jump_findings(bv, func) -> list[dict[str, Any]]:
     could not follow. Telling the two apart from the IL failed three review
     rounds (a dispatch BN split into its own function, a label stored into a
     global first, an object picked by an index), so this states both and
-    claims neither; the classification is a follow-up. A jump with a
-    successor block (one BN resolved), an import stub and the PLT header are
-    skipped. One row per jump. Never raises."""
+    claims neither. A jump with a successor block (one BN resolved), an
+    import stub and the PLT header are skipped. One row per jump. Never raises."""
     if _is_plt_stub(bv, func):
         return []
     try:
@@ -1601,12 +1597,17 @@ def _unresolved_jump_warning(func, row: dict[str, Any], inline: bool) -> dict[st
     detail = (
         f"unresolved indirect jump at {where} to `{row['target']}`: BN renders it as "
         "`❓ /* jump -> ... */` -- the ❓ marks control flow it could not resolve -- and "
-        "finds no target for it. It is one of two things, and the IL alone does not say "
-        "which. A tail call through a pointer, leaving the function: the callee's "
-        f"arguments are then in the argument registers{regs} at the jump and are not "
-        f"rendered; read them in `bn disasm {where}`, and type the callee (`bn proto "
-        "set '<callee>' '<prototype>'`) or the object the pointer is loaded from so BN can render the call. Or a "
-        "computed goto or jump table BN did not resolve, staying in this function: the "
+        "finds no target for it. A target that looks like a parameter can be a "
+        "label passed into a block BN split off as a function; an indexed load "
+        "can also select an object whose method is called. Check where the target "
+        f"comes from and whether the stack frame is restored before {where} in "
+        f"`bn disasm {hex(int(func.start))}`. Neither clue alone proves the intent. "
+        "One possibility is a tail call through a pointer, leaving the function: "
+        f"look for writes to the argument registers{regs} before the jump. "
+        "The arguments are not rendered; if confirmed, type the callee "
+        "(`bn proto set '<callee>' '<prototype>'`) or the object the pointer is "
+        "loaded from so BN can render the call. Another possibility is a computed "
+        "goto or jump table BN did not resolve, staying in this function: the "
         "code it reaches may not be part of this function's decompile or disassembly. None "
         "of these steps is sure to find the targets: " + "; ".join(steps) + ". Read a "
         "target address's code with `bn disasm <target> --linear 16`."
@@ -1878,7 +1879,7 @@ def _scan_text(text: str, line_parts: list[tuple[str, str]]) -> str:
 def _place_string_notes(func, text: str, line_addresses: list[int | None],
                         line_parts: list[tuple[str, str]],
                         strings: dict[int, tuple[str, list[int]]]) -> tuple[str, set[int]]:
-    """*text* with a `/* bn: 0x400c98 = "a" */` note on the line of each call
+    """*text* with a `/* bn: bytes at ... */` note on the line of each call
     that passes one of *strings* (`_raw_string_pointer_findings`) as a raw
     address (#1038 item 3), and the string addresses so marked. Only the calls
     the findings list for an address -- the ones that passed the rule
@@ -1913,8 +1914,8 @@ def _place_string_notes(func, text: str, line_addresses: list[int | None],
         if comment and not line.endswith(comment):
             continue  # the rendered line is not the one BN tokenised
         head = line[:len(line) - len(comment)].rstrip() if comment else line.rstrip()
-        note = "/* bn: " + ", ".join(f"{hex(a)} = {_c_quote(strings[a][0])}"
-                                     for a in shown) + " */"
+        note = "/* bn: bytes at " + ", ".join(
+            _byte_preview(a, strings[a][0]) for a in shown) + " */"
         lines[index] = f"{head}  {note}" + (f"  {comment}" if comment else "")
         done.add(line_address)
         inline.update(shown)
