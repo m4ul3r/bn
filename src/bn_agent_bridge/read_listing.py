@@ -54,7 +54,7 @@ from ._shared import (
 from .paths import cache_home
 from .bridge_state import (
     _opened_annotations,
-    _quick_loaded_views,
+    _view_analysis_state,
     require_analysis,
     view_session_key,
 )
@@ -1433,18 +1433,13 @@ def _parse_function_address_bounds(
 
 
 def _analysis_state_fields(bv: Any) -> dict[str, Any]:
-    """Envelope fields disclosing whether *bv* is quick-loaded (partial) or fully
-    analyzed. A ``--quick`` function count is partial, but the ``functions``
-    envelope looked complete ({count, total}); thread the same signal the bridge
-    already derives for ``target info`` through the listing
-    paths so a partial count is never mistaken for the whole binary (#437).
+    """Function and type listings, counts and decompiles share this disclosure.
 
-    The SAME shape is attached by the other read ops that answer on a quick view
-    (decompile, types -- #820), so a consumer sees
-    one contract for "this answer may be incomplete" across commands instead of a
-    per-op spelling. Import it from here; never re-derive the fields."""
-    quick = bv in _quick_loaded_views
-    return {"analysis_state": "quick" if quick else "full", "partial": quick}
+    A quick load awaits analysis; a raw-only database restore lacks an analyzed
+    view altogether. Neither can establish completeness (#437, #820, #1150).
+    """
+    state = _view_analysis_state(bv)
+    return {"analysis_state": state, "partial": state != "full"}
 
 
 _FUNCTION_SORTS = ("address", "size", "name")

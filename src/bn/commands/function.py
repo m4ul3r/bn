@@ -18,7 +18,7 @@ from ..formatters import (
     _render_structured_il_text,
     _render_xrefs_any_text,
     _render_xrefs_text,
-    _quick_partial_prefix,
+    _partial_analysis_prefix,
     _render_decompile_warnings,
     _resolution_note,
     _slice_text_lines,
@@ -508,7 +508,7 @@ def _decompile(args: argparse.Namespace) -> int:
         # `warnings` list, so text mode stated nothing was wrong. Lead with the
         # view-level state -- `analysis_skipped` is a PER-FUNCTION flag and is
         # False here, so it cannot carry this.
-        return _quick_partial_prefix(value, "decompile") + _resolution_note(value) + text
+        return _partial_analysis_prefix(value, "decompile") + _resolution_note(value) + text
 
     identifiers = list(args.identifier)
     shared = {
