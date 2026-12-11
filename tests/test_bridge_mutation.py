@@ -165,7 +165,6 @@ def test_mutation_reverts_on_verification_failure(monkeypatch):
     monkeypatch.setattr(bridge.mutation_engine, "_guess_affected_functions", lambda ctx, bv, operations: [])
     monkeypatch.setattr(bridge.mutation_engine, "_capture_function_snapshots", lambda ctx, bv, functions: {})
     monkeypatch.setattr(bridge.mutation_engine, "_capture_type_snapshots", lambda ctx, bv, operations: {})
-    monkeypatch.setattr(bridge.mutation_engine, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(bridge.mutation_engine, "_diff_type_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(
         bridge.mutation_engine,
@@ -1420,6 +1419,54 @@ def test_preview_diff_truncated_to_stay_inline(monkeypatch):
     assert d["changed"] is True
     assert len(d["diff"].splitlines()) <= me.PREVIEW_DIFF_MAX_LINES + 1
     assert "before_excerpt" in d
+
+
+def test_preview_out_recovers_late_diff_hunk(monkeypatch, tmp_path, capsys):
+    """Follow the inline truncation hint through CLI, dispatch and preview undo."""
+    import bn.cli
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeCommentMutationBV(memory={0x1000: b"\x00"})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    def snapshots(ctx, view, functions):
+        label = view.get_comment_at(0x1000) or "old"
+        lines = [f"{label} {i}" for i in range(100)]
+        lines.extend(f"unchanged {i}" for i in range(20))
+        lines.append(f"{label} late hunk")
+        return {0x1000: {"name": "handler", "text": "\n".join(lines)}}
+
+    monkeypatch.setattr(bridge.mutation_engine, "_capture_function_snapshots", snapshots)
+
+    def send(op, *, params, target, **kwargs):
+        return instance.dispatch({"op": op, "params": params, "target": target})
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    args = ["comment", "set", "--target", "active", "0x1000", "new", "--preview"]
+
+    def run(*extra):
+        assert bn.cli.main([*args, *extra]) == 0
+        assert bv.get_comment_at(0x1000) == ""
+        return capsys.readouterr().out
+
+    inline = run("--verbose")
+    assert "re-run with --out <path>" in inline and "late hunk" not in inline
+    text = tmp_path / "preview.txt"
+    run("--verbose", "--out", str(text))
+    machine = tmp_path / "preview.json"
+    run("--format", "json", "--out", str(machine))
+    result = json.loads(machine.read_text())
+    assert result["rolled_back"] and not result["committed"]
+    assert "full_diffs" not in result["results"][0]["requested"]
+    diff = result["affected_functions"][0]["diff"]
+    assert "-old 0\n" in diff and diff.endswith("-old late hunk\n+new late hunk")
+    assert "diff truncated" not in diff and diff in text.read_text()
+
+    summary = tmp_path / "summary.json"
+    run("--summary", "--format", "json", "--out", str(summary))
+    status = json.loads(summary.read_text())
+    assert status["preview"] and "affected_functions" not in status
 
 
 def test_op_set_prototype_registers_restore_for_preview(monkeypatch):
@@ -2991,7 +3038,7 @@ def test_mutation_mixed_batch_scopes_blast_radius_and_tags_direct(monkeypatch):
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [dict(d) for d in diffs])
+    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after, *, full_diffs: [dict(d) for d in diffs])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [{"type_name": "Ep", "changed": True}])
     monkeypatch.setattr(me, "_apply_operation", lambda ctx, b, op, restores=None, **kwargs: {"op": op.get("op")})
     monkeypatch.setattr(me, "_verify_operation", lambda ctx, b, result: {**result, "status": "verified"})
@@ -3573,7 +3620,6 @@ def test_end_to_end_clean_preview_leaves_view_unchanged_and_not_dirty(monkeypatc
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [fn])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(bridge.vars_mod, "_find_variable_selector", lambda _f, sel: (var, False))
     monkeypatch.setattr(bridge.vars_mod, "_local_id", lambda _f, _v, is_parameter: "lid")
@@ -3625,7 +3671,6 @@ def test_end_to_end_batch_with_invalid_local_rename_leaves_view_untouched(monkey
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [fn])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [])
     by_selector = {"var_8": (var8, False), "var_c": (var12, False)}
     monkeypatch.setattr(bridge.vars_mod, "_find_variable_selector",
@@ -3708,7 +3753,6 @@ def test_end_to_end_propagated_auto_sibling_drift_repaired_by_mutation(monkeypat
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [fn])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(bridge.vars_mod, "_find_variable_selector", lambda _f, sel: (target, False))
     monkeypatch.setattr(bridge.vars_mod, "_local_id", lambda _f, _v, is_parameter: "lid")
@@ -4522,7 +4566,6 @@ def test_preview_proto_re_asserts_prior_user_prototype_802(monkeypatch):
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, b, ops: [fn])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, b, fns: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, b, ops: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [])
 
     result = instance._mutation(

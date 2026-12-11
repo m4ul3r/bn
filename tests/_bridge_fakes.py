@@ -1068,7 +1068,6 @@ def _mutation_with_stubs(monkeypatch, bridge, instance, bv, *, apply, verify=Non
     monkeypatch.setattr(me, "_guess_affected_functions", lambda ctx, bv, operations: [])
     monkeypatch.setattr(me, "_capture_function_snapshots", lambda ctx, bv, functions: {})
     monkeypatch.setattr(me, "_capture_type_snapshots", lambda ctx, bv, operations: {})
-    monkeypatch.setattr(me, "_diff_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_diff_type_snapshots", lambda ctx, before, after: [])
     monkeypatch.setattr(me, "_apply_operation", lambda ctx, *a, **k: apply(*a, **k))
     # #650 hoisted per-op field validation out of _apply_operation into a pre-apply

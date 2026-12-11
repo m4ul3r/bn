@@ -799,8 +799,8 @@ def _snippet_for_change(ctx, before_text: str, after_text: str, *, context_lines
 # single-op preview trips the 10k-token spill threshold and the analyst must read
 # an artifact off disk just to confirm one rename landed. The focused
 # before/after_excerpt already captures the change for a glance; cap the full
-# diff so the common single-op preview stays inline, and point at --out / the
-# spill artifact for the complete diff. (M14)
+# diff so the common single-op preview stays inline. Explicit --out detail
+# requests bypass this cap before the response leaves the bridge.
 PREVIEW_DIFF_MAX_LINES = 120
 
 
@@ -816,7 +816,7 @@ def _truncate_preview_diff(diff: str, max_lines: int = PREVIEW_DIFF_MAX_LINES) -
     )
 
 
-def _diff_snapshots(ctx, before: dict[int, Any], after: dict[int, Any]):
+def _diff_snapshots(ctx, before: dict[int, Any], after: dict[int, Any], *, full_diffs: bool = False):
     diffs = []
     snippets_added = 0
     for address in sorted(set(before) | set(after)):
@@ -842,6 +842,7 @@ def _diff_snapshots(ctx, before: dict[int, Any], after: dict[int, Any]):
         )
         if not diff and (name_changed or comments_changed or locals_changed or doc_changed):
             diff = _format_metadata_change(old, new, address)
+        rendered_diff = diff if full_diffs else _truncate_preview_diff(diff)
         diffs.append(
             {
                 "address": hex(address),
@@ -850,14 +851,14 @@ def _diff_snapshots(ctx, before: dict[int, Any], after: dict[int, Any]):
                 "changed": bool(
                     text_changed or name_changed or comments_changed or locals_changed or doc_changed
                 ),
-                "diff": _truncate_preview_diff(diff),
+                "diff": rendered_diff,
             }
         )
         # The focused excerpt only earns its tokens when the full diff was
         # truncated; otherwise the inline `diff` already shows the whole change and
         # the excerpt just duplicates it (the common small-function case, which is
         # where the redundant before/after_excerpt bloat came from). (M14)
-        if text_changed and snippets_added < 3 and len(diff.splitlines()) > PREVIEW_DIFF_MAX_LINES:
+        if text_changed and snippets_added < 3 and rendered_diff != diff:
             snippet = _snippet_for_change(ctx, old.get("text", ""), new.get("text", ""))
             if snippet is not None:
                 diffs[-1].update(snippet)
@@ -878,7 +879,7 @@ def _diff_function_start(diff: dict[str, Any]) -> int | None:
 def _operation_requested(ctx, op: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(op, dict):
         return {}
-    return {key: value for key, value in op.items() if key != "preview"}
+    return {key: value for key, value in op.items() if key not in ("preview", "full_diffs")}
 
 
 def _refuse_unmapped_mutation_address(
@@ -1984,7 +1985,7 @@ def _suggest_field(provided: Any, missing: str) -> str | None:
     ``rename_symbol`` takes ``identifier``), so the guess is easy to make."""
     if not isinstance(provided, dict):
         return None
-    candidates = [str(k) for k in provided if k not in ("op", "preview", "target")]
+    candidates = [str(k) for k in provided if k not in ("op", "preview", "full_diffs", "target")]
     matches = difflib.get_close_matches(missing, candidates, n=1, cutoff=0.6)
     return matches[0] if matches else None
 
@@ -2750,9 +2751,14 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
         # preflights below, which read op fields: run first, a misspelled field there
         # surfaced as `internal error: KeyError` instead of its field-name hint (#999
         # review). Still strictly before the first mutation, which is what matters.
+        # Single-op binders carry request options alongside the operation.
+        # Snapshots belong to the whole transaction, not individual writes.
+        full_diffs = False
         for index, op in enumerate(operations):
             if isinstance(op, dict):
                 _validate_operation_request(ctx, op, index=index)
+                if "full_diffs" in op:
+                    full_diffs |= _validate_bool(op["full_diffs"], label="full_diffs", default=False)
         # A changing AUTO prototype would pin has_user_type irreversibly.
         # Preflight checks only the unchanged prefix; after a rename/create or
         # declaration, each target is resolved against actual preview state.
@@ -2927,7 +2933,7 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
         with exclusive_scope():
             after = _capture_function_snapshots(ctx, bv, affected)
             type_after = _capture_type_snapshots(ctx, bv, operations)
-            diffs = _diff_snapshots(ctx, before, after)
+            diffs = _diff_snapshots(ctx, before, after, full_diffs=full_diffs)
             type_diffs = _diff_type_snapshots(ctx, type_before, type_after)
             verified_results = [result if result.get("status") == NOT_PREVIEWED
                                 else _verify_operation(ctx, bv, result) for result in results]
