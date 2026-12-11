@@ -2386,16 +2386,17 @@ def _list_locals_for_function(ctx, selector: str | None, identifier, *, frame: b
     limit = _validate_count(limit, label="limit", minimum=1, allow_none=True)
     bv = ctx._resolve_view(selector)
     func = ctx._find_function(bv, identifier, contained=True)
-    # Measure slot distances and collapse aliases across the whole frame before
-    # taking a page. A page boundary must not become the next slot boundary.
+    # Order and measure the whole population, but only project rows in the window.
+    window = slice(offset, None if limit is None else offset + limit)
     if frame:
-        layout = vars_mod._list_frame(func)
-        result = read_misc._paged_list_result(
-            layout.pop("slots"), offset=offset, limit=limit, kind="frame")
+        layout = vars_mod._list_frame(func, window=window)
+        result = read_misc._paged_envelope(
+            kind="frame", items=layout.pop("slots"), total=layout["slot_count"], offset=offset, limit=limit)
         result.update(layout)
     else:
-        result = read_misc._paged_list_result(
-            vars_mod._list_locals(func), offset=offset, limit=limit, kind="locals")
+        items, total = vars_mod._local_page(func, window)
+        result = read_misc._paged_envelope(
+            kind="locals", items=items, total=total, offset=offset, limit=limit)
         result["locals"] = result["items"]  # #651: retained alias of the same page
     result["function"] = {
         "name": func.name,

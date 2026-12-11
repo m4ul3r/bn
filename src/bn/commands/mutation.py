@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import argparse
 
-from ..cli import _call, _effective_limit, _mutate, _mutation_preflight, _pick, arg, command, mangled_arg, mutation_output_args, preview_arg, query_args
+from ..cli import _call, _effective_limit, _is_count, _mutate, _mutation_preflight, _pick, arg, command, mangled_arg, mutation_output_args, preview_arg, query_args
 from ..formatters import (
     _render_comment_list_text,
     _render_comment_text,
@@ -230,11 +230,31 @@ def _proto_get(args: argparse.Namespace) -> int:
          ],
          estimable=True)
 def _local_list(args: argparse.Namespace) -> int:
+    limit = _effective_limit(args)
+    explicit_page = args.limit is not None or getattr(args, "_offset_explicit", False)
+
+    def require_page(value: object) -> dict:
+        # Older bridges accept but ignore both bounds. Never render, estimate
+        # or export their whole result as if it were the requested page.
+        if isinstance(value, dict) and _is_count(total := value.get("total")):
+            remaining = max(0, total - args.offset)
+            expected = remaining if limit is None else min(remaining, limit)
+            if (value.get("offset") == args.offset and _is_count(value["offset"])
+                    and "limit" in value and value["limit"] == limit
+                    and (limit is None or _is_count(value["limit"]))
+                    and value.get("returned") == expected and _is_count(value["returned"])
+                    and value.get("has_more") is (expected < remaining)
+                    and isinstance(value.get("items"), list) and len(value["items"]) == expected):
+                return value
+        raise BridgeError("The running bridge did not confirm the requested local list page; "
+                          "restart the bridge and retry.")
+
     return _call(
         args,
         "list_frame" if args.frame else "list_locals",
-        {"identifier": args.function, "offset": args.offset, "limit": _effective_limit(args)},
+        {"identifier": args.function, "offset": args.offset, "limit": limit},
         require_target=True,
+        result_transform=require_page if explicit_page else None,
         text_renderer=_render_local_frame_text if args.frame else _render_local_list_text,
         paged_spill=True,
         page_label="stack slots" if args.frame else "locals",

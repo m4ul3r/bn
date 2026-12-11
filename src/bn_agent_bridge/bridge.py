@@ -4601,9 +4601,6 @@ class BinaryNinjaBridge:
     def _disasm_text(self, *a, **k):
         return il_format._disasm_text(*a, **k)
 
-    def _sort_variable_entries(self, *a, **k):
-        return vars_mod._sort_variable_entries(*a, **k)
-
     def _list_locals(self, *a, **k):
         return vars_mod._list_locals(*a, **k)
 

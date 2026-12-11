@@ -10,6 +10,7 @@ This module is a LEAF: it imports ONLY stdlib + binaryninja. It must NOT import
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from typing import Any
 
 _SOURCE_TYPE_SHORT: dict[str, str] = {
@@ -159,20 +160,16 @@ def _iter_hlil_variables(func):
         return []
 
 
-def _sort_variable_entries(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(
-        items,
-        key=lambda item: (
-            0 if item.get("is_parameter") else 1,
-            str(item.get("source_type", "")),
-            int(item.get("storage", 0)),
-            int(item.get("identifier") or 0),
-            str(item.get("name", "")),
-        ),
-    )
+def _local_order(item: tuple[Any, bool]) -> tuple[bool, str, int, int, str]:
+    var, is_parameter = item
+    identifier = _variable_identifier(var)
+    # Canonical variables are distinct by (identifier, storage). Only a
+    # missing identifier and zero can tie and need the name as a tiebreaker.
+    return (not is_parameter, _variable_source_name(var), int(var.storage),
+            identifier or 0, str(var.name) if not identifier else "")
 
 
-def _annotate_stack_spans(entries: list[dict[str, Any]]) -> None:
+def _annotate_stack_spans(entries: list[dict[str, Any]], population: list[tuple[Any, bool]]) -> None:
     """Add ``distance_to_next_slot`` to each stack variable.
 
     BN gives a variable's frame offset (``storage``, negative for a stack slot)
@@ -195,25 +192,33 @@ def _annotate_stack_spans(entries: list[dict[str, Any]]) -> None:
     bn-tui's stack viewer (``LocalVariable.span_to_next``, labelled "slot"); drop
     it once that consumer reads ``distance_to_next_slot``.
     """
-    stack = [
-        e for e in entries
-        if isinstance(e.get("storage"), int) and not isinstance(e["storage"], bool) and e["storage"] < 0
-    ]
-    offsets = sorted({e["storage"] for e in stack})
-    next_offset = {offset: offsets[i + 1] if i + 1 < len(offsets) else 0 for i, offset in enumerate(offsets)}
-    for entry in stack:
-        distance = next_offset[entry["storage"]] - entry["storage"]
+    if not any(entry["storage"] < 0 for entry in entries):
+        return
+    # A neighbour may be off-page or in another role/source group.
+    offsets = {storage for var, _ in population if (storage := int(var.storage)) < 0}
+    offsets.add(0)
+    ordered = sorted(offsets)
+    for entry in entries:
+        storage = entry["storage"]
+        if storage >= 0:
+            continue
+        distance = ordered[bisect_right(ordered, storage)] - storage
         entry["distance_to_next_slot"] = distance
         entry["span_to_next"] = distance
 
 
+def _local_page(func, window: slice) -> tuple[list[dict[str, Any]], int]:
+    population = sorted(_iter_canonical_variables(func), key=_local_order)
+    entries = []
+    for i in range(len(population))[window]:
+        var, is_parameter = population[i]
+        entries.append(_variable_entry(func, var, is_parameter=is_parameter))
+    _annotate_stack_spans(entries, population)
+    return entries, len(population)
+
+
 def _list_locals(func) -> list[dict[str, Any]]:
-    variables = [
-        _variable_entry(func, var, is_parameter=is_parameter)
-        for var, is_parameter in _iter_canonical_variables(func)
-    ]
-    _annotate_stack_spans(variables)
-    return _sort_variable_entries(variables)
+    return _local_page(func, slice(None))[0]
 
 
 _CANARY_SYMBOL = "__stack_chk_guard"
@@ -321,7 +326,7 @@ def _frame_slot_kind(storage: int, names: list[str], canary: int | None) -> str:
     return "local"
 
 
-def _list_frame(func) -> dict[str, Any]:
+def _list_frame(func, *, window: slice = slice(None)) -> dict[str, Any]:
     """One row per DISTINCT ``func.stack_layout`` offset, ascending.
 
     ``bn local list`` has one row per variable, so a frame whose slots carry
@@ -355,7 +360,8 @@ def _list_frame(func) -> dict[str, Any]:
     canary = _find_canary_storage(func)
     offsets = sorted(by_storage)
     slots: list[dict[str, Any]] = []
-    for i, storage in enumerate(offsets):
+    for i in range(len(offsets))[window]:
+        storage = offsets[i]
         if storage < 0:
             next_offset = min(offsets[i + 1], 0) if i + 1 < len(offsets) else 0
             distance: int | None = next_offset - storage
@@ -388,7 +394,7 @@ def _list_frame(func) -> dict[str, Any]:
         )
     return {
         "slots": slots,
-        "slot_count": len(slots),
+        "slot_count": len(offsets),
         "variable_count": len(seen),
         "canary_storage": canary,
     }
