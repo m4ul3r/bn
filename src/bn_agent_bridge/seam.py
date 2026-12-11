@@ -78,12 +78,16 @@ def _address_is_mapped(bv, address: int) -> bool:
         return True
 
 
+def _image_base(bv: Any) -> int:
+    """Use BN's load base, including zero, before the first mapped address."""
+    base = getattr(bv, "image_base", None)
+    return getattr(bv, "start", 0) if base is None else base
+
+
 def _image_base_hint(bv: Any, address: int) -> str:
     """Suggest a view address on a miss, never silently rebase a selector."""
-    base = getattr(bv, "image_base", None)
-    if base is None:
-        base = getattr(bv, "start", None)  # also shown by `bn target info`
-    if base is None or address < 0:
+    base = _image_base(bv)
+    if address < 0:
         return ""
     original = getattr(bv, "original_image_base", None)
     if original is not None and original != base and address >= original:

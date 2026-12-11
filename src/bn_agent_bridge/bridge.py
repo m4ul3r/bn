@@ -59,7 +59,7 @@ from .paths import (
     instances_dir, project_root,
 )
 from .proc_identity import identity_payload
-from .seam import BridgeContext
+from .seam import BridgeContext, _image_base
 from .socket_evidence import bound_socket_listing_available, path_has_bound_socket
 from .target_hint import (
     LISTED_SELECTOR_LEAD, format_multi_target_hint, instance_option, open_target_lines,
@@ -4376,13 +4376,8 @@ class BinaryNinjaBridge:
             # confident wrong name.
             "address_size": self.ctx._pointer_size(bv),
             "endianness": self.ctx._byteorder(bv),
-            # Preferred/image base BN loaded the view at (#564). For a PIE ELF this
-            # is BN's chosen preferred base (commonly 0x400000 on x86_64), NOT ELF
-            # VA 0 -- dynamic tools need it to rebase a BN address to runtime
-            # (runtime = module_base + (bn_addr - image_base)). bv.start is the
-            # authoritative source; agents previously fell back to
-            # `py exec "result['value']=hex(bv.start)"` or guessed 0x400000.
-            "image_base": hex(getattr(bv, "start", 0)),
+            # Runtime address = module base + (BN address - image base).
+            "image_base": hex(_image_base(bv)),
             "entry_point": hex(getattr(bv, "entry_point", 0)),
             # Machine-readable analysis state so callers can tell a --quick view
             # (strings/full function set pending `bn refresh`) or a restore-failed
