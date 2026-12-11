@@ -638,6 +638,7 @@ def command(
     *path: str,
     help: str = "",
     fmt: str = "text",
+    mutation: bool = False,
     target: bool = False,
     paged: bool = False,
     address_filter: bool = False,
@@ -655,6 +656,10 @@ def command(
     says when to reach for this one and ``see_also`` names the neighbors (by their
     space-joined command path, e.g. ``"function search"``). They live on the
     command so the index stays registry-derived -- no hand-maintained second list.
+
+    ``fmt`` is the effective output default advertised by ``bn capabilities``.
+    ``mutation=True`` preserves the legacy JSON parser default until ``_mutate``
+    selects the result format, including for errors raised before it runs.
 
     ``fanout`` opts a command into ``--all-instances`` (#169 L1). It is an explicit
     allow-list, NOT inferred from ``fmt``: only genuine whole-target READ surveys
@@ -684,6 +689,7 @@ def command(
             "handler": fn,
             "help": help,
             "fmt": fmt,
+            "mutation": mutation,
             "target": target,
             "paged": paged,
             "address_filter": address_filter,
@@ -783,7 +789,7 @@ def _build_from_commands(root: BnArgumentParser) -> None:
         # A group node never carries the estimate flag, even when the node is also
         # registered as a leaf (the dual-role `types`/`exports`): see `_group_paths`
         # for the two live failure shapes that buys.
-        _common_io_options(cmd, default_format=spec["fmt"],
+        _common_io_options(cmd, default_format="json" if spec.get("mutation") else spec["fmt"],
                            estimable=(bool(spec.get("estimable"))
                                       and path not in group_paths))
         _instance_option(cmd)
@@ -816,6 +822,7 @@ def _build_from_commands(root: BnArgumentParser) -> None:
         cmd.set_defaults(
             handler=spec["handler"],
             _command_path=path,
+            _default_format=spec["fmt"],
             _slice_flags=tuple(
                 (option, action.dest)
                 for action in cmd._actions
@@ -2132,11 +2139,9 @@ def _mutate(
     )
     compact = summary or not detail
     if not getattr(args, "_format_explicit", False):
-        # These commands declare fmt="json" for back-compat of the parser default;
-        # mutations now render as TEXT by default, mirroring the read commands.
-        # --format controls the MEDIUM, --verbose/--summary the DETAIL. An explicit
-        # --format still wins, and an --out extension is still inferred downstream.
-        setattr(args, "format", "text")
+        # Use the same default as capabilities, not the legacy parser format.
+        # An --out extension is still inferred downstream.
+        args.format = args._default_format
     summary_text = functools.partial(
         _render_mutation_summary_text, save_command=lambda: _save_command(args))
     return _call(

@@ -280,7 +280,7 @@ def _function_info(args: argparse.Namespace) -> int:
 
 @command("function", "create",
          help="Create and analyze a function at an address auto-analysis missed",
-         target=True, fmt="json",
+         target=True, mutation=True,
          args=[
              preview_arg("Create, verify, then revert without committing"), *mutation_output_args(),
              arg("address", help="Address of the function entry point (hex or decimal)"),
@@ -311,7 +311,7 @@ def _function_create(args: argparse.Namespace) -> int:
 
 @command("function", "delete",
          help="Remove a function and suppress its recreation; no clean undo",
-         target=True, fmt="json",
+         target=True, mutation=True,
          args=[preview_arg("Refused before writing: deletion has no clean undo"),
                *mutation_output_args(),
                arg("address", help="Exact function entry address (hex or decimal)")])

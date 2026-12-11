@@ -3715,6 +3715,15 @@ _COMMENT_SET_OK = {"ok": True, "result": {
 }}
 
 
+def test_comment_out_json_infers_full_detail_without_explicit_format(fake_transport, tmp_path, capsys):
+    fake_transport({"set_comment": _COMMENT_SET_OK})
+    destination = tmp_path / "edit.json"
+    assert bn.cli.main(["comment", "set", "-t", "active", "0x1234", "note",
+                        "--out", str(destination)]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert json.loads(destination.read_text())["results"][0]["status"] == "verified"
+
+
 def test_comment_set_accepts_positional_address(fake_transport):
     # The natural first guess `bn comment set 0x1234 "note"` should work as an
     # alias for `--address 0x1234`, mirroring `bn read 0x.. ` (#291.1).

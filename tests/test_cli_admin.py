@@ -3659,6 +3659,41 @@ def test_capabilities_json_index_is_registry_derived(capsys):
     assert "function list" in by_cmd["function search"]["see_also"]
 
 
+def test_capabilities_mutation_formats_match_unflagged_results(fake_transport, capsys):
+    """#1159: agents use the catalog to choose a parser for committed results."""
+    assert bn.cli.main(["capabilities", "--format", "json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["items"]
+    formats = {row["command"]: row["default_format"] for row in rows}
+    for command, operands, op in [
+        ("comment set", ["0x1234", "note"], "set_comment"),
+        ("comment delete", ["0x1234"], "delete_comment"),
+        ("symbol rename", ["old", "new"], "rename_symbol"),
+        ("rename", ["old", "new"], "rename_symbol"),
+        ("proto set", ["run", "void run(void)"], "set_prototype"),
+        ("local rename", ["run", "tmp", "count"], "local_rename"),
+        ("local retype", ["run", "count", "int"], "local_retype"),
+        ("function create", ["0x1234"], "function_create"),
+        ("function delete", ["0x1234"], "function_delete"),
+        ("types declare", ["typedef int Count;"], "types_declare"),
+        ("data retype", ["0x1234", "Count"], "data_retype"),
+        ("struct field set", ["S", "0", "n", "int"], "struct_field_set"),
+        ("struct field rename", ["S", "n", "count"], "struct_field_rename"),
+        ("struct field delete", ["S", "count"], "struct_field_delete"),
+        ("project link", [], "project_link"),
+    ]:
+        result = {"success": True, "committed": True, "preview": False}
+        if op == "project_link":
+            result.update(status="verified", linked=1, relinked=0, rebound=0,
+                          already_linked=0, unresolved=[])
+        else:
+            result["results"] = [{"op": op, "status": "verified"}]
+        fake_transport({op: {"ok": True, "result": result}})
+        assert bn.cli.main([*command.split(), "-t", "active", *operands]) == 0, command
+        out = capsys.readouterr().out
+        assert out.startswith("mutation: committed") and "verified=1" in out, command
+        assert formats[command] == "text", command
+
+
 def test_capabilities_see_also_references_are_valid_commands(capsys):
     # Integrity: every see_also points at a real registered command (the index
     # is registry-derived, so a stale/typo'd cross-link must fail loudly).

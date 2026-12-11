@@ -388,7 +388,7 @@ def _project_libs(args: argparse.Namespace) -> int:
 
 @command("project", "link",
          help="Bind the target's imported symbols to the project libraries that export them",
-         target=True, fmt="json",
+         target=True, mutation=True,
          args=[
              preview_arg("Plan the links and report them without writing"),
              arg("--relink", action="store_true",
