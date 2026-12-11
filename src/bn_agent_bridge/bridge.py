@@ -1632,6 +1632,7 @@ class TargetManager:
             for view_id in sorted(self._records, key=lambda item: int(item)):
                 record = self._records[view_id]
                 view = record.view
+                analysis_state = _view_analysis_state(view)
                 result.append(
                     {
                         "target_id": record.target_id(),
@@ -1650,15 +1651,8 @@ class TargetManager:
                         # Per-target analysis state so `target list` can flag a
                         # --quick or restore-failed (#458) unanalyzed view without a
                         # per-target lookup.
-                        "analyzed": (
-                            view not in _quick_loaded_views
-                            and view not in _unanalyzed_views
-                        ),
-                        "analysis_state": (
-                            "quick" if view in _quick_loaded_views
-                            else "unanalyzed" if view in _unanalyzed_views
-                            else "full"
-                        ),
+                        "analyzed": analysis_state == "full",
+                        "analysis_state": analysis_state,
                         # #733: the committed-but-unsaved ledger, published on
                         # the READ path. It was reachable only by `close` (the
                         # destructive op) or `py exec`, so "is it safe to close
@@ -2975,12 +2969,7 @@ class BinaryNinjaBridge:
     ):
         with self._target_lock.write():
             targets = self.targets.refresh()
-        analyzed = existing not in _quick_loaded_views and existing not in _unanalyzed_views
-        analysis_state = (
-            "quick" if existing in _quick_loaded_views
-            else "unanalyzed" if existing in _unanalyzed_views
-            else "full"
-        )
+            analysis_state = _view_analysis_state(existing)
         notes.append(
             f"{load_path} is already open; returned the existing target "
             "instead of opening a duplicate (use `bn close` first to reload)"
@@ -2991,7 +2980,7 @@ class BinaryNinjaBridge:
             "loaded": True,
             "path": str(load_path),
             "requested_path": str(resolved),
-            "analyzed": analyzed,
+            "analyzed": analysis_state == "full",
             "analysis_state": analysis_state,
             "already_open": True,
             "notes": notes,
@@ -3353,12 +3342,14 @@ class BinaryNinjaBridge:
 
             quick_effective = quick and load_path.suffix != ".bndb"
             if quick and not quick_effective:
-                # --quick was requested but the loaded artifact is a .bndb, whose
-                # saved analysis is already full -- so --quick can't apply. Say so
-                # instead of silently dropping it (#316). Distinguish a sidecar
-                # substitution (the surprising case: the user named the raw binary,
-                # adjacent OR cache) from a directly-named .bndb.
-                if substitute is not None:
+                # --quick applies to raw files, not databases (#316). Don't
+                # promise saved analysis when only the container restored.
+                if bndb_unanalyzed:
+                    notes.append(
+                        f"--quick ignored: {load_path.name} restored only a raw container; "
+                        "load the original binary with --no-bndb instead"
+                    )
+                elif substitute is not None:
                     notes.append(
                         f"--quick ignored: opened the analyzed database {load_path.name} "
                         f"(already fully analyzed) instead of {resolved.name}; pass "
@@ -3387,6 +3378,7 @@ class BinaryNinjaBridge:
             # analysis_state="unanalyzed" (not "full"), matching the WARNING note.
             if bndb_unanalyzed:
                 _unanalyzed_views.add(bv)
+            analysis_state = _view_analysis_state(bv)
             # #973: what the view carried BEFORE this session could touch it
             # (it is still unpublished), so the provenance hint never counts
             # the session's own annotations -- or a save's re-home -- as
@@ -3438,12 +3430,8 @@ class BinaryNinjaBridge:
                 "loaded": True,
                 "path": str(load_path),
                 "requested_path": str(resolved),
-                "analyzed": (not quick_effective) and not bndb_unanalyzed,
-                "analysis_state": (
-                    "quick" if quick_effective
-                    else "unanalyzed" if bndb_unanalyzed
-                    else "full"
-                ),
+                "analyzed": analysis_state == "full",
+                "analysis_state": analysis_state,
                 "notes": notes,
                 "targets": targets,
                 "target": self._loaded_target_row(targets, bv),
@@ -4328,8 +4316,7 @@ class BinaryNinjaBridge:
             if selector and self.targets.matches_target(item["target_id"], selector):
                 record = item
                 break
-        quick = bv in _quick_loaded_views
-        unanalyzed = bv in _unanalyzed_views
+        analysis_state = _view_analysis_state(bv)
         filename = str(getattr(getattr(bv, "file", None), "filename", "") or "")
         try:
             import_symbol_count = int(
@@ -4377,10 +4364,8 @@ class BinaryNinjaBridge:
             # Machine-readable analysis state so callers can tell a --quick view
             # (strings/full function set pending `bn refresh`) or a restore-failed
             # raw .bndb (#458) from a real one.
-            "analyzed": not quick and not unanalyzed,
-            "analysis_state": (
-                "quick" if quick else "unanalyzed" if unanalyzed else "full"
-            ),
+            "analyzed": analysis_state == "full",
+            "analysis_state": analysis_state,
             # #733: set explicitly rather than inherited from the row above,
             # because `record` can be absent (no matching row) and the whole
             # point of the field is that it is never silently missing on the
@@ -5147,6 +5132,7 @@ from .bridge_state import (  # noqa: E402
     _refreshing_views,
     _source_verified,
     _unanalyzed_views,
+    _view_analysis_state,
     view_session_key,
 )
 

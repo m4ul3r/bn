@@ -614,6 +614,60 @@ def test_function_count_text_warns_when_quick_loaded(fake_transport, capsys):
     assert "Total functions: 5" in out
 
 
+def test_raw_only_database_reads_stay_partial_after_refresh(monkeypatch, tmp_path, capsys):
+    """#1150: a zero from a failed restore isn't evidence the binary has no code."""
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    database = tmp_path / "sample.bndb"
+    database.touch()
+    raw = _FakeBV()
+    raw.view_type = "Raw"
+    raw.file = types.SimpleNamespace(filename=str(database), session_id="1", existing_views=["Raw"])
+    bridge.bn.load = lambda path, update_analysis=False: raw
+
+    def send(op, *, params=None, target=None, **kwargs):
+        return {"ok": True, "result": instance._dispatch_on_main(op, params or {}, target)}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    loaded = instance._load_binary(str(database), quick=True)
+    assert loaded["analysis_state"] == loaded["target"]["analysis_state"] == "unanalyzed"
+    assert not any("analyzed database" in note for note in loaded["notes"])
+    assert instance._list_functions("active", count_only=True)["partial"] is True
+    assert instance._refresh("active")["target"]["analysis_state"] == "unanalyzed"
+
+    for command, label in (
+        (["function", "list"], "Total functions"),
+        (["function", "search", "parse"], "Matching functions"),
+        (["types"], "Total types"),
+    ):
+        for count in ([], ["--count"]):
+            args = [*command, *count, "--target", "active"]
+            assert bn.cli.main([*args, "--format", "json"]) == 0
+            result = json.loads(capsys.readouterr().out)
+            assert result["analysis_state"] == "unanalyzed"
+            assert result["partial"] is True and result["total"] == 0
+            if count:
+                assert result["count"] == 0
+            else:
+                assert result["items"] == []
+
+            assert bn.cli.main(args) == 0
+            text = capsys.readouterr().out
+            assert text.startswith("WARNING: target is unanalyzed")
+            assert "partial" in text and "raw container" in text
+            assert "quick" not in text and "bn refresh" not in text
+            if count:
+                assert f"{label}: 0" in text
+
+    # An individual function can be present before a refresh clears the marker.
+    raw.functions.append(_FakeFunction(0x401000, "parse"))
+    assert bn.cli.main(["decompile", "parse", "--target", "active"]) == 0
+    assert "target is unanalyzed; decompile is partial" in capsys.readouterr().out
+    assert instance._refresh("active")["target"]["analysis_state"] == "full"
+    recovered = instance._list_functions("active", count_only=True)
+    assert recovered["count"] == 1 and recovered["partial"] is False
+
+
 def test_function_list_text_no_warning_when_full(fake_transport, capsys):
     fake_transport({"list_functions": {"ok": True, "result": {
         "kind": "functions",

@@ -65,6 +65,15 @@ _opened_annotations: dict[str, dict[str, Any] | None] = {}
 _refreshing_views: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
 
 
+def _view_analysis_state(bv: Any) -> str:
+    """One verdict for target metadata and reads, independent of function count."""
+    if bv in _quick_loaded_views:
+        return "quick"
+    if bv in _unanalyzed_views:
+        return "unanalyzed"
+    return "full"
+
+
 def view_session_key(bv: Any) -> str:
     """The key `_source_verified` and the target rows share for *bv*: BN's
     file session id, which every wrapper of one open file reports alike; the

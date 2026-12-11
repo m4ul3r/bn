@@ -3163,23 +3163,20 @@ def _render_paged_list_text(
     return footer if body == _EMPTY_RESULT else f"{body}\n\n{footer}"
 
 
-_QUICK_PARTIAL_WARNING = (
-    "WARNING: target is quick-loaded; {what} is partial. "
-    "Run `bn refresh` for full analysis."
-)
-
-
-def _quick_partial_prefix(value: Any, what: str = "function list/count") -> str:
-    """A leading warning line when a read envelope is quick-loaded/partial
-    (#437), so a text reader doesn't trust a partial answer as a complete one.
-    Empty for a fully-analyzed view.
-
-    ``what`` names the partial artifact in the reader's own terms (#820): every
-    op that answers on a quick view now carries the same `partial` flag, so the
-    one message would otherwise tell a `decompile`/`types` reader that a "function list/count" was partial."""
-    if isinstance(value, dict) and value.get("partial"):
-        return _QUICK_PARTIAL_WARNING.format(what=what) + "\n"
-    return ""
+def _partial_analysis_prefix(value: Any, what: str = "function list/count") -> str:
+    """Warn before a partial answer, naming the affected artifact (#437, #820)."""
+    if not isinstance(value, dict) or not value.get("partial"):
+        return ""
+    if value.get("analysis_state") == "unanalyzed":
+        return (
+            f"WARNING: target is unanalyzed; {what} is partial. "
+            "The database restored only a raw container. "
+            "Load the original binary with `bn load <binary> --no-bndb`.\n"
+        )
+    return (
+        f"WARNING: target is quick-loaded; {what} is partial. "
+        "Run `bn refresh` for full analysis.\n"
+    )
 
 
 def _duplicate_starts_note(value: Any, *, total_key: str = "total") -> str:
@@ -3274,8 +3271,7 @@ def _duplicate_starts_scope(value: dict[str, Any], total_key: str) -> str:
 @_discloses
 def _render_function_count_text(value: Any, *, label: str = "Total functions",
                                 what: str = "function list/count") -> str:
-    """Render a `function list/search --count` result, prefixing the quick-load
-    partiality warning when the count is partial (#437).
+    """Render a `function list/search --count` result, warning on partial counts.
 
     ``what`` names the artifact in the warning text (#820); callers that reuse
     this renderer for non-function counts (e.g. ``types --count``) should pass
@@ -3294,7 +3290,7 @@ def _render_function_count_text(value: Any, *, label: str = "Total functions",
     widest raw count read left in the module.
     """
     count = _stated_count(value, "count")
-    line = f"{_quick_partial_prefix(value, what)}{label}: {count}"
+    line = f"{_partial_analysis_prefix(value, what)}{label}: {count}"
     # #883 item 4: the count IS the post-collapse count (#757), so the collapse
     # has to be visible beside it in text too -- "Total functions: 15" with no
     # trace of the 16th record is the JSON-only disclosure the text face was
@@ -3325,10 +3321,10 @@ def _render_function_list_text(value: Any, *, mangled: bool = False) -> str:
     remainder (#59). Prefers the canonical `items` key (every other list command
     uses it), falling back to the deprecated byte-identical `functions` alias for
     an older bridge that emits only the latter (#223). Rows show the demangled
-    display_name unless ``mangled`` (#978). A quick-loaded (partial) listing is
+    display_name unless ``mangled`` (#978). A partial listing is
     prefixed with a warning so the page isn't mistaken for the whole binary (#437)."""
     page_key = "items" if _field_declared(value, "items") else "functions"
-    body = _quick_partial_prefix(value) + _render_paged_list_text(
+    body = _partial_analysis_prefix(value) + _render_paged_list_text(
         value, page_key, lambda items: _render_name_address_rows(items, mangled=mangled))
     # The #757 collapse counts ride the ENVELOPE, not a row, so the note survives
     # `--offset`/`--limit` slicing and sits after the paging footer -- the same
@@ -4105,11 +4101,11 @@ def _render_values_text(value: Any) -> str:
 def _render_type_list_text(value: Any) -> str:
     # Paged envelope ({items,total,...}) -> render the page + the shared footer;
     # a bare list falls through to the per-item body below (back-compat) (#131).
-    # #820: the quick-load warning goes on the ENVELOPE branch only -- the
+    # #820: the partial-analysis warning goes on the ENVELOPE branch only -- the
     # recursive call is handed the bare `items` list, which carries no state (and
     # could not: a list has no place to record it), so it cannot double-prefix.
     if _field_declared(value, "items"):
-        return _quick_partial_prefix(value, "type list") + _render_paged_list_text(
+        return _partial_analysis_prefix(value, "type list") + _render_paged_list_text(
             value, "items", _render_type_list_text)
     if not isinstance(value, list):
         return _render_fallback_text(value)
