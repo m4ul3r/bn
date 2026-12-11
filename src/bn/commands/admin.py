@@ -2437,26 +2437,12 @@ def _instance_use(args: argparse.Namespace) -> int:
     ]
     if not matches:
         raise BridgeError(f"No running bridge instance with id: {instance_id}")
-    # Store the SELECTOR, not the raw instance_id. The fixed GUI bridge has
-    # instance_id=None; persisting None makes session_state.update() DELETE the
-    # pin (None means "remove the key"), so `bn instance use default` silently
-    # left no pin and bare commands kept failing with "Multiple instances".
-    # instance_selector() maps None -> "default", which resolution honors (#93).
+    # The fixed GUI bridge has no raw id; its selector is "default" (#93).
     resolved = cli.instance_selector(matches[0])
-    state = cli.session_state.read()
-    prev_instance = state.get("instance_id")
-    prev_target = state.get("target")
-    cli.session_state.update(instance_id=resolved)
+    cleared = cli.session_state.pin_instance(resolved)
     result: Any = {"instance_id": resolved, "set": True}
-    # #368 facet 3: a sticky target pin belongs to the instance it was set under.
-    # When switching FROM a DIFFERENT pinned instance, clear it -- otherwise a
-    # coincidentally matching selector in the new instance silently resolves a bare
-    # command to a semantically different target. (Same-instance re-pin keeps it;
-    # a first instance pin with no prior pinned instance is not a switch, so keep it
-    # too -- prev_instance is None there, and None != resolved must NOT clear.)
-    if prev_target and prev_instance is not None and prev_instance != resolved:
-        cli.session_state.update(target=None)
-        result["cleared_target_pin"] = prev_target
+    if cleared:
+        result["cleared_target_pin"] = cleared
     cli._emit_result(args, result, text_renderer=_render_instance_use_text, stem="instance-use")
     return 0
 

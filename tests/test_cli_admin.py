@@ -3231,6 +3231,26 @@ def test_instance_use_clears_stale_target_pin_on_switch(tmp_session, monkeypatch
     assert "cleared stale target pin" in capsys.readouterr().out
 
 
+def test_instance_use_preserves_a_new_target_pinned_while_waiting_for_the_lock(
+    tmp_session, monkeypatch, capsys
+):
+    bn.session_state.update(instance_id="old", target="app")
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: [_fake_bridge_instance("new1")])
+    flock = bn.session_state.fcntl.flock
+
+    def competing_switch(fd, op):
+        # Another writer gets the lock first and sets both pins. Our switch
+        # is now a re-pin, even though the CLI started on the old instance.
+        monkeypatch.setattr(bn.session_state.fcntl, "flock", flock)
+        bn.session_state.update(instance_id="new1", target="chosen")
+        return flock(fd, op)
+
+    monkeypatch.setattr(bn.session_state.fcntl, "flock", competing_switch)
+    assert bn.cli.main(["instance", "use", "new1"]) == 0
+    assert bn.session_state.read()["target"] == "chosen"
+    assert "cleared stale target pin" not in capsys.readouterr().out
+
+
 def test_instance_use_keeps_target_pin_on_same_instance(tmp_session, monkeypatch, capsys):
     # Re-pinning the SAME instance keeps the target pin (not a switch).
     bn.session_state.update(instance_id="same1", target="recv_daemon")
