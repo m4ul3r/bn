@@ -50,7 +50,9 @@ _source_verified: dict[str, bool] = {}
 # File session id -> verified providers in the live project database view.
 # Separate from bn.links until a snapshot succeeds: dropping the view also
 # drops its unsaved bindings without touching the database's deletion guard.
-_project_links: dict[str, dict[str, str]] = {}
+# A present None means a partial write with no trustworthy live map. It
+# must not be confused with a view that has not attempted linking yet.
+_project_links: dict[str, dict[str, str] | None] = {}
 # File session id -> what the view carried when THIS bridge opened it (#973):
 # None for a view opened from raw bytes, which cannot have inherited an
 # annotation; for a view opened from a database, the annotation counts it held

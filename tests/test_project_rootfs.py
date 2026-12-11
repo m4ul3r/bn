@@ -1244,7 +1244,8 @@ def test_relink_protects_saved_and_live_children_until_snapshot_or_discard(world
     }]
 
 
-def test_failed_first_relink_does_not_replace_saved_provider_on_retry(world):
+@pytest.mark.parametrize("read_error", [False, True], ids=["rejected-write", "readback-error"])
+def test_failed_first_relink_does_not_replace_saved_provider_on_retry(world, read_error):
     w = world
     old = library(w, "/other/libparent.so")
     raw = target(w, [old.name])
@@ -1257,12 +1258,29 @@ def test_failed_first_relink_does_not_replace_saved_provider_on_retry(world):
     bv = _database_view(w, raw, saved, [old.name], ["extra"])
     bv.externals[old.name]._backing_file = old
     w.instance._project_load("app", link=False)
-    bv.locations[0].reject = True
-    assert link(w, relink=True)["status"] == "verification_failed"
+    locations = bv.get_external_locations
+
+    def broken_readback():
+        if bv.externals[old.name].backing_file is new:
+            raise RuntimeError("cannot enumerate after rebinding")
+        return locations()
+
+    if read_error:
+        bv.get_external_locations = broken_readback
+    else:
+        bv.locations[0].reject = True
+    result = link(w, relink=True)
+    assert result["status"] == ("internal_error" if read_error else "verification_failed")
     assert bv.externals[old.name].backing_file is new
-    assert "linked provider" in _delete(w, new.id)["error"]
+    assert "unverified" in _delete(w, new.id)["error"]
+    assert "unverified" in _delete(w, old.id)["error"]
+    bv.file.save_auto_snapshot = lambda: pytest.fail("unverified bindings reached the database")
+    with pytest.raises(RuntimeError, match="unverified"):
+        w.instance._save_database("app")
+    bv.get_external_locations = locations
     bv.locations[0].reject = False
     assert link(w, relink=True)["success"]
+    assert "linked provider" in _delete(w, new.id)["error"]
     w.instance._project_close(force=True)
     manager.open(str(w.root), self_pid=os.getpid())
     assert "saved database" in _delete(w, old.id)["error"]

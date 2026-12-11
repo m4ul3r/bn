@@ -269,6 +269,18 @@ class LinkRecordUnreadable(RuntimeError):
             f"{detail}; it is left untouched")
 
 
+def _live_providers(session: str) -> dict[str, str] | None:
+    if session not in _project_links:
+        return None
+    providers = _project_links[session]
+    if providers is None:
+        raise LinkRecordUnreadable(
+            "live linked providers are unverified after a failed write; "
+            "retry project link or discard the affected view"
+        )
+    return providers
+
+
 def validate_link_record(raw: Any) -> dict[str, Any]:
     """*raw* (the decoded `bn.links` blob) as the version-1 record its readers
     index into -- `{"version": 1, "targets": {<file id>: {"project_path": str,
@@ -1481,7 +1493,7 @@ def linked_dependents(
         target_id = row.get("project_file_id")
         if target_id:
             open_ids[target_id] = row
-            providers = _project_links.get(row["session_id"])
+            providers = _live_providers(row["session_id"])
             if providers:
                 collect(target_id, providers)
     out: list[dict[str, Any]] = []
@@ -1557,7 +1569,7 @@ def save_project_database(bridge: Any, bv: Any, path: Any) -> dict[str, Any]:
         # The snapshot and metadata writes are separate native operations.
         # Guard both sets on disk first, so even an interrupted publication
         # cannot leave a saved provider deletable. A retry finalizes the map.
-        providers = _project_links.get(view_session_key(bv))
+        providers = _live_providers(view_session_key(bv))
         staged = False
         if providers is not None:
             links = manager.get_links()
