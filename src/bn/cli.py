@@ -158,17 +158,22 @@ def _resolve_output_format(args: argparse.Namespace) -> str:
     out = getattr(args, "out", None)
     if out is None:
         return fmt
-    inferred = _OUT_FORMAT_BY_SUFFIX.get(Path(str(out)).suffix.lower())
-    if inferred is None or inferred == fmt:
+    suffix = out.suffix if isinstance(out, Path) else Path(out).suffix
+    inferred = _OUT_FORMAT_BY_SUFFIX.get(suffix.lower())
+    if inferred is None:
         return fmt
-    suffix = Path(str(out)).suffix
     if getattr(args, "_format_explicit", False):
+        if inferred == fmt:
+            return fmt
         print(
             f"warning: --out {out} ends in {suffix} but --format {fmt} was given; "
             f"writing {fmt}. Pass --format {inferred} to write {inferred}.",
             file=sys.stderr,
         )
         return fmt
+    # After argument replay is captured, choosing a machine suffix is
+    # equivalent to passing --format, including for mutation defaults.
+    args._format_explicit = True
     print(
         f"note: inferring --format {inferred} from the {suffix} --out path; "
         f"pass an explicit --format to override.",
@@ -1088,7 +1093,7 @@ def _emit_result(
     text_renderer = _guarded_transform(
         text_renderer, f"render the {stem} result as text",
         advice="Rerun with --format json to see the raw result.")
-    fmt = _resolve_output_format(args)
+    fmt = args.format
     if text_renderer is not None and fmt == "text":
         result = text_renderer(result)
     _render_result(
@@ -2504,7 +2509,7 @@ def _call(
         # the exit-code helper ever runs its transform, so on that path this is
         # the first place the result is parsed.
         result = result_transform(result)
-    fmt = _resolve_output_format(args)
+    fmt = args.format
     # Derived from the flags recorded when this command's parser was built, so
     # every flag the note and the envelope's `rerun` offer is one THIS command
     # accepts (dogfood pass 3: the hand-maintained lists disagreed and named
@@ -2772,7 +2777,7 @@ def _fanout_call(
         # multi-target instance (so the row count > instance count is understood,
         # not read as a duplicate/bug).
         result["auto_expanded_instances"] = auto_expanded
-    fmt = _resolve_output_format(args)
+    fmt = args.format
     rendered: Any = result
     if fmt == "text":
         rendered = _render_fanout_text(result, inner_renderer=text_renderer,
@@ -3340,6 +3345,9 @@ def main(argv: list[str] | None = None) -> int:
     hint_argv = _target_hint_argv(args, parser)
     args._target_hint_argv = hint_argv
     args._target_hint_command = "bn " + shlex.join(hint_argv)
+    # Resolve once before handlers decide whether to page a request or
+    # reject a text-only flag. Rendering and errors use that same format.
+    args.format = _resolve_output_format(args)
 
     try:
         return handler(args)

@@ -248,7 +248,39 @@ def test_lines_flag_rejected_outside_text_mode(monkeypatch, capsys, argv):
     assert "Traceback" not in err
 
 
-def test_disasm_json_lines_are_sliced_by_bridge(fake_transport, capsys):
+@pytest.mark.parametrize("command", [["decompile"], ["il"], ["function", "structured-il"]])
+@pytest.mark.parametrize("suffix", ["json", "ndjson"])
+def test_inferred_machine_format_refuses_text_slice_before_send(
+    monkeypatch, tmp_path, capsys, command, suffix,
+):
+    _assert_no_bridge_call(monkeypatch)
+    out = tmp_path / f"body.{suffix}"
+
+    rc = bn.cli.main([*command, "main", "--lines", "1:5", "--out", str(out)])
+
+    assert rc == 2
+    stdout, stderr = capsys.readouterr()
+    error = json.loads(stdout)
+    assert error["ok"] is False
+    assert "--lines only applies to --format text" in error["error"]
+    assert error["error"] in stderr
+    assert not out.exists()
+
+
+def test_explicit_text_overrides_json_path_for_line_slice(fake_transport, tmp_path, capsys):
+    fake_transport({"decompile": {"ok": True, "result": {"text": "first\nsecond\nthird"}}})
+    out = tmp_path / "body.json"
+
+    rc = bn.cli.main(["decompile", "main", "-t", "active", "--lines", "2:2",
+                      "--out", str(out), "--format", "text"])
+
+    assert rc == 0
+    assert out.read_text() == "// lines 2-2 of 3\nsecond\n"
+    assert capsys.readouterr().err.count("warning: --out") == 1
+
+
+@pytest.mark.parametrize("suffix", [None, "json", "ndjson"])
+def test_disasm_json_lines_are_sliced_by_bridge(fake_transport, capsys, tmp_path, suffix):
     calls = fake_transport(
         {
             "disasm": {
@@ -263,23 +295,16 @@ def test_disasm_json_lines_are_sliced_by_bridge(fake_transport, capsys):
         }
     )
 
-    rc = bn.cli.main(
-        [
-            "disasm",
-            "sub_401000",
-            "--format",
-            "json",
-            "--lines",
-            "2:2",
-            "--target",
-            "active",
-        ]
-    )
+    out = tmp_path / f"listing.{suffix}" if suffix else None
+    output = ["--out", str(out)] if out else ["--format", "json"]
+    rc = bn.cli.main(["disasm", "sub_401000", "--lines", "2:2", "--target", "active", *output])
 
     assert rc == 0
     assert calls[-1]["params"]["line_start"] == 2
     assert calls[-1]["params"]["line_end"] == 2
-    assert json.loads(capsys.readouterr().out)["text"] == "line two"
+    payload = json.loads(out.read_text() if out else capsys.readouterr().out)
+    assert payload["text"] == "line two"
+    assert payload["line_range"] == {"start": 2, "end": 2}
 
 
 def test_json_format_error_emits_json_to_stdout(monkeypatch, capsys):
