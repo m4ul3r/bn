@@ -7693,6 +7693,10 @@ ROW_FIELD_OPS = [
     ("sections", {}, ("name", "start", "end", "length", "semantics")),
     ("xrefs", {"identifier": "0x401000"}, ("address", "function", "kind")),
     ("callsites", {"callee": "memcpy"}, ("callee", "containing_function", "call_addr", "caller_static")),
+    ("list_locals", {"identifier": "parse_packet"},
+     ("name", "storage", "type", "is_parameter", "index", "identifier", "source_type", "local_id")),
+    ("list_frame", {"identifier": "parse_packet"},
+     ("storage", "kind", "names", "types", "distance_to_next_slot", "to_canary", "variables")),
 ]
 
 
@@ -7700,6 +7704,7 @@ def _row_field_bv():
     fake_bn = sys.modules["binaryninja"]
     fn = _FakeFunction(0x401000, "parse_packet")
     fn.basic_blocks = [_FakeBasicBlock(0x401000, 0x401040)]
+    fn.stack_layout = [_FakeVariable(name="length", storage=-4, var_type="int", identifier=1)]
     callee = _FakeFunction(0x402000, "memcpy")
     imp = fake_bn.Symbol(fake_bn.SymbolType.ImportedFunctionSymbol, 0x403000, "printf")
     imp.short_name = "printf"
@@ -7741,12 +7746,12 @@ def test_empty_collections_still_declare_their_row_fields(monkeypatch, op, param
     # infer it from.
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
-    # `callsites` needs its callee to EXIST (an unknown callee is a different
-    # error), so that one op gets a view holding only the uncalled callee; every
-    # other op reads a genuinely empty view.
+    # Reads naming a function still need that function to exist.
     def empty_view(selector):
         if op == "callsites":
             return _FakeBV(functions=[_FakeFunction(0x402000, "memcpy")])
+        if op in ("list_locals", "list_frame"):
+            return _FakeBV(functions=[_FakeFunction(0x401000, "parse_packet")])
         if op == "xrefs":
             # The queried address must be MAPPED: an empty page is only a real
             # answer for an address that exists, and the #374 gate now rejects an
@@ -7761,6 +7766,22 @@ def test_empty_collections_still_declare_their_row_fields(monkeypatch, op, param
     assert result["items"] == []
     missing = [key for key in expected if key not in result["row_fields"]]
     assert not missing, f"{op} empty-page row_fields missing {missing}"
+
+
+def test_local_span_fields_stay_optional_on_empty_and_stack_only_pages(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _row_field_bv()
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    spans = {"distance_to_next_slot", "span_to_next"}
+    for identifier in ("parse_packet", "memcpy"):
+        page = instance._dispatch_on_main("list_locals", {"identifier": identifier}, "active")
+        assert bool(page["items"]) == (identifier == "parse_packet")
+        assert spans.isdisjoint(page["row_fields"])
+        assert set(page["row_fields_optional"]) == spans
+        for row in page["items"]:
+            assert spans <= row.keys()
 
 
 def test_row_fields_is_not_attached_to_non_collection_results(monkeypatch):

@@ -3588,9 +3588,37 @@ def test_target_list_marks_sticky(tmp_session, fake_transport, capsys):
     parsed = json.loads(capsys.readouterr().out)
     # #358: target list now uses the {kind, items} envelope.
     assert parsed["kind"] == "targets"
+    assert parsed["total"] == parsed["returned"] == 2
+    assert parsed["offset"] == 0 and parsed["has_more"] is False
+    assert set(parsed["row_fields"]) == {"target_id", "selector", "filename"}
+    assert set(parsed["row_fields_optional"]) == {"sticky"}
     by_sel = {entry["selector"]: entry for entry in parsed["items"]}
     assert by_sel["foo.so"].get("sticky") is True
     assert "sticky" not in by_sel["bar.so"]
+
+
+def test_target_list_empty_schema_matches_bridge_rows_even_with_one_pin(
+    tmp_session, fake_transport, capsys, monkeypatch,
+):
+    from _bridge_fakes import _FakeFileBV, _load_bridge
+
+    bridge = _load_bridge(monkeypatch)
+    view = _FakeFileBV("/proj/sample.bndb")
+    monkeypatch.setattr(bridge, "_collect_open_views_state", lambda strict=False: ([view], True))
+    rows = bridge.TargetManager().refresh()
+    expected = set(rows[0])
+    bn.session_state.update(target="sample.bndb")
+
+    for items in ([], rows):
+        fake_transport({"list_targets": {"ok": True, "result": items}})
+        assert bn.cli.main(["target", "list", "--format", "json"]) == 0
+        page = json.loads(capsys.readouterr().out)
+        assert page["total"] == page["returned"] == len(items)
+        assert page["offset"] == 0 and page["has_more"] is False
+        assert set(page["row_fields"]) == expected
+        assert set(page["row_fields_optional"]) == {"sticky"}
+        if items:
+            assert page["items"][0]["sticky"] is True
 
 
 def test_stale_sticky_instance_emits_hint(tmp_session, monkeypatch, capsys):
