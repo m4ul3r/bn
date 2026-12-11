@@ -1952,8 +1952,14 @@ def _session_restart(args: argparse.Namespace) -> int:
 
 
 def _project_load_link_failed(result: Any) -> bool:
-    link = result.get("link") if isinstance(result, dict) else None
-    return isinstance(link, dict) and project_auto_link_failed(link.get("status"), link.get("success"))
+    if not isinstance(result, dict):
+        raise BridgeError("malformed project_load result: expected an object")
+    link = result.get("link")
+    if link is None:
+        return False
+    if not isinstance(link, dict):
+        raise BridgeError("malformed project_load result: expected an object for link")
+    return project_auto_link_failed(link.get("status"), link.get("success"))
 
 
 def _require_headless_lifecycle(inst: Any) -> None:

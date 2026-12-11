@@ -39,4 +39,8 @@ FAILED_MUTATION_STATUSES = {
 
 def project_auto_link_failed(status: object, success: object) -> bool:
     """Either failure signal is sufficient, even if the other is absent."""
-    return success is False or (isinstance(status, str) and status in FAILED_MUTATION_STATUSES)
+    # Match the renderer's _flag_field: False and integer 0 are both negative
+    # wire flags, but null and other falsey values are not.
+    return (isinstance(success, int) and not success) or (
+        isinstance(status, str) and status in FAILED_MUTATION_STATUSES
+    )

@@ -2123,6 +2123,7 @@ def _render_session_start_text(value: Any) -> str:
         for item in loaded:
             if isinstance(item, dict):
                 error = item.get("error")
+                notes = _field_list(item, "notes")
                 if error:
                     # #857 r4 minor: name the path actually TRIED. A restart
                     # reloads a saved target from its backing database, so
@@ -2160,13 +2161,13 @@ def _render_session_start_text(value: Any) -> str:
                         failure = _project_auto_link_failure(link)
                         if failure:
                             lines.append(f"  auto-link FAILED: {_escape_control_chars(failure)}")
-                            if not item.get("notes"):
+                            if not notes:
                                 reason = _text_value(link, "error") or _project_link_message(link)
                                 if reason:
                                     lines.append(f"  auto-link note: {_escape_control_chars(reason)}")
                         lines.extend(_rebind_lines(link, changed_only=True))
                         lines.extend(_refused_library_lines(link))
-                for note in _field_list(item, "notes"):
+                for note in notes:
                     lines.append(f"  note: {note}")
             else:
                 lines.append(f"- {_render_fallback_text(item)}")

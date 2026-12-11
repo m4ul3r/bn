@@ -4465,6 +4465,17 @@ def test_save_text_says_an_export_is_not_the_targets_database():
     assert plain == "saved: /ro/demod.bndb"
 
 
+def test_render_session_start_text_malformed_notes_do_not_hide_link_error():
+    from bn.formatters import _render_session_start_text
+
+    out = _render_session_start_text({
+        "loaded": [{"path": "/fw/app", "notes": "wrong shape",
+                    "link": {"success": False, "error": "provider unavailable"}}],
+    })
+    assert "! malformed notes" in out
+    assert "auto-link note: provider unavailable" in out
+
+
 def test_render_session_start_text_surfaces_reload_capture_failure():
     # Follow-up to PR #703 round 3: `reload_capture_failed` was invisible in
     # text mode -- only stderr and the exit code carried the signal. Default

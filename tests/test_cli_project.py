@@ -1722,6 +1722,7 @@ def test_project_load_auto_link_failure_keeps_target_and_exits_three(
 
 @pytest.mark.parametrize("link", [
     {"success": False},                                   # no status at all
+    {"success": 0},                                       # numeric wire flag
     {"success": False, "status": "verified"},             # a non-failing status
 ])
 def test_project_load_success_false_alone_is_a_failed_link_1073(
@@ -1854,6 +1855,19 @@ def test_project_load_no_link_skipped_and_successful_link_exit_zero(
     assert bn.cli.main(argv) == 0
     assert json.loads(capsys.readouterr().out) == result
     assert calls[0]["params"]["link"] is not no_link
+
+
+@pytest.mark.parametrize("result", [[], {"loaded": True, "link": []}])
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_project_load_malformed_reply_exits_two(
+        fake_transport, monkeypatch, capsys, result, output_format):
+    _one_instance(monkeypatch)
+    fake_transport({"project_load": {"ok": True, "result": result}})
+    assert bn.cli.main(["project", "load", "usr/bin/app", "--format", output_format]) == 2
+    captured = capsys.readouterr()
+    assert "malformed project_load result" in captured.err
+    if output_format == "json":
+        assert "malformed project_load result" in json.loads(captured.out)["error"]
 
 
 @pytest.mark.parametrize("status", [None, "invalid_request", "internal_error"])
