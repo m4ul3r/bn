@@ -226,61 +226,6 @@ def _demangled_arity(bv, raw_name: str) -> tuple[int, int, bool] | None:
     return len(params), len(params) - int(has_this), variadic
 
 
-def _format_mismatch(bv, params: list, raw_name: str) -> dict[str, int] | None:
-    """Compare a printf-like literal with the arguments following it (#1109).
-
-    A known format position excludes strings passed as *values*. For unknown
-    loggers take the first plausible format only. A scanf directive or a
-    va_list does not obey printf's one-argument-per-conversion rule.
-    """
-    name = il_format._normalize_libc_name(raw_name)
-    family = il_format._variadic_format_family(name)
-    if family and family[1]:
-        return None
-    if name.startswith("v") and (
-            il_format._variadic_format_family(name[1:]) or name in {"vasprintf", "vasprintf_chk"}):
-        return None
-    for index, param in enumerate(params):
-        if family and index != family[0]:
-            continue
-        if il_format._il_op_name(param) not in ("MLIL_CONST_PTR", "HLIL_CONST_PTR"):
-            continue
-        try:
-            # BN's .string carries the annotation even for literals below
-            # the discovery floor. Older APIs only expose discovered strings.
-            annotation = getattr(param, "string", ())
-            if annotation is None:
-                continue
-            if annotation:
-                literal = annotation[0]
-            else:
-                address = int(param.constant)
-                ref = bv.get_string_at(address)
-                if ref is None or getattr(ref, "start", address) != address:
-                    continue
-                literal = ref.value
-            directives = il_format._probable_format_directives(literal)
-        except Exception:  # unreadable string metadata must not hide other arity evidence
-            continue
-        if not directives:
-            continue
-        expected = len(directives) + sum(token.count("*") for token in directives)
-        shown = len(params) - index - 1
-        if shown == expected:
-            return None
-        return {"index": index, "conversions": len(directives), "expected": expected,
-                "rendered": shown}
-    return None
-
-
-def _format_note(fmt: dict[str, int]) -> str:
-    count, shown = fmt["conversions"], fmt["rendered"]
-    stars = fmt["expected"] - count
-    width = f" plus {stars} width/precision argument(s)" if stars else ""
-    return (f"format has {count} conversion{'s' if count != 1 else ''}{width}, "
-            f"{shown} argument{'s' if shown != 1 else ''} shown after it")
-
-
 def _call_arity_findings(bv, func) -> list[dict[str, Any]]:
     """One row per call whose rendered argument list is shorter than the call
     site's (#955), or -- for a mangled callee -- longer than its signature, or
@@ -615,6 +560,61 @@ def _window_values(bv, func, window: list, select_ids: set[int]) -> dict[str, st
             values[dest] = None
         written_so_far.add(dest)
     return {reg: (value[0] if value is not None else None) for reg, value in values.items()}
+
+
+def _format_mismatch(bv, params: list, raw_name: str) -> dict[str, int] | None:
+    """Compare a printf-like literal with the arguments following it (#1109).
+
+    A known format position excludes strings passed as *values*. For unknown
+    loggers take the first plausible format only. A scanf directive or a
+    va_list does not obey printf's one-argument-per-conversion rule.
+    """
+    name = il_format._normalize_libc_name(raw_name)
+    family = il_format._variadic_format_family(name)
+    if family and family[1]:
+        return None
+    if name.startswith("v") and (
+            il_format._variadic_format_family(name[1:]) or name in {"vasprintf", "vasprintf_chk"}):
+        return None
+    for index, param in enumerate(params):
+        if family and index != family[0]:
+            continue
+        if il_format._il_op_name(param) not in ("MLIL_CONST_PTR", "HLIL_CONST_PTR"):
+            continue
+        try:
+            # BN's .string carries the annotation even for literals below
+            # the discovery floor. Older APIs only expose discovered strings.
+            annotation = getattr(param, "string", ())
+            if annotation is None:
+                continue
+            if annotation:
+                literal = annotation[0]
+            else:
+                address = int(param.constant)
+                ref = bv.get_string_at(address)
+                if ref is None or getattr(ref, "start", address) != address:
+                    continue
+                literal = ref.value
+            directives = il_format._probable_format_directives(literal)
+        except Exception:  # unreadable string metadata must not hide other arity evidence
+            continue
+        if not directives:
+            continue
+        expected = len(directives) + sum(token.count("*") for token in directives)
+        shown = len(params) - index - 1
+        if shown == expected:
+            return None
+        return {"index": index, "conversions": len(directives), "expected": expected,
+                "rendered": shown}
+    return None
+
+
+def _format_note(fmt: dict[str, int]) -> str:
+    count, shown = fmt["conversions"], fmt["rendered"]
+    stars = fmt["expected"] - count
+    width = f" plus {stars} width/precision argument(s)" if stars else ""
+    return (f"format has {count} conversion{'s' if count != 1 else ''}{width}, "
+            f"{shown} argument{'s' if shown != 1 else ''} shown after it")
 
 
 def _arity_text(row: dict[str, Any]) -> str:
