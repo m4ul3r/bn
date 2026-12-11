@@ -121,7 +121,7 @@ def _close_target_by_name(args: argparse.Namespace, name: str) -> str:
     ``pinned_target`` so the bridge resolves that id and nothing else.
     """
     response = cli.send_request(
-        "list_targets", params={}, target=None,
+        "list_targets", params={"strict": True}, target=None,
         instance_id=getattr(args, "instance", None),
     )
     result = cli.unwrap_result(response, "list_targets")
@@ -251,7 +251,7 @@ def _close(args: argparse.Namespace) -> int:
     ):
         try:
             # Looked up on ``bn.cli`` at call time so tests patch one seam.
-            args.target = cli._implicit_target(args)
+            args.target = cli._implicit_target(args, strict=True)
             params["pinned_target"] = True
         except cli.MultiTargetError as exc:
             if explicit_target == "active":
