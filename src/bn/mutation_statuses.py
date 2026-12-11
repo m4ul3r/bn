@@ -35,3 +35,8 @@ FAILED_MUTATION_STATUSES = {
     "rollback_failed",
     "internal_error",
 }
+
+
+def project_auto_link_failed(status: object, success: object) -> bool:
+    """Either failure signal is sufficient, even if the other is absent."""
+    return success is False or (isinstance(status, str) and status in FAILED_MUTATION_STATUSES)

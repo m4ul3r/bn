@@ -2152,6 +2152,42 @@ def test_session_restart_replays_project_targets_by_file_id(monkeypatch, capsys)
     assert [x.get("project_file_id") for x in payload["loaded"]] == [None, _PROJECT_FILE_ID]
 
 
+@pytest.mark.parametrize("link, expected_rc", [
+    ({"success": False, "error": "provider unavailable"}, 1),
+    ({"status": "verification_failed", "notes": ["binding mismatch"]}, 1),
+    (None, 0),
+    ({"success": True, "status": "verified"}, 0),
+])
+def test_session_restart_project_auto_link_outcome(monkeypatch, capsys, link, expected_rc):
+    _restart_project_fixture(monkeypatch, meta=_PROJECT_META, rows=_PROJECT_ROWS)
+    inner = bn.cli.send_request
+
+    def with_link(op, **kwargs):
+        response = inner(op, **kwargs)
+        if op == "project_load":
+            response["result"].update(loaded=True, link=link, analyzed=False)
+        return response
+
+    monkeypatch.setattr(bn.cli, "send_request", with_link)
+    args = ["session", "restart", "keep-me"]
+    assert bn.cli.main(args) == expected_rc
+    out = capsys.readouterr().out
+    assert f"{_PROJECT_FILE_ID}  [not analyzed]" in out
+    if expected_rc:
+        assert f"auto-link FAILED: {link.get('status', '<unknown>')}" in out
+        assert (link.get("error") or link["notes"][0]) in out
+    else:
+        assert "auto-link FAILED" not in out
+
+    assert bn.cli.main([*args, "--format", "json"]) == expected_rc
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["restarted"] and payload["project"]["opened"]
+    replay = next(x for x in payload["loaded"] if x.get("project_file_id") == _PROJECT_FILE_ID)
+    assert replay["loaded"] and "error" not in replay
+    assert replay["link"] == link
+    assert replay.get("auto_link_failed", False) is bool(expected_rc)
+
+
 def test_session_restart_lists_each_rebind_of_a_replayed_project_target_1078(monkeypatch, capsys):
     """#1078: the replay's auto-link could move an import onto a different
     provider and the restart said nothing (a `rebound` count buried in the
