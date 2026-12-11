@@ -9,9 +9,9 @@ import shlex
 import unicodedata
 from typing import Any, Callable, Iterator, Sequence
 
-from . import session_state
 from .target_hint import instance_option, open_target_lines, target_option, target_row
 from .transport import BridgeError
+from . import session_state
 
 # FAILED_MUTATION_STATUSES is DEFINED in `mutation_statuses`, a stdlib-only leaf
 # module symlinked into the bridge package, and re-exported here. Two owners is
