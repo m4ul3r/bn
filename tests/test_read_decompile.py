@@ -4345,6 +4345,43 @@ def test_select_warning_opens_a_window_at_the_first_distant_site_1096(monkeypatc
         assert "`bn disasm 0x401000`" in text
 
 
+@pytest.mark.parametrize("suffix", ["", "eb"])
+def test_select_window_keeps_thumb_mode_in_overlapping_arm_function_1096(
+        monkeypatch, capsys, suffix):
+    import shlex
+
+    import bn.cli
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    arm = _FakeArch(name="armv7" + suffix)
+    thumb = _FakeArch(name="thumb2" + suffix)
+    arm.get_instruction_text = lambda data, address: (["mov r0, r0"], 4)
+    thumb.get_instruction_text = lambda data, address: (
+        ["it eq" if address == 0x1002 else "movs r0, #0"], 2)
+    outer = _FakeFunction(0x1000, "outer", arch=arm)
+    outer.basic_blocks = [_FakeBasicBlock(0x1000, 0x1008)]
+    guard = _FakeFunction(0x1002, "guard", arch=thumb)
+    guard.basic_blocks = [_FakeBasicBlock(0x1002, 0x1006)]
+    bv = _FakeBV(functions=[outer, guard], arch=arm, memory={0x1000: bytes(8)})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    monkeypatch.setattr(bridge.read_decompile.bn, "Architecture",
+                        {arm.name: arm, thumb.name: thumb}, raising=False)
+
+    def send(op, *, target, params, **kwargs):
+        assert op == "disasm"
+        return {"ok": True, "result": instance._disasm(target, **params)}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    note = bridge.read_decompile._flattened_guard_warning(bv, guard)
+    [window] = [cmd for cmd in _printed_commands(note["summary"]) if "--linear" in cmd]
+    assert window in _printed_commands(note["detail"])
+    assert bn.cli.main(shlex.split(window)[1:]) == 0
+    output = capsys.readouterr().out
+    assert "decoded as " + thumb.name in output and "it eq" in output
+    assert "inside guard" in output and "NOT a recovered instruction" not in output
+
+
 def test_split_and_jump_warnings_print_commands_that_run_1058():
     import re
 

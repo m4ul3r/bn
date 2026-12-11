@@ -457,6 +457,11 @@ def _flattened_guard_warning(bv, func) -> dict[str, Any] | None:
     # decoding needs no unique owner and starts at a known instruction here.
     # Keep the entry listing for the preceding instructions and other sites.
     window = f"bn disasm {hex(sites[0])} --linear 16"
+    # An overlapping function may otherwise supply the opposite ARM/Thumb
+    # mode, decoding a different instruction at exactly the same address.
+    mode = _linear_mode_for_arch(bv, arch)
+    if mode is not None:
+        window += f" --mode {mode}"
     entry = hex(int(func.start))
     return _warning_row(
         "select",
@@ -2753,6 +2758,18 @@ def _is_classic_arm_or_thumb_arch(name: str) -> bool:
     return n.startswith("arm") or n.startswith("thumb")
 
 
+def _linear_mode_for_arch(bv: Any, arch: Any) -> str | None:
+    """A --mode that reproduces this function's decoder on this view, if any."""
+    view_name = getattr(getattr(bv, "arch", None), "name", "") or ""
+    if not _is_classic_arm_or_thumb_arch(view_name):
+        return None
+    name = getattr(arch, "name", None)
+    for mode in ("arm", "thumb"):
+        if name == _ARM_MODE_ARCHES[mode, view_name.endswith("eb")]:
+            return mode
+    return None
+
+
 def _linear_decode_arch(ctx, bv, address: int, mode):
     """The architecture to linearly decode at *address* (#382).
 
@@ -2878,6 +2895,13 @@ def _disasm_linear(ctx, bv, identifier, count: int, *, mode=None,
         containers = ctx._functions_containing(bv, int(address))
         if containers:
             containing_func = containers[0]
+            # A Thumb instruction start may be mid-instruction in the ARM
+            # owner. Use the matching owner for boundary checks and snapping.
+            if mode is not None and len(containers) > 1:
+                for owner in containers:
+                    if _linear_mode_for_arch(bv, getattr(owner, "arch", None)) == mode:
+                        containing_func = owner
+                        break
     except Exception:
         containing_func = None
     boundary_warning = None
