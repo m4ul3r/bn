@@ -2538,6 +2538,20 @@ def test_function_cfg_slices_by_block_and_names_the_flag(fake_transport, capsys)
     assert "--limit" in rerun and "--address-window" in rerun
 
 
+@pytest.mark.parametrize("bounds", [
+    ["--offset", "0"], ["--offset", "1"], ["--limit", "1"],
+    ["--address-window", "0x401000:0x401008"],
+])
+def test_function_cfg_refuses_unsliced_old_bridge_response(fake_transport, capsys, tmp_path, bounds):
+    fake_transport({"cfg": _CFG_RESULT})
+    output = tmp_path / "page.json"
+    rc = bn.cli.main(["function", "cfg", "process_packet", "--target", "active",
+                      "--format", "json", "--out", str(output), *bounds])
+    captured = capsys.readouterr()
+    assert rc == 2 and "restart the bridge" in captured.err + captured.out
+    assert not output.exists() and "TrueBranch" not in captured.out
+
+
 def test_function_cfg_builds_request_and_renders_blocks(fake_transport, capsys):
     calls = fake_transport({
         "list_targets": {"ok": True, "result": [{"target_id": "1:1:1", "selector": "demo_app.bndb"}]},

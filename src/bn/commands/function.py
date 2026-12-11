@@ -741,7 +741,7 @@ def _disasm(args: argparse.Namespace) -> int:
              arg("--limit", type=_positive_int, metavar="N",
                  help="Return at most N whole blocks in block-start order (default all); "
                       "outgoing edges may point outside the page"),
-             arg("--offset", type=_non_negative_int, default=0,
+             arg("--offset", type=_non_negative_int,
                  help="Skip this many matching blocks before applying --limit"),
              arg("--address-window", metavar="A:B",
                  help="Keep blocks overlapping [A, B) in asm, or containing an instruction "
@@ -750,17 +750,32 @@ def _disasm(args: argparse.Namespace) -> int:
          estimable=True)
 def _function_cfg(args: argparse.Namespace) -> int:
     params: dict[str, Any] = {"identifier": args.identifier, "view": args.view}
-    if args.offset:
+    if args.offset is not None:
         params["offset"] = args.offset
     if args.limit is not None:
         params["limit"] = args.limit
     if args.address_window is not None:
         params["address_window"] = args.address_window
+
+    def require_slice(value: Any) -> Any:
+        # Earlier bridges silently ignore the new keys and return the entire
+        # graph. Refuse before rendering, estimating or writing that result.
+        if (not isinstance(value, dict)
+                or not {"total_blocks", "matched_blocks", "returned", "has_more", "limit"} <= value.keys()
+                or value.get("offset") != params.get("offset", 0)
+                or value["limit"] != args.limit
+                or (args.address_window is not None and not value.get("address_window"))):
+            raise BridgeError("The running bridge did not confirm the requested CFG slice; "
+                              "restart the bridge and retry.")
+        return value
+
+    sliced = args.offset is not None or args.limit is not None or args.address_window is not None
     return _call(
         args,
         "cfg",
         params,
         require_target=True,
+        result_transform=require_slice if sliced else None,
         text_renderer=lambda value: _resolution_note(value) + _render_cfg_text(value),
         stem="cfg",
     )
