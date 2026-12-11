@@ -306,6 +306,38 @@ def _view_memo_clear(bv, slot: str) -> None:
         state.values.pop(slot, None)
 
 
+class _StubLookup:
+    """One read's lazy view of the name index, shared by all its callers.
+
+    Each new spelling still gets the ordinary liveness and completeness
+    checks. Only the view-wide count check and resolved stub associations
+    are shared; a later request must validate against its own view state.
+    """
+
+    def __init__(self, ctx: BridgeContext, bv):
+        self.ctx = ctx
+        self.bv = bv
+        self.index: _NameIndex | None = None
+        self.memoised = False
+        self.bodies: dict[int, Any] = {}
+
+    def group(self, name: str) -> list[Any]:
+        return self.ctx._scan_functions_by_name(self.bv, name, snapshot=self)[0]
+
+    def body_for(self, stub):
+        """Only a unique body across *all* raw and display spellings qualifies."""
+        if _symbol_type_name(stub) not in _STUB_SYMBOL_TYPE_NAMES:
+            return None
+        start = int(stub.start)
+        if start not in self.bodies:
+            matches = {}
+            for spelling in self.ctx._function_name_forms(stub):
+                for fn in self.group(spelling.removesuffix("@plt")):
+                    matches[int(fn.start)] = fn
+            self.bodies[start] = self.ctx._resolve_impl_over_stub(list(matches.values()))
+        return self.bodies[start]
+
+
 class _NameIndex:
     """Every function's spellings -> the START ADDRESSES carrying them, from ONE pass.
 
@@ -387,38 +419,6 @@ class _NameIndex:
 
     def folded_matches(self, bv, text: str) -> tuple[list[Any], int]:
         return self._resolve(bv, self._starts(self.folded, text.lower()))
-
-
-class _StubLookup:
-    """One read's lazy view of the name index, shared by all its callers.
-
-    Each new spelling still gets the ordinary liveness and completeness
-    checks. Only the view-wide count check and resolved stub associations
-    are shared; a later request must validate against its own view state.
-    """
-
-    def __init__(self, ctx: BridgeContext, bv):
-        self.ctx = ctx
-        self.bv = bv
-        self.index: _NameIndex | None = None
-        self.memoised = False
-        self.bodies: dict[int, Any] = {}
-
-    def group(self, name: str) -> list[Any]:
-        return self.ctx._scan_functions_by_name(self.bv, name, snapshot=self)[0]
-
-    def body_for(self, stub):
-        """Only a unique body across *all* raw and display spellings qualifies."""
-        if _symbol_type_name(stub) not in _STUB_SYMBOL_TYPE_NAMES:
-            return None
-        start = int(stub.start)
-        if start not in self.bodies:
-            matches = {}
-            for spelling in self.ctx._function_name_forms(stub):
-                for fn in self.group(spelling.removesuffix("@plt")):
-                    matches[int(fn.start)] = fn
-            self.bodies[start] = self.ctx._resolve_impl_over_stub(list(matches.values()))
-        return self.bodies[start]
 
 
 class BridgeContext:
