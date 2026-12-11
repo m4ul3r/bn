@@ -3741,6 +3741,11 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
     merged = collections.defaultdict(dict)
     for label, _render, key, _kind, ctx in _runtime_population():
         merged[label.split("(")[0]].update(copy.deepcopy(ctx))
+    # Exercise both counts in the data-symbol page footer. An empty list
+    # takes the past-the-end branch, which need not state either count.
+    merged["_render_data_symbols_text"] = {
+        "items": [{"a": "0x404010", "n": "g_state"}], "returned": 1, "has_more": True,
+    }
     renderers = {}
     for label, render in _probe_renderers():
         renderers.setdefault(label.split("(")[0], render)
