@@ -15,11 +15,11 @@ from pathlib import Path
 
 import pytest
 
-from _bridge_fakes import _SaveBV, _load_bridge, _register_views
+from _bridge_fakes import _MetadataMixin, _RawView, _SaveBV, _load_bridge, _register_views
 from _project_fakes import SQLITE_MAGIC, FakeProject, FakeProjectFile
 
 
-class FakeView:
+class FakeView(_MetadataMixin):
     """A loaded view. *pf* is its `ProjectFile` (None for a standalone view)."""
 
     _sessions = iter(range(1000, 10_000))
@@ -535,7 +535,9 @@ def _install_load(world, factory):
 
 def test_project_load_prefers_the_sibling_database(world):
     f = world.files
-    calls = _install_load(world, lambda pf: FakeView(pf.path_on_disk, pf, has_database=True))
+    legacy = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)
+    legacy.file.raw = _RawView(Path(f.app.path_on_disk).read_bytes())
+    calls = _install_load(world, lambda pf: legacy)
     result = world.instance._project_load("fw/app")
     assert calls == [f.app_db]
     assert result["loaded"] is True
@@ -546,6 +548,40 @@ def test_project_load_prefers_the_sibling_database(world):
     assert result["target"]["selector"] == "app.bndb"
     assert any("--no-bndb" in note for note in result["notes"])
     assert world.module._headless_views[0].file.filename == f.app_db.path_on_disk
+
+
+@pytest.mark.parametrize("already_open", [False, True])
+@pytest.mark.parametrize(("stored", "reason"), [
+    (b"\x7fNEW", "different bytes"),  # same size as the current raw file
+    (None, "no source hash"),
+])
+def test_project_load_requires_positive_legacy_evidence(world, already_open, stored, reason):
+    f = world.files
+    db = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)
+    if stored is not None:
+        db.file.raw = _RawView(stored)
+    if already_open:
+        _rows(world, db)
+    _install_load(world, lambda pf: db)
+    with pytest.raises(RuntimeError, match=reason) as refused:
+        world.instance._project_load(f.app.id)
+    assert "/fw/app.bndb" in str(refused.value) and "--no-bndb" in str(refused.value)
+    assert db.closed is not already_open
+    assert world.module._headless_views == ([db] if already_open else [])
+    assert not world.module._load_in_progress
+    if already_open:
+        assert world.instance._project_load(f.app_db.id)["already_open"]
+
+
+def test_project_load_cannot_verify_missing_raw_blob(world):
+    f = world.files
+    db = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)
+    db.file.raw = _RawView(Path(f.app.path_on_disk).read_bytes())
+    Path(f.app.path_on_disk).unlink()
+    _install_load(world, lambda pf: db)
+    with pytest.raises(RuntimeError, match="raw file could not be read"):
+        world.instance._project_load("fw/app")
+    assert db.closed and not world.targets.refresh()
 
 
 def test_project_load_raw_when_prefer_bndb_is_false(world):
@@ -571,6 +607,7 @@ def test_project_load_quick_skips_analysis_for_a_raw_file(world):
 def test_project_load_dedups_by_file_id(world):
     f = world.files
     already = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)
+    already.file.raw = _RawView(Path(f.app.path_on_disk).read_bytes())
     _rows(world, already)
     calls = _install_load(world, lambda pf: pytest.fail("must not load again"))
     for selector in ("fw/app", "fw/app.bndb", f.app_db.id):
@@ -587,6 +624,7 @@ def test_project_load_dedups_by_file_id(world):
 def test_project_reload_after_first_save_reuses_live_view(world, selector_kind, updates_live_filename):
     raw = world.files.loader
     bv = FakeView(raw.path_on_disk, raw)
+    bv.file.raw = _RawView(Path(raw.path_on_disk).read_bytes())
     original_save = bv.create_database
 
     def native_save(dest):
@@ -599,6 +637,8 @@ def test_project_reload_after_first_save_reuses_live_view(world, selector_kind, 
     bv.create_database = native_save
     calls = _install_load(world, lambda pf: bv)
     first = world.instance._project_load(raw.id, quick=True)
+    # A patch after open must not replace the source identity on first save.
+    bv.file.raw = _RawView(b"edited")
     saved = world.instance._save_database("loader")
     assert bv.project_file is raw  # BN retains this stale native association.
     selector = {
@@ -610,6 +650,23 @@ def test_project_reload_after_first_save_reuses_live_view(world, selector_kind, 
     assert again["already_open"] and not again["loaded"]
     assert again["target"]["target_id"] == first["target"]["target_id"]
     assert calls == [raw] and world.module._headless_views == [bv]
+
+
+def test_project_load_rechecks_source_even_if_patched_bytes_match_replacement(world):
+    raw = world.files.loader
+    bv = FakeView(raw.path_on_disk, raw)
+    bv.file.raw = _RawView(Path(raw.path_on_disk).read_bytes())
+    _install_load(world, lambda pf: bv)
+    world.instance._project_load(raw.id)
+    patched = b"\x7fNEW"
+    bv.file.raw = _RawView(patched)
+    saved = world.instance._save_database("loader")
+    bv.file.has_database = True
+    world.project.delete_file(raw)
+    replacement = world.project.add_file(raw.name, data=patched)
+    with pytest.raises(RuntimeError, match="different bytes"):
+        world.instance._project_load(replacement.id)
+    assert world.instance._project_load(saved["project_file_id"])["already_open"]
 
 
 def test_project_load_refuses_ambiguous_siblings_before_native_open(world):

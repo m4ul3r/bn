@@ -1555,8 +1555,9 @@ def save_project_database(bridge: Any, bv: Any, path: Any) -> dict[str, Any]:
         open_note = f" Open targets: {', '.join(writers)}." if writers else ""
         raise RuntimeError(
             f"{manager.path_in_project(pf)} already has a database file "
-            f"{manager.path_in_project(sibling)} ({sibling.id}); load that file instead. "
-            f"A second database for one binary is not created implicitly.{open_note}"
+            f"{manager.path_in_project(sibling)} ({sibling.id}); load that file instead "
+            "only if it describes the intended build. To save a different build, "
+            f"import it under another name with --name.{open_note}"
         )
     new = manager.create_database_file(bv, pf)
     new_id = str(new.id)
