@@ -993,10 +993,10 @@ def _render_proto_text(value: Any, *, mangled: bool = False) -> str:
 
 
 def _local_page_note(value: dict[str, Any], items: list[Any]) -> str | None:
-    if not items:
+    if not items and _field_present(value, "total"):
         total = _count_field(value, "total")
         offset = _count_field(value, "offset")
-        if total and offset >= total:
+        if offset > 0 and 0 <= total <= offset and not _field_skewed("total"):
             return f"none (offset {offset} is past the end; {total} total)"
     return _paging_footer(value, items, _field_skewed("items") or _field_skewed("locals"))
 

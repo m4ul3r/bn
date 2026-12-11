@@ -413,6 +413,19 @@ def test_local_pages_disclose_their_window_and_export_all(fake_transport, capsys
     assert calls[-1]["params"]["limit"] is None
 
 
+@pytest.mark.parametrize(("flags", "op"), [([], "list_locals"), (["--frame"], "list_frame")])
+def test_local_offset_past_empty_function_is_a_valid_empty_page(fake_transport, capsys, flags, op):
+    fake_transport({op: {"ok": True, "result": {
+        "function": {"name": "leaf_stub", "address": "0x401000"},
+        "items": [], "total": 0, "offset": 1, "returned": 0, "has_more": False,
+        "slot_count": 0, "variable_count": 0,
+    }}})
+    assert bn.cli.main(["local", "list", "leaf_stub", "-t", "active", *flags, "--offset", "1"]) == 0
+    text = capsys.readouterr().out
+    assert "none (offset 1 is past the end; 0 total)" in text
+    assert "page position not stated" not in text
+
+
 def test_local_list_text_is_slim(fake_transport, capsys):
     fake_transport({
         "list_locals": {
