@@ -952,9 +952,12 @@ def _callsites(args: argparse.Namespace) -> int:
     params: dict[str, Any] = {
         "callee": args.callee,
         "within_identifiers": within_identifiers,
-        "context": 0 if args.compact and args.format == "text" else args.context,
+        "context": args.context,
         "caller_static": bool(args.caller_static),
     }
+    if args.compact and args.format == "text":
+        params["context"] = 0
+        params["include_excerpts"] = False
     # #824: unconditional, like the sibling paged reads.
     params["offset"] = args.offset
     limit = _effective_limit(args)

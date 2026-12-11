@@ -341,17 +341,6 @@ def _callsites_within_function(ctx, bv, callee, func, *, context: int,
         )
         if variadic_hint is not None:
             rows[-1]["callee_variadic"] = _variadic_hint_for_caller(variadic_hint, func)
-        if hlil_statement is None:
-            # #792: the statement is null (with a reason), but the callsite is
-            # still visible in the decompilation. Rendering that body is by far
-            # the most expensive thing this row can carry, so the row only
-            # RECORDS which function would have to be rendered and
-            # `_attach_callsite_excerpts` fills the excerpt for the returned page
-            # -- the same transient-handle convention `_fn` uses for the function
-            # listing, and the same reason (#814): a scan that reads
-            # `offset + limit + 1` rows must not pay a whole-function
-            # decompilation for the rows paging then drops.
-            rows[-1]["_excerpt_fn"] = func
     if rows:
         _attach_callsite_arity(bv, func, rows)
     rows.sort(key=lambda item: int(item["call_addr"], 16))
@@ -740,6 +729,7 @@ def _callsites(
     *,
     within_identifiers: list[Any],
     context: int = 3,
+    include_excerpts: bool = True,
     offset: int = 0,
     limit: int | None = 100,
 ) -> dict[str, Any]:
@@ -854,6 +844,10 @@ def _callsites(
             row["call_index"] = call_index
             row["within_query"] = str(within_query)
             row["also_in"] = _other_containing_functions(ctx, bv, row["call_addr"], func)
+            # #792: defer whole-function rendering to the returned page.
+            # Compact text uses only the null reason, never an excerpt.
+            if include_excerpts and row["hlil_statement"] is None:
+                row["_excerpt_fn"] = func
             rows_by_call[row["call_addr"]] = row
             rows.append(row)
         if (
@@ -864,83 +858,33 @@ def _callsites(
             scan_truncated = True
             break
 
-    # Producer side of the monotone `total` contract (#694 item 3): `total`
-    # stays `null` here while the caller scan is capped, becomes the exact
-    # count once a later page's scan completes without truncation, and never
-    # regresses from an int back to `null` or to a different int.
-    if caller_scan_truncated:
-        # #816: the caller ENUMERATION itself is partial (the #622-style LLIL call
-        # scan ran out of budget, or some IL could not be read), so every count
-        # derived from the caller set is a LOWER BOUND and none of it may be
-        # presented as complete -- same monotone-`total` contract as the row-scan
-        # cap below (#694 item 3), with the reason named so text and JSON alike
-        # disclose it. `has_more` stays a fact about THIS page (paging advances
-        # through what was found) rather than a promise about the missing tail.
-        result = read_misc._paged_list_result(
-            rows, offset=offset, limit=limit, kind="callsites"
-        )
-        result.update(
-            {
-                "total": None,
-                "total_lower_bound": len(rows),
-                "scan_truncated": scan_truncated,
-                "caller_scan_truncated": True,
-                "caller_scan_note": caller_scan_note,
-                "callers_scanned": callers_scanned,
-                # How many callers EXIST is what the scan was deciding; when it
-                # stopped early that number is unknown, not `len(scope_functions)`.
-                "caller_total": None,
-                "callee_symbol_only": callee_symbol_only,
-                **data_ref_fields,
-            }
-        )
+    result = read_misc._paged_list_result(rows, offset=offset, limit=limit, kind="callsites")
+    if include_excerpts:
         _attach_callsite_excerpts(bv, result["items"])
-        return result
-
-    if scan_truncated:
-        assert limit is not None
-        page = rows[offset:offset + limit]
-        _attach_callsite_excerpts(bv, page)
-        return {
-            "kind": "callsites",
-            "items": page,
-            "offset": offset,
-            "limit": limit,
-            "returned": len(page),
-            "total": None,
-            "total_lower_bound": len(rows),
-            "has_more": True,
-            "scan_truncated": True,
-            "caller_scan_truncated": caller_scan_truncated,
-            "caller_scan_note": caller_scan_note,
-            "callers_scanned": callers_scanned,
-            "caller_total": len(scope_functions),
-            "callee_symbol_only": callee_symbol_only,
-            **data_ref_fields,
-        }
-
-    result = read_misc._paged_list_result(
-        rows, offset=offset, limit=limit, kind="callsites"
-    )
     result.update(
         {
-            "scan_truncated": False,
+            "scan_truncated": scan_truncated,
             "caller_scan_truncated": caller_scan_truncated,
             "caller_scan_note": caller_scan_note,
             "callers_scanned": callers_scanned,
-            "caller_total": len(scope_functions),
+            "caller_total": None if caller_scan_truncated else len(scope_functions),
             "callee_symbol_only": callee_symbol_only,
             **data_ref_fields,
         }
     )
-    if not rows and scope_functions and not within_identifiers:
+    if scan_truncated or caller_scan_truncated:
+        # #694/#816: either cap makes the total a lower bound. has_more
+        # describes rows already found: a capped row scan has an extra row,
+        # but an incomplete caller enumeration need not have one.
+        result["total"] = None
+        result["total_lower_bound"] = len(rows)
+    elif not rows and scope_functions and not within_identifiers:
         # The unscoped enumeration found code references, not necessarily calls.
         # Don't infer an address take (or an indirect caller) from a reference.
         result["note"] = (
             "Code references need not be calls. Inspect uses of the callee's "
             f"address with `bn xrefs {hex(int(callee.start))}`."
         )
-    _attach_callsite_excerpts(bv, result["items"])
     return result
 
 

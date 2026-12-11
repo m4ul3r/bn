@@ -6120,47 +6120,42 @@ def test_an_op_row_never_states_a_count_the_payload_did_not():
                     and isinstance(node.slice, ast.Constant)
                     and isinstance(node.slice.value, str)):
                 keys.add(node.slice.value)
-    # #825's include_root and #890's unapplied_prototypes both join the row;
-    # M-03's split disclosure reads each overlap row's name/address/offset,
-    # and #927's observed fate adds `truncated`. #1042 review adds the row's
-    # resolution note, read through `_resolved_symbol_notes`: `resolved_symbol`,
-    # `resolved_symbols` and the entry's `kind`; none is a count.
-    assert len(keys) == 19, f"the op row reads {sorted(keys)}, not 19 keys"
+    # Losing a known read (even while gaining another) must fail the guard.
+    # Additional reads automatically join the sweep, including nested notes.
+    assert {
+        "address", "changed", "count", "defined_types", "function", "import_address",
+        "include_root", "kind", "local_id", "message", "name", "offset", "op",
+        "requested", "resolved_symbol", "resolved_symbols", "status", "truncated",
+        "unapplied_prototypes", "variable",
+    } <= keys
 
     digits = re.compile(r"\d+")
-    fabricated, rendered, checked = [], 0, 0
+    samples = ("bad", ["bad"], {"a": 1}, 0, "", False, {}, [], True)
+    fabricated, checked = [], 0
     for builder_name in builders:
         builder = getattr(formatters, builder_name)
         for op in sorted(ops):
             for key in sorted(keys):
-                for bogus in ("bad", ["bad"], {"a": 1}, 0, "", False, {}, [], True):
+                for bogus in samples:
                     item = {"op": op, key: bogus}
-                    rendered += 1
                     out = builder(item)
-                    # A readable container IS the measurement, empty or not, so a
-                    # count beside one is the payload's own and not a fabrication.
-                    if isinstance(bogus, (dict, list)) and key != "count":
-                        continue
-                    checked += 1
                     stated = set()
                     for value in item.values():
                         stated |= set(digits.findall(str(value)))
+                    # A readable type listing measures its own size. Even here
+                    # check every other numeral, and never exempt a malformed
+                    # container just because it happens to be a list or dict.
+                    if op == "types_declare" and key == "defined_types" and isinstance(bogus, dict):
+                        stated.add(str(len(bogus)))
                     invented = [n for n in digits.findall(out) if n not in stated]
+                    checked += 1
                     if invented:
                         fabricated.append(
                             f"{builder_name}: {op} with {key}={bogus!r} rendered "
                             f"{out!r}, which states {invented} -- a count the "
                             "payload never did")
     assert not fabricated, fabricated[:6]
-    # Measured with both keys: 3762 renders, 2178 examined after the readable
-    # container carve-out (the #1042 resolution note's three reads took it from
-    # 3168/1848). The two sizes are separate coverage claims.
-    assert (rendered, checked) == (3762, 2178), (
-        f"the op-row count sweep RENDERED {rendered} cases, not 3762, and "
-        f"CHECKED {checked} of them, not 2178. Two sizes, because they are two "
-        "different claims: the carve-out for a readable container skips "
-        f"{3762 - 2178} renders before any assertion, and pinning only the larger "
-        "number would overstate the covered set.")
+    assert checked == len(builders) * len(ops) * len(keys) * len(samples)
     # The other half, and the reason this is not a blanket "never print a
     # number": a count the payload DID state must still be stated, or the
     # refusal would be a silent cap on every honest row.
@@ -6173,6 +6168,20 @@ def test_an_op_row_never_states_a_count_the_payload_did_not():
     assert formatters._format_operation_result(
         {"op": "types_declare", "defined_types": {"widget_t": "struct widget_t"}}
     ) == "types_declare widget_t", "a readable listing must name what it defined"
+
+
+def test_op_row_discloses_malformed_nested_import_addresses():
+    from bn import formatters
+
+    for builder in (formatters._format_operation_result, formatters._format_op_summary):
+        for slot in (["0x4100"], {"address": "0x4100"}, 7, False):
+            resolved = {"kind": "data", "name": "labels", "address": "0x4200", "import_address": slot}
+            for note in ({"resolved_symbol": resolved}, {"resolved_symbols": [resolved]}):
+                row = builder({"op": "types_declare", **note})
+                assert _disclosed(row, "import_address"), row
+                assert "as a data symbol @ 0x4200" in row
+                assert "import slot" not in row
+                assert "<count not stated>" in row
 
 
 def test_no_list_ELEMENT_costs_the_whole_render():

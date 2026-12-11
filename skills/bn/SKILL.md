@@ -19,7 +19,7 @@ Pass `-i <id>` on every later command. One open binary needs no `-t`; with sever
 ## Find code in a stripped binary
 
 - `bn strings <text>` (or `--regex '<re>'`). `--with-xrefs` adds the functions that use each string. Likely-noise strings (code bytes, symbol names) are hidden unless you pass `--include-noise`.
-- `bn imports <name>`, then `bn callsites <import>`: direct calls and tail calls; `--within <fn>` keeps one caller's sites. `--compact` prints one line per site: return address (null for tail calls), caller, statement.
+- `bn imports <name>` then `bn callsites <import> [--within <fn>]`: direct and tail calls. `--compact`: one line/site: return address (null for tails), caller, statement.
 - `bn function list --sort size --reverse --limit 20`; `bn function search <name>`.
 - `bn xrefs <address>` (or a name): code and data references to exactly that address.
 

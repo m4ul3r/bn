@@ -929,12 +929,15 @@ def test_callsites_compact_is_one_line_per_site_without_changing_json(fake_trans
         {"containing_function": caller, "call_addr": "0x2204", "caller_static": "0x2208",
          "hlil_statement": "paint(\nlabel)", "previous_instructions": [{"text": "setup"}]},
         {"containing_function": caller, "call_addr": "0x2210", "caller_static": None,
-         "call_kind": "tailcall", "hlil_statement": None, "hlil_statement_reason": "no_hlil_mapping"},
+         "call_kind": "tailcall", "hlil_statement": None, "hlil_statement_reason": "no_hlil_mapping",
+         "decompile_excerpt": {"lines": ["0x2210  return paint(label);"]}},
     ]
     calls = fake_transport({"callsites": {"ok": True, "result": {
         "items": rows, "total": 3, "offset": 1, "has_more": False}}})
     argv = ["callsites", "paint", "--compact", "--offset", "1", "-t", "active"]
     assert bn.cli.main(argv) == 0
+    assert calls[-1]["params"]["context"] == 0
+    assert calls[-1]["params"]["include_excerpts"] is False
     lines = capsys.readouterr().out.splitlines()
     assert lines[:2] == [
         r"0x2208 | show() @ 0x2200 | paint(\nlabel)",
@@ -943,9 +946,16 @@ def test_callsites_compact_is_one_line_per_site_without_changing_json(fake_trans
     assert "showing 2 of 3 callsites" in lines[-1]
     assert bn.cli.main([*argv, "--mangled"]) == 0
     assert "_Z4showv @ 0x2200" in capsys.readouterr().out
-    assert bn.cli.main([*argv, "--context", "2", "--format", "json"]) == 0
-    assert calls[-1]["params"]["context"] == 2
-    assert json.loads(capsys.readouterr().out)["items"] == rows
+    for fmt in ("json", "ndjson"):
+        assert bn.cli.main([*argv, "--context", "2", "--format", fmt]) == 0
+        assert calls[-1]["params"]["context"] == 2
+        assert calls[-1]["params"].get("include_excerpts", True) is True
+        output = capsys.readouterr().out
+        if fmt == "json":
+            assert json.loads(output)["items"] == rows
+        else:
+            records = map(json.loads, output.splitlines())
+            assert [record for record in records if not record.get("_meta")] == rows
 
 
 def test_callsites_routes_empty_code_reference_hint(fake_transport, capsys):
