@@ -1355,6 +1355,47 @@ def test_fanout_flag_not_on_write_or_per_function_commands():
         assert "--all-instances" not in buf.getvalue(), f"{argv[0]} must not be fannable"
 
 
+@pytest.mark.parametrize("flag", ["--all-targets", "--all-instances"])
+@pytest.mark.parametrize("child", [
+    ["declare", "typedef int Count;"],
+    ["declare", "-t", "one", "typedef int Count;"],
+    ["declare", "-t", "one", "--preview", "typedef int Count;"],
+    ["show", "Count"],
+])
+def test_fanout_refuses_inherited_flags_before_dispatch(flag, child, fake_transport,
+                                                       monkeypatch, capsys):
+    calls = fake_transport()
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: pytest.fail("enumerated instances"))
+
+    with pytest.raises(SystemExit) as refused:
+        bn.cli.main(["types", flag, *child, "--format", "json"])
+
+    assert refused.value.code == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert f"types {child[0]}" in error and flag in error
+    assert calls == []
+
+
+@pytest.mark.parametrize("flag", ["--all-targets", "--all-instances"])
+@pytest.mark.parametrize("command, child, op", [
+    ("types", [], "types"),
+    ("exports", ["list"], "list_exports"),
+])
+def test_fanout_keeps_eligible_group_and_child_surveys(
+        command, child, op, flag, fake_transport, monkeypatch, capsys):
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: [types.SimpleNamespace(instance_id="a")])
+    monkeypatch.setattr(bn.cli, "instance_selector", lambda inst: inst.instance_id)
+    fake_transport({
+        "list_targets": {"result": [{"target_id": "one"}, {"target_id": "two"}]},
+        op: {"result": {"items": [], "total": 0}},
+    })
+
+    assert bn.cli.main([command, flag, *child, "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["command"] == op
+    assert [row["target"] for row in result["instances"] if row["ok"]] == ["one", "two"]
+
+
 def test_fanout_no_instances_is_clean_error(monkeypatch):
     import bn.cli as cli
     monkeypatch.setattr(cli, "list_instances", lambda: [])
