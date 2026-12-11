@@ -27,8 +27,8 @@ from .formatters import (
     _render_mutation_text,
     command_routing,
 )
-from .output import (estimate_output_result, render_envelope, render_error, render_value,
-                     stamp_artifact_provenance, write_output_result)
+from .output import (OutputWriteError, estimate_output_result, render_envelope, render_error,
+                     render_value, stamp_artifact_provenance, write_output_result)
 
 # The names below are re-exported through this module on purpose: command
 # handlers in bn.commands access them as `cli.<name>` so tests (and scripts)
@@ -450,9 +450,9 @@ def _common_io_options(
         action=_RecordExplicitFormat,
         help="Output format",
     )
-    out_help = ("Write output to a file instead of stdout (a .json/.ndjson path "
-                "infers --format unless one is given). Relative paths are resolved "
-                "against the invoking shell's cwd, not the bridge's.")
+    out_help = ("Write output to a file, creating missing parent directories. "
+                "A .json/.ndjson path infers --format unless one is given. "
+                "Relative paths resolve against the invoking shell's cwd, not the bridge's.")
     # #796: the preflight half of #409's "bound the next read" -- the size of the
     # payload the caller would otherwise pay for, and the flag that slices it.
     # Advertised ONLY on the commands whose emit path implements it
@@ -899,11 +899,28 @@ def _render_result(
             f"serialize the {stem} artifact envelope as {fmt}"))
         return bool(artifact.get("spilled"))
 
-    result = _apply_result_transform(
-        lambda payload: write_output_result(payload, fmt=fmt, out_path=out_path,
-                                           stem=stem, provenance=provenance,
-                                           rerun_hint=slice_hint),
-        value, f"serialize the {stem} result as {fmt}")
+    status_value, status_renderer = spill_status or (None, None)
+    result_ok = status_value.get("ok") if isinstance(status_value, dict) else None
+    try:
+        result = _apply_result_transform(
+            lambda payload: write_output_result(payload, fmt=fmt, out_path=out_path,
+                                               stem=stem, provenance=provenance,
+                                               rerun_hint=slice_hint, result_ok=result_ok),
+            value, f"serialize the {stem} result as {fmt}")
+    except OutputWriteError as exc:
+        if not isinstance(status_value, dict):
+            raise
+        # The bridge already answered. A failed local file write is not a
+        # rollback, and an automatic retry could repeat a committed mutation.
+        observed = {**status_value, "request_sent": True, "written": False}
+        stamp_artifact_provenance(observed, provenance)
+        status_text = _apply_result_transform(
+            status_renderer or _render_mutation_summary_text, status_value,
+            f"render the {stem} status after --out failed")
+        raise OutputWriteError(
+            f"{exc}\n{status_text.rstrip()}\nCheck the mutation outcome before retrying.",
+            observed=observed,
+        ) from exc
     if result.spilled and result.artifact and spill_status is not None:
         # #645: NEVER put a spill envelope on stdout for a mutation. A read that
         # spills is recoverable (re-read the artifact); an atomic write whose result
@@ -911,7 +928,6 @@ def _render_result(
         # from the BNDB. The detail is already on disk; stdout keeps the small,
         # parseable status (with a pointer to the detail).
         artifact_path = result.artifact["artifact_path"]
-        status_value, status_renderer = spill_status
         # `spill_status` arrives from a caller, so its renderer is bound to the
         # rule here rather than at the call below: this is the boundary for it.
         status_renderer = _guarded_transform(
@@ -968,7 +984,11 @@ def _render_result(
                 file=sys.stderr,
             )
         return True
-    sys.stdout.write(result.rendered)
+    if result.raw is not None:
+        sys.stdout.buffer.write(result.raw)
+        sys.stdout.buffer.flush()
+    else:
+        sys.stdout.write(result.rendered)
     if result.near_spill:
         # #409: fit this time, but close to the threshold -- warn so the agent slices
         # the next (larger) read pre-emptively instead of discovering the spill after

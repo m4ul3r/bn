@@ -41,6 +41,14 @@ TOKEN_ESTIMATE_BYTES_PER_TOKEN = 3
 
 
 @dataclass(frozen=True)
+class RawBytes:
+    """A read whose payload is already encoded, plus its envelope metadata."""
+
+    data: bytes
+    summary: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class OutputWriteResult:
     rendered: str
     artifact: dict[str, Any] | None = None
@@ -58,6 +66,8 @@ class OutputWriteResult:
     # Mutually exclusive with `near_spill` (the sharper signal whenever a
     # threshold is armed).
     truncation_risk: bool = False
+    # Non-None only for a binary stdout write, including a failed spill.
+    raw: bytes | None = None
 
 
 def _json_default(value: Any) -> Any:
@@ -538,12 +548,14 @@ def _artifact_payload(
     fmt: str,
     encoded: bytes,
     token_count: int,
-    value: Any,
+    summary: dict[str, Any] | None,
+    result_ok: bool | None,
     spilled: bool,
     provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "ok": True,
+        "written": True,
         "spilled": spilled,
         "artifact_path": str(artifact_path),
         "format": fmt,
@@ -551,8 +563,13 @@ def _artifact_payload(
         "tokens": token_count,
         "tokenizer": "estimate",
         "sha256": hashlib.sha256(encoded).hexdigest(),
-        "summary": _summary(value),
     }
+    # `ok` historically describes delivery. Report the operation separately,
+    # including when its result was rendered to text before reaching us.
+    if isinstance(result_ok, bool):
+        payload["result_ok"] = result_ok
+    if summary is not None:
+        payload["summary"] = summary
     # #653.8: WHICH target/instance produced this artifact. Two agents sharing a
     # scratchpad both wrote `fns.json`; one silently read the other's list -- a
     # different target, a different binary -- and concluded its own name recovery
@@ -564,7 +581,6 @@ def _artifact_payload(
     # envelope the items live on disk at artifact_path, so `jq '.items'` reads
     # null and a sink with 120 callers misreads as "0"; `.total` (and the
     # `spilled: true` flag) are the canonical, spill-stable signals.
-    summary = payload["summary"]
     if isinstance(summary, dict) and isinstance(summary.get("total"), int):
         payload["total"] = summary["total"]
     return payload
@@ -580,8 +596,9 @@ def _format_envelope_value(value: Any) -> str:
 
 def render_artifact_envelope(payload: dict[str, Any]) -> str:
     lines = []
-    if "ok" in payload:
-        lines.append(f"ok: {str(bool(payload.get('ok'))).lower()}")
+    for key in ("ok", "written", "result_ok"):
+        if key in payload:
+            lines.append(f"{key}: {str(bool(payload[key])).lower()}")
     # #796: a preflight ESTIMATE is not an artifact. It reuses this envelope
     # (bytes/tokens/tokenizer/rerun/summary all mean the same thing) but wrote
     # nothing, so it says so instead of carrying a path that does not exist --
@@ -672,14 +689,51 @@ def write_output_result(
     spill_token_limit: int | None = None,
     provenance: dict[str, Any] | None = None,
     rerun_hint: str | None = None,
+    result_ok: bool | None = None,
 ) -> OutputWriteResult:
-    # #409: resolve the spill threshold from BN_SPILL_TOKENS when not explicitly set.
+    if isinstance(value, RawBytes):
+        return write_bytes_result(
+            value.data, out_path=out_path, fmt=fmt, summary=value.summary,
+            stem=stem, spill_token_limit=spill_token_limit,
+            provenance=provenance, rerun_hint=rerun_hint)
+    if isinstance(value, dict) and isinstance(value.get("ok"), bool):
+        result_ok = value["ok"]
+    rendered = render_value(value, fmt)
+    return _write_encoded_result(
+        rendered.encode("utf-8"), rendered=rendered, value=value,
+        fmt=fmt, out_path=out_path, stem=stem, spill_token_limit=spill_token_limit,
+        provenance=provenance, rerun_hint=rerun_hint, result_ok=result_ok)
+
+
+def _write_encoded_result(
+    encoded: bytes,
+    *,
+    rendered: str | None,
+    value: Any,
+    fmt: str,
+    out_path: Path | None,
+    stem: str,
+    spill_token_limit: int | None,
+    provenance: dict[str, Any] | None,
+    rerun_hint: str | None,
+    result_ok: bool | None,
+) -> OutputWriteResult:
+    # Binary payloads share all delivery decisions with rendered ones, but
+    # --format selects only their envelope; the file/stream stays binary.
+    raw = encoded if rendered is None else None
+    payload_format = "bytes" if raw is not None else fmt
     if spill_token_limit is None:
         spill_token_limit = resolve_spill_limit()
-    rendered = render_value(value, fmt)
-    encoded = rendered.encode("utf-8")
     token_count = estimate_tokens(encoded)
 
+    if out_path is None and (spill_token_limit is None or token_count <= spill_token_limit):
+        near = spill_token_limit is not None and token_count >= (spill_token_limit * 4) // 5
+        return OutputWriteResult(
+            rendered=rendered or "", raw=raw, near_spill=near, token_count=token_count,
+            truncation_risk=(not near and token_count >= DEFAULT_SLICE_NOTE_TOKENS),
+        )
+
+    spilled = out_path is None
     if out_path is not None:
         try:
             # A user-chosen --out destination, NOT a private cache dir: honor the
@@ -692,91 +746,33 @@ def write_output_result(
             # The user explicitly asked for a file; silently falling back to
             # stdout would be wrong. Fail with a clean message instead.
             raise OutputWriteError(f"Failed to write --out file {out_path}: {exc}") from exc
-        artifact = _artifact_payload(
-            artifact_path=out_path,
-            fmt=fmt,
-            encoded=encoded,
-            token_count=token_count,
-            value=value,
-            spilled=False,
-            provenance=provenance,
-        )
-        return OutputWriteResult(
-            rendered=render_envelope(artifact, fmt),
-            artifact=artifact,
-            spilled=False,
-            token_count=token_count,
-        )
-
-    if spill_token_limit is None or token_count <= spill_token_limit:
-        if spill_token_limit is None:
-            # Opt-in spill is off: the full payload is on stdout, so a read this
-            # large is bounded by the consumer's harness, not by us.
+        path = out_path
+    else:
+        suffix = {"bytes": ".bin", "text": ".txt", "ndjson": ".ndjson"}.get(payload_format, ".json")
+        try:
+            path = _spill_path(stem, suffix)
+            _write_private_bytes(path, encoded)
+        except OSError as exc:
+            # Unlike an explicit --out, a failed optional spill must not lose
+            # the payload. Warn even below the default slicing threshold.
+            print(f"warning: failed to write spill artifact ({exc}); printing full output",
+                  file=sys.stderr)
             return OutputWriteResult(
-                rendered=rendered,
-                token_count=token_count,
-                truncation_risk=token_count >= DEFAULT_SLICE_NOTE_TOKENS,
+                rendered=rendered or "", raw=raw, token_count=token_count, truncation_risk=True,
             )
-        # #409: fit, but within 20% of the CONFIGURED threshold, so the caller can warn
-        # that a slightly larger next read (next page / bigger function) will spill --
-        # a preflight signal without a second run.
-        near = token_count >= (spill_token_limit * 4) // 5
-        # A payload that FITS but is still large gets the slicing note: arming a
-        # threshold above it must not silence the guidance the default gives --
-        # 10 000..0.8xN was a note-free band. `near_spill` wins when both apply;
-        # it is the sharper signal, and two lines for one read is noise.
-        return OutputWriteResult(
-            rendered=rendered,
-            near_spill=near,
-            token_count=token_count,
-            truncation_risk=(not near and token_count >= DEFAULT_SLICE_NOTE_TOKENS),
-        )
-
-    suffix = ".ndjson" if fmt == "ndjson" else ".txt" if fmt == "text" else ".json"
-    try:
-        spill_path = _spill_path(stem, suffix)
-        _write_private_bytes(spill_path, encoded)
-    except OSError as exc:
-        # The rendered output is already in memory; losing it over a failed
-        # spill write (disk full, permissions) would punish the user twice.
-        print(
-            f"warning: failed to write spill artifact ({exc}); printing full output",
-            file=sys.stderr,
-        )
-        # Nothing was written, so the FULL payload is on stdout -- exactly the case
-        # the slicing note exists for. Two fixes from dogfood passes 3/4: leaving
-        # `token_count` at its 0 default silenced the note entirely, and gating on
-        # the 10 000 default ignored an ARMED threshold below it (armed 50, payload
-        # 2 823 tokens = 56x the bound, warning and no guidance). The effective
-        # floor is whichever bound the user asked for, or the default.
-        return OutputWriteResult(
-            rendered=rendered,
-            token_count=token_count,
-            truncation_risk=(
-                token_count >= min(DEFAULT_SLICE_NOTE_TOKENS, spill_token_limit)
-            ),
-        )
     artifact = _artifact_payload(
-        artifact_path=spill_path,
-        fmt=fmt,
-        encoded=encoded,
-        token_count=token_count,
-        value=value,
-        spilled=True,
-        provenance=provenance,
+        artifact_path=path, fmt=payload_format, encoded=encoded, token_count=token_count,
+        summary=value if raw is not None else _summary(value), result_ok=result_ok,
+        spilled=spilled, provenance=provenance,
     )
-    # #409: name the command-specific slicing knob + the threshold that tripped, so
-    # the agent bounds the next read instead of re-running blind. BN_SPILL_TOKENS
-    # raises/lowers the threshold.
-    # `rerun_hint` is what the CLI derived from the command's own parser. With no
-    # hint there is no command to name a flag for, so the key is simply absent.
-    if rerun_hint:
-        artifact["rerun"] = rerun_hint
-    artifact["spill_token_limit"] = spill_token_limit
+    if spilled:
+        if rerun_hint:
+            artifact["rerun"] = rerun_hint
+        artifact["spill_token_limit"] = spill_token_limit
     return OutputWriteResult(
         rendered=render_envelope(artifact, fmt),
         artifact=artifact,
-        spilled=True,
+        spilled=spilled,
         token_count=token_count,
     )
 
@@ -806,6 +802,9 @@ def estimate_output_result(
     ``spill_token_limit`` is stated only when ``BN_SPILL_TOKENS`` is armed, which
     is what makes "this read would have spilled" a comparison the caller can do
     rather than a claim this module makes."""
+    if isinstance(value, RawBytes):
+        return estimate_bytes_result(value.data, fmt=fmt, summary=value.summary,
+                                     rerun_hint=rerun_hint)
     return _estimate_envelope(
         render_value(value, fmt).encode("utf-8"),
         fmt=fmt, payload_format=fmt, summary=_summary(value),
@@ -879,39 +878,15 @@ def write_bytes_result(
     fmt: str,
     summary: dict[str, Any] | None = None,
     provenance: dict[str, Any] | None = None,
+    stem: str = "read",
+    spill_token_limit: int | None = None,
+    rerun_hint: str | None = None,
 ) -> OutputWriteResult:
-    """Write raw *data* to *out_path* with the same guarantees as
-    :func:`write_output_result`: create parent dirs, wrap OSError in a clean
-    OutputWriteError (not a raw traceback), and return an artifact envelope
-    (path/sha256/size, ``format: bytes``). The previous raw-bytes path did
-    ``out_path.write_bytes(data)`` directly -- no mkdir, no error wrap, no
-    envelope (#96). With no out_path the caller writes the raw bytes to stdout.
-    """
-    if out_path is None:
-        return OutputWriteResult(rendered="")
-    try:
-        # User-chosen --out destination (see write_output_result): honor the
-        # caller's permissions, don't force 0o700 as ensure_private_dir would.
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(data)
-    except OSError as exc:
-        raise OutputWriteError(f"Failed to write --out file {out_path}: {exc}") from exc
-    artifact = {
-        "ok": True,
-        "spilled": False,
-        "artifact_path": str(out_path),
-        "format": "bytes",
-        "bytes": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
-    }
-    if summary is not None:
-        artifact["summary"] = summary
-    stamp_artifact_provenance(artifact, provenance)
-    return OutputWriteResult(
-        rendered=render_envelope(artifact, fmt),
-        artifact=artifact,
-        spilled=False,
-    )
+    """Keep the file or stdout payload binary, even under a machine envelope."""
+    return _write_encoded_result(
+        data, rendered=None, value=summary, fmt=fmt, out_path=out_path, stem=stem,
+        spill_token_limit=spill_token_limit, provenance=provenance,
+        rerun_hint=rerun_hint, result_ok=None)
 
 
 def write_output(

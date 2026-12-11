@@ -28,7 +28,8 @@ from ..formatters import (
     _render_strings_text,
     _stated_count,
 )
-from ..transport import BridgeError, unwrap_result
+from ..output import RawBytes
+from ..transport import BridgeError
 
 
 @_discloses
@@ -481,8 +482,9 @@ def _data_symbols(args: argparse.Namespace) -> int:
                  help="Byte payload encoding: hex hexdump (default); escaped, the bytes "
                       "as a quoted C-escaped string (\\0, \\n, \\xHH; one unambiguous "
                       "escape per byte, octal before a digit), so the NULs between short "
-                      "strings stay visible; or raw "
-                      "bytes, for redirection or --out (NULs are invisible on a terminal)"),
+                      "strings stay visible; or bytes, raw on stdout or in --out. "
+                      "With bytes, --format json/ndjson requires --out or --estimate-output "
+                      "and formats the envelope only. BN_SPILL_TOKENS also applies to bytes"),
          ],
          estimable=True)
 def _read(args: argparse.Namespace) -> int:
@@ -494,7 +496,16 @@ def _read(args: argparse.Namespace) -> int:
     length = _pick(args.length_pos, args.length, "read length", required=False)
     args.length = 16 if length is None else length
     if args.encoding == "bytes":
-        return _read_raw_bytes(args, address)
+        if args.format != "text" and args.out is None and not args.estimate_output:
+            raise BridgeError(
+                f"read --encoding bytes cannot stream raw bytes under --format {args.format}; "
+                "use --encoding hex for structured output or --out FILE for raw bytes "
+                "with a structured envelope.")
+        return _call(
+            args, "read", {"address": address, "length": args.length},
+            require_target=True, result_transform=lambda result: _raw_read_result(result, address),
+            stem="read",
+        )
     return _call(
         args,
         "read",
@@ -508,17 +519,7 @@ def _read(args: argparse.Namespace) -> int:
     )
 
 
-def _read_raw_bytes(args: argparse.Namespace, address: str) -> int:
-    from .. import cli
-
-    target = cli._resolve_target(args, require_target=True, allow_implicit_target=True)
-    response = cli.send_request(
-        "read",
-        params={"address": address, "length": args.length},
-        target=target,
-        instance_id=getattr(args, "instance", None),
-    )
-    result = unwrap_result(response, "read")
+def _raw_read_result(result: Any, address: str) -> RawBytes:
     hex_payload = result.get("hex") if isinstance(result, dict) else None
     if not isinstance(hex_payload, str):
         raise BridgeError("bridge returned malformed read response (missing 'hex' payload)")
@@ -561,41 +562,7 @@ def _read_raw_bytes(args: argparse.Namespace, address: str) -> int:
         print(resolved_notes, file=sys.stderr)
     if isinstance(result.get("resolved_symbol"), dict):
         summary["resolved_symbol"] = result["resolved_symbol"]
-    if getattr(args, "estimate_output", False):
-        # #796: this is `read`'s SECOND emit path, and the flag has to mean the
-        # same thing on it. `_call` -> `_render_result` implements the preflight
-        # for the `--encoding hex` half; this branch returns above that call, so
-        # asking here is the only place the raw-byte payload can be measured
-        # instead of written. `--out` is refused beside the flag by the parser's
-        # own mutually exclusive group, so there is no destination to resolve.
-        from ..output import estimate_bytes_result
-
-        estimate = estimate_bytes_result(
-            data,
-            fmt=args.format,
-            summary=summary,
-            rerun_hint=cli._slice_hint_for_args(args, args.format),
-        )
-        sys.stdout.write(estimate.rendered)
-        return 0
-    if args.out:
-        from ..output import write_bytes_result
-
-        result = write_bytes_result(
-            data,
-            out_path=args.out,
-            fmt=args.format,
-            summary=summary,
-            provenance={
-                "target": target,
-                "instance": cli._answering_instance(response, getattr(args, "instance", None)),
-            },
-        )
-        sys.stdout.write(result.rendered)
-    else:
-        sys.stdout.buffer.write(data)
-        sys.stdout.buffer.flush()
-    return 0
+    return RawBytes(data, summary)
 
 
 @command("py", "exec", help="Execute a Python snippet", target=True,
