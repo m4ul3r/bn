@@ -1993,7 +1993,13 @@ def test_function_search_survey_mixes_literal_retry_and_failure(monkeypatch, cap
     assert [line.split(": ")[1] for line in err.splitlines()] == ["target retry", "target empty"]
 
 
-def test_function_search_invalid_pattern_only_fails_literal_misses(monkeypatch, capsys):
+@pytest.mark.parametrize("query", [
+    "Name[",
+    "Parse{4294967296}",
+    pytest.param("Parse{" + "9" * 5000 + "}", id="long-repeat"),
+    pytest.param("(" * 1000 + "Parse" + ")" * 1000, id="nested-groups"),
+])
+def test_function_search_invalid_pattern_only_fails_literal_misses(monkeypatch, capsys, query):
     instances = [types.SimpleNamespace(instance_id=i) for i in ("literal", "miss")]
     monkeypatch.setattr(bn.cli, "list_instances", lambda: instances)
 
@@ -2003,8 +2009,12 @@ def test_function_search_invalid_pattern_only_fails_literal_misses(monkeypatch, 
         return {"ok": True, "result": {"count": count, "total": count}}
 
     monkeypatch.setattr(bn.cli, "send_request", send)
-    assert bn.cli.main(["function", "search", "Name[", "-t", "view", "--all-instances",
-                        "--count", "--format", "json"]) == 0
+    cmd = ["function", "search", query, "-t", "view", "--count"]
+    assert bn.cli.main([*cmd, "-i", "miss"]) == 2
+    single_err = capsys.readouterr().err
+    assert "invalid regex-like" in single_err and "--exact" in single_err
+
+    assert bn.cli.main([*cmd, "--all-instances", "--format", "json"]) == 0
     out, err = capsys.readouterr()
     hit, miss = json.loads(out)["instances"]
     assert hit["result"]["count"] == 1 and hit["instance"] == "literal"

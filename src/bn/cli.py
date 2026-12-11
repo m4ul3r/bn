@@ -1182,7 +1182,9 @@ def _should_retry_as_regex(args: argparse.Namespace, result: Any, query: str) ->
         return False
     try:
         re.compile(query)
-    except re.error as exc:
+    except (re.error, OverflowError, ValueError, RecursionError) as exc:
+        # Repeat counts and nested groups can hit Python's numeric or
+        # recursion limits before the regex parser reports a pattern error.
         raise BridgeError(
             f"invalid regex-like search query {query!r}: {exc}; "
             "pass --exact to search for it literally"
