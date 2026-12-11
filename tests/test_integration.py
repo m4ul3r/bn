@@ -1159,6 +1159,42 @@ class TestTypeStringsAndInheritance:
         assert edit["results"][0]["status"] == "verified", edit
         assert "this->b" in shared_bn.json("decompile", "svc::Widget::poll")["text"]
 
+    def test_missing_data_member_cannot_replace_an_existing_layout_1136(self, shared_bn, tmp_path):
+        shared_bn.load(CLASSES_BINARY)
+        shared_bn.json("types", "declare", "struct Card { int value; };")
+        before = shared_bn.json("types", "show", "Card")["layout"]
+        header = tmp_path / "cards.h"
+        header.write_text("struct Card { int; class `std::string` name; };", encoding="utf-8")
+        for args in [("struct Card { int; };",), ("--file", str(header))]:
+            refused = shared_bn.run("types", "declare", *args, "--format", "json")
+            assert refused.returncode == 3, refused.stdout
+            row = json.loads(refused.stdout)["results"][0]
+            assert row["status"] == "invalid_request", row
+            assert "does not declare anything" in row["message"], row
+            assert shared_bn.json("types", "show", "Card")["layout"] == before
+        shared_bn.json("types", "declare", "struct Card {};")
+        assert "value" not in shared_bn.json("types", "show", "Card")["layout"]
+
+    def test_included_qualified_type_uses_view_without_importing_duplicates_1102(self, shared_bn, tmp_path):
+        shared_bn.load(CLASSES_BINARY)
+        ids = "result = sorted(bv.type_container.type_ids)"
+        before = set(shared_bn.json("py", "exec", ids)["result"])
+        outer = tmp_path / "outer.h"
+        outer.write_text('#include "record.h"\n', encoding="utf-8")
+        (tmp_path / "record.h").write_text(
+            "struct Record { class `std::string` name; int a; };", encoding="utf-8")
+        shared_bn.json("types", "declare", "--file", str(outer))
+        after = set(shared_bn.json("py", "exec", ids)["result"])
+        record = shared_bn.json("py", "exec", "result = bv.get_type_id('Record')")["result"]
+        assert after - before == {record}
+        check = ("result = bv.get_type_by_name('Record').members[0].type.type_id "
+                 "== bv.get_type_id(['std', 'string'])")
+        assert shared_bn.json("py", "exec", check)["result"] is True
+        # A plain included library dependency still uses the importing fallback.
+        (tmp_path / "record.h").write_text("struct Timed { struct timespec stamp; };", encoding="utf-8")
+        shared_bn.json("types", "declare", "--file", str(outer))
+        assert "stamp" in shared_bn.json("types", "show", "Timed")["layout"]
+
     def test_string_uses_the_registered_library_type_without_importing_duplicates_1102(self, shared_bn):
         shared_bn.load(CLASSES_BINARY)
         ids = "result = sorted(bv.type_container.type_ids)"

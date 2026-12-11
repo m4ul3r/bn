@@ -407,51 +407,55 @@ def _parse_single_type(bv: Any, text: str) -> tuple[Any, Any]:
 
 def _parse_declaration_source(ctx, bv, declaration: str, *, source_path: str | None = None,
                               probe: bool = False):
-    parse_result = None
+    # `struct S { int; };` can silently replace a populated S with an empty
+    # structure. Promote only Clang's missing-declaration warning (#1136).
+    # Empty definitions, forward declarations and method-only classes are valid.
+    options = ["-Werror=missing-declarations"]
+    include_dirs = [_declaration_include_root(source_path)] if source_path else None
+    filename = source_path or "sources.hpp"
     platform = getattr(bv, "platform", None)
-    if platform is not None and hasattr(platform, "parse_types_from_source"):
-        kwargs: dict[str, Any] = {}
-        if source_path:
-            kwargs["filename"] = source_path
-            kwargs["include_dirs"] = [_declaration_include_root(source_path)]
-        try:
-            parse_result = platform.parse_types_from_source(declaration, **kwargs)
-        except Exception:
-            # The platform parser has no view type-library context. Its error
-            # may call a valid library type unknown; the view fallback below
-            # supplies the authoritative result, including any parse failure.
-            pass
-
-    if parse_result is None:
-        collision = _qualified_library_collision(bv, declaration)
+    # Platform.parse_types_from_source accepts no options. On an older SDK
+    # with no platform container parser go straight to an option-aware view.
+    parse_source = getattr(getattr(platform, "type_container", None), "parse_types_from_source", None)
+    parsed = None
+    if parse_source is not None:
+        parsed, _ = parse_source(declaration, filename, options=options,
+                                 include_dirs=include_dirs, import_dependencies=False)
+    if parsed is None:
+        # An include or macro may be the only place the conflicting name
+        # appears. Ask BN to expand it in the same context, without imports.
+        view_source = declaration
+        if "#" in declaration and platform is not None:
+            view_source, errors = bn.TypeParser.default.preprocess_source(
+                declaration, filename, platform, existing_types=bv.type_container,
+                options=options, include_dirs=include_dirs)
+            if view_source is None:
+                raise SyntaxError("; ".join(error.message for error in errors))
+        collision = _qualified_library_collision(bv, view_source)
         if collision is not None:
             parsed, errors = bn.TypeParser.default.parse_types_from_source(
-                declaration, source_path or "input", platform, existing_types=bv.type_container,
-                include_dirs=[_declaration_include_root(source_path)] if source_path else None)
+                view_source, filename, platform, existing_types=bv.type_container,
+                options=options, include_dirs=include_dirs)
             parsed = _view_only_result(collision, parsed, errors)
-            return {kind: [(str(entry.name), entry.type) for entry in getattr(parsed, kind)]
-                    for kind in ("types", "variables", "functions")}
-        # A fragment can refer to a typedef in an earlier fragment. Looking
-        # it up alone must never import a library namesake (#1058.2).
-        imports = {"import_dependencies": False} if probe else _parse_import_kwargs()
-        try:
-            if source_path:
-                # BinaryView's library-aware parser accepts include_dirs but no
-                # filename argument. A line directive retains the main filename
-                # (and its original line numbers) in diagnostics from that parser.
-                source = f"#line 1 {json.dumps(source_path)}\n{declaration}"
-                parse_result = bv.parse_types_from_string(
-                    source, include_dirs=[_declaration_include_root(source_path)],
-                    **imports,
-                )
-            else:
-                parse_result = bv.parse_types_from_string(
-                    declaration, **imports)
-        except Exception as exc:
-            refusal = _preview_import_refusal(bv, declaration, exc)
-            if refusal is not None:
-                raise refusal from exc
-            raise
+    if parsed is not None:
+        return {kind: [(str(entry.name), entry.type) for entry in getattr(parsed, kind)]
+                for kind in ("types", "variables", "functions")}
+
+    # Only the view parser sees the type libraries. A fragment can depend on
+    # a prior typedef; never import a library namesake for a probe (#1058.2).
+    imports = {"import_dependencies": False} if probe else _parse_import_kwargs()
+    # BinaryView accepts include_dirs but no filename. Preserve file locations.
+    # Use exactly the inspected text. BN also needs the expanded declarations
+    # to discover ordinary library dependencies used only in an included file.
+    source = f"#line 1 {json.dumps(source_path)}\n{view_source}" if source_path else view_source
+    try:
+        parse_result = bv.parse_types_from_string(
+            source, options=options, include_dirs=include_dirs, **imports)
+    except Exception as exc:
+        refusal = _preview_import_refusal(bv, declaration, exc)
+        if refusal is not None:
+            raise refusal from exc
+        raise
 
     return {
         "types": [(str(name), type_obj) for name, type_obj in list(getattr(parse_result, "types", {}).items())],
@@ -1595,6 +1599,13 @@ def _type_bindings(type_obj: Any) -> list[tuple[tuple[str, ...], str]]:
     return bindings
 
 
+def _binding_fields(before: Any, expected: Any) -> dict[str, Any]:
+    """Capture reference identity before a write invalidates live properties."""
+    bindings = _type_bindings(expected)
+    changed = _type_bindings(before) != bindings
+    return {"expected_bindings": bindings, "bindings_changed": changed} if bindings or changed else {}
+
+
 def _same_prototype_type(observed: Any, expected: Any) -> bool:
     """Allow a renamed reference only with the same nonempty ID. Ask BN
     to substitute that reference, preserving pointer levels and qualifiers."""
@@ -1895,7 +1906,10 @@ def _verify_struct_field_set(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
         "field_type": str(getattr(member, "type", "")) if member is not None else None,
     }
     item["observed"] = observed
-    if member is None or observed["field_type"] != item["field_type"]:
+    if member is not None and "expected_bindings" in item:
+        observed["bindings"] = _type_bindings(member.type)
+    if (member is None or observed["field_type"] != item["field_type"]
+            or observed.get("bindings") != item.get("expected_bindings")):
         raise OperationFailure(
             "verification_failed",
             f"Live struct field verification failed for {item['struct_name']} at {item['offset']}",
@@ -1903,7 +1917,8 @@ def _verify_struct_field_set(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
             observed=observed,
         )
     previous = item.get("before_member")
-    if previous and previous.get("field_name") == item["field_name"] and previous.get("field_type") == item["field_type"]:
+    if (previous and previous.get("field_name") == item["field_name"]
+            and previous.get("field_type") == item["field_type"] and not item.get("bindings_changed")):
         item["status"] = "noop"
     else:
         item["status"] = "verified"
@@ -2359,10 +2374,11 @@ def _restore_local_var_drift(ctx, bv, snapshots) -> bool:
             snap = entries[identifier]
             snap_name, snap_type = snap[0], snap[1]
             snap_was_user = snap[2] if len(snap) > 2 else True
-            drifted = not (str(var.name) == snap_name and str(var.type) == str(snap_type))
             if snap_was_user:
                 # Genuine prior USER local: re-assert it exactly if it drifted.
-                if not drifted:
+                live = var.type
+                if (str(var.name) == snap_name and str(live) == str(snap_type)
+                        and _type_bindings(live) == _type_bindings(snap_type)):
                     continue
                 try:
                     rfn.create_user_var(var, snap_type, snap_name)
@@ -3740,9 +3756,8 @@ def _op_set_prototype(ctx, bv, op: dict[str, Any], restores: list | None = None)
     # are kept so verification can judge the attribute the request changes.
     before_can_return = _function_can_return(fn, before_prototype)
     expected_can_return = _function_can_return(expected_type, expected_prototype)
-    bindings = _type_bindings(expected_type)
-    binding_change = _type_bindings(before_type_obj) != bindings
-    if before_prototype != expected_prototype or binding_change:
+    binding_fields = _binding_fields(before_type_obj, expected_type)
+    if before_prototype != expected_prototype or binding_fields.get("bindings_changed"):
         # Function.set_user_type is NOT journaled by BN's undo buffer (same
         # class as create_user_var for locals), so revert_undo_actions is a
         # silent no-op for the prototype VALUE -- without an explicit restore,
@@ -3765,8 +3780,7 @@ def _op_set_prototype(ctx, bv, op: dict[str, Any], restores: list | None = None)
         "before_has_user_type": before_has_user_type,
         "before_can_return": before_can_return,
         "expected_prototype": expected_prototype,
-        **({"expected_bindings": bindings, "bindings_changed": binding_change}
-           if bindings or binding_change else {}),
+        **binding_fields,
         "expected_can_return": expected_can_return,
         "requested": _operation_requested(ctx, op),
     }
@@ -3901,9 +3915,8 @@ def _op_local_retype(ctx, bv, op: dict[str, Any], restores: list | None = None):
     before_type_obj = var.type
     before_type = str(before_type_obj)
     was_user = bool(fn.is_var_user_defined(var)) if hasattr(fn, "is_var_user_defined") else True
-    bindings = _type_bindings(expected_type)
-    binding_change = _type_bindings(before_type_obj) != bindings
-    if before_type != str(expected_type) or binding_change:
+    binding_fields = _binding_fields(before_type_obj, expected_type)
+    if before_type != str(expected_type) or binding_fields.get("bindings_changed"):
         # create_user_var isn't journaled by BN's undo buffer, so register
         # an explicit restore for the preview/rollback paths.
         _register_local_restore(ctx,
@@ -3923,8 +3936,7 @@ def _op_local_retype(ctx, bv, op: dict[str, Any], restores: list | None = None):
         "is_parameter": is_parameter,
         "before_type": before_type,
         "expected_type": str(expected_type),
-        **({"expected_bindings": bindings, "bindings_changed": binding_change}
-           if bindings or binding_change else {}),
+        **binding_fields,
         "requested": _operation_requested(ctx, op),
     }
 
@@ -3955,7 +3967,8 @@ def _op_data_retype(ctx, bv, op: dict[str, Any]):
     # get_data_var_at also returns a containing variable (#1154). Neither
     # skipping the write nor defining an overlapping variable is a retype.
     before = bv.get_data_var_at(address)
-    before_type = str(before.type) if before is not None else None
+    before_type_obj = before.type if before is not None else None
+    before_type = str(before_type_obj) if before is not None else None
     if before is not None and before.address != address:
         raise OperationFailure(
             "invalid_request",
@@ -3966,7 +3979,8 @@ def _op_data_retype(ctx, bv, op: dict[str, Any]):
         )
     expected_type, _ = _parse_concrete_type(ctx, bv, op, op["new_type"], label="type")
     before_auto = bool(getattr(before, "auto_discovered", True)) if before is not None else None
-    if before_type != str(expected_type):
+    binding_fields = _binding_fields(before_type_obj, expected_type)
+    if before_type != str(expected_type) or binding_fields.get("bindings_changed"):
         bv.define_user_data_var(address, expected_type)
     return {
         "op": "data_retype",
@@ -3974,6 +3988,7 @@ def _op_data_retype(ctx, bv, op: dict[str, Any]):
         "before_type": before_type,
         "before_auto_discovered": before_auto,
         "expected_type": str(expected_type),
+        **binding_fields,
         "requested": _operation_requested(ctx, op),
         **({"resolved_symbol": resolved} if resolved else {}),
     }
@@ -3987,7 +4002,10 @@ def _verify_data_retype(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     observed = str(data_var.type) if data_var is not None else None
     start = data_var.address if data_var is not None else None
     item["observed"] = {"address": hex(start) if start is not None else None, "type": observed}
-    if start != address or observed != expected:
+    if data_var is not None and "expected_bindings" in item:
+        item["observed"]["bindings"] = _type_bindings(data_var.type)
+    if (start != address or observed != expected
+            or item["observed"].get("bindings") != item.get("expected_bindings")):
         actual = f"{observed!r} starting at {hex(start)}" if start is not None else "no data variable"
         raise OperationFailure(
             "verification_failed",
@@ -3996,7 +4014,8 @@ def _verify_data_retype(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
             requested=item.get("requested"),
             observed=item["observed"],
         )
-    item["status"] = "noop" if item.get("before_type") == expected else "verified"
+    item["status"] = ("noop" if item.get("before_type") == expected
+                      and not item.get("bindings_changed") else "verified")
     return item
 
 
@@ -4091,9 +4110,11 @@ def _op_struct_field_set(ctx, bv, op: dict[str, Any]):
     overwrite = _validate_bool(op.get("overwrite_existing"), label="overwrite_existing", default=True)
     before_type = _lookup_named_type(bv, resolved_name)
     before_member = None
+    before_field_type = None
     if before_type is not None:
         member = _find_member(ctx, before_type, offset=offset)
         if member is not None:
+            before_field_type = member.type
             before_member = {
                 "field_name": str(getattr(member, "name", "")),
                 "field_type": str(getattr(member, "type", "")),
@@ -4173,6 +4194,7 @@ def _op_struct_field_set(ctx, bv, op: dict[str, Any]):
                 "field_type": str(getattr(member, "type", "")),
                 "offset": hex(member_offset),
             })
+    binding_fields = _binding_fields(before_field_type, field_type)
     builder.add_member_at_offset(str(op["field_name"]), field_type, offset, overwrite)
     try:
         builder.width = max(int(builder.width), int(offset) + int(field_type.width))
@@ -4185,6 +4207,7 @@ def _op_struct_field_set(ctx, bv, op: dict[str, Any]):
         "offset": hex(offset),
         "field_name": str(op["field_name"]),
         "field_type": str(field_type),
+        **binding_fields,
         "member_offset": int(offset),
         "before_member": before_member,
         **({"replaced_members": replaced_members} if replaced_members else {}),

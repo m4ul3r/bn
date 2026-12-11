@@ -498,6 +498,8 @@ Any status above other than `verified`/`noop` puts a mutation at exit code `3`. 
 
 If a declaration parses no named types to persist (including function/extern-variable-only source), `types declare` refuses it as `invalid_request` with exit `3`; the parser-outcome reason appears in `first_error` and the default status output. A genuine idempotent named declaration remains `noop` only when its named types resolve in the live database.
 
+Name each data member: `struct Card { int; };` is refused rather than replacing `Card` with an empty type. An intentional `struct Card {};` remains valid.
+
 For namespaced C++ types, quote the qualified name inside the declaration: ``bn types declare 'struct `ns::Widget` { int value; };'``. This binds the layout to the demangled name. When the view and a type library share a qualified name, define any missing dependencies first: bn avoids importing a second copy to parse a prototype or declaration. `--verbose` reports library imports, including any retained after rollback.
 
 `bn local list` and `bn function info` return stable `local_id` values for parameters and locals. Prefer those IDs for `bn local rename` and `bn local retype`; legacy name-based targeting still works for compatibility.
