@@ -1082,16 +1082,20 @@ def test_numeric_environment_does_not_steer_a_write_or_block_loading(
     assert calls[-1]["target"] is None
 
 
-def test_legacy_numeric_pin_does_not_mark_an_unrelated_target(tmp_session, fake_transport, capsys):
+@pytest.mark.parametrize("listed", ["samples/2", "2"])
+def test_legacy_numeric_pin_does_not_mark_an_unrelated_target(tmp_session, fake_transport, capsys, listed):
     bn.session_state.update(target="2")
     fake_transport({"list_targets": {"ok": True, "result": [
-        {"target_id": "99:1:11", "selector": "samples/2", "filename": "/samples/2", "view_id": "1"},
+        {"target_id": "99:1:11", "selector": listed, "filename": "/samples/2", "view_id": "1"},
         {"target_id": "99:2:22", "selector": "helper", "filename": "/samples/helper", "view_id": "2"},
     ]}})
     assert bn.cli.main(["target", "list", "--format", "json"]) == 0
     assert not any(row.get("sticky") for row in json.loads(capsys.readouterr().out)["items"])
-    assert bn.cli.main(["target", "use", "samples/2"]) == 0
-    assert bn.session_state.read()["target"] == "samples/2"
+    # Even if a legacy bridge advertised the reserved number, the qualified
+    # target ID remains usable to replace that stale pin.
+    replacement = "99:1:11" if listed == "2" else listed
+    assert bn.cli.main(["target", "use", replacement]) == 0
+    assert bn.session_state.read()["target"] == replacement
 
 
 def test_target_clear_removes_state(tmp_session, capsys):
