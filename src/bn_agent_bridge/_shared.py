@@ -82,7 +82,7 @@ def _json_response(
 _DECLARED_ROW_FIELDS: dict[str, tuple[str, ...]] = {
     "functions": (
         "address", "name", "raw_name", "display_name", "size", "size_known",
-        "imported", "auto_named", "basic_block_count",
+        "address_span", "imported", "auto_named", "basic_block_count",
     ),
     "strings": (
         "address", "value", "chars", "length", "type", "section",

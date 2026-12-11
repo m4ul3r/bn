@@ -74,9 +74,9 @@ def _count_size_calls(monkeypatch, bridge):
     real = bridge.il_format._function_size
     calls: list = []
 
-    def counting(func):
+    def counting(func, metrics=None):
         calls.append(func)
-        return real(func)
+        return real(func, metrics)
 
     monkeypatch.setattr(bridge.il_format, "_function_size", counting)
     return calls

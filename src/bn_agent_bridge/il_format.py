@@ -11,7 +11,7 @@ binaryninja + ``._shared`` + the ``vars`` module. It must NOT import ``bridge``,
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     import binaryninja as bn
@@ -22,18 +22,56 @@ from . import vars as vars_mod
 from ._shared import OperationFailure, is_imported_function
 
 
-def _function_size(func) -> int | None:
+class _BlockMetrics(NamedTuple):
+    count: int | None
+    byte_count: int | None
+    address_span: dict[str, str] | None
+
+
+def _block_metrics(func: Any) -> _BlockMetrics:
+    """One walk: summed block bytes exclude gaps; the half-open span includes them.
+
+    The entry need not be the lowest address. A broken block doesn't invalidate
+    a readable block count or BN's independent total_bytes (#411).
+    """
+    count = None
+    try:
+        blocks = func.basic_blocks
+        if hasattr(blocks, "__len__"):
+            count = len(blocks)
+        low = high = None
+        total = 0
+        for block in blocks:
+            start, end = int(block.start), int(block.end)
+            if end < start:
+                return _BlockMetrics(count, None, None)
+            if low is None or start < low:
+                low = start
+            if high is None or end > high:
+                high = end
+            total += end - start
+    except Exception:
+        return _BlockMetrics(count, None, None)
+    if low is None or high is None:
+        return _BlockMetrics(count, None, None)
+    return _BlockMetrics(count, total, {"start": hex(low), "end": hex(high)})
+
+
+def _function_size(func: Any, metrics: _BlockMetrics | None = None) -> int | None:
     try:
         total = getattr(func, "total_bytes", None)
         if total is not None:
             return int(total)
     except Exception:
         pass
-    try:
-        end = max(int(block.end) for block in list(func.basic_blocks))
-        return end - int(func.start)
-    except Exception:
-        return None
+    # Sorting and filtering need only total_bytes when BN supplies it. Rows
+    # already have the block walk for address_span; reuse it on fallback.
+    return (metrics if metrics is not None else _block_metrics(func)).byte_count
+
+
+def _confidence(value: Any) -> int | None:
+    confidence = getattr(value, "confidence", None)
+    return confidence if type(confidence) is int and 0 <= confidence <= 255 else None
 
 
 def _function_metadata(func) -> dict[str, Any]:
@@ -44,10 +82,22 @@ def _function_metadata(func) -> dict[str, Any]:
     return_type = getattr(func, "return_type", None)
     if return_type is None and func_type is not None:
         return_type = getattr(func_type, "return_value", None)
-    size = _function_size(func)
+    # BN exposes one override flag for the function, not separate authors for
+    # the prototype and its return type. Debug imports can set it too.
+    user = getattr(func, "has_user_type", None)
+    return_confidence = _confidence(return_type)
+    confidences = (
+        _confidence(func_type), return_confidence,
+        _confidence(getattr(func, "parameter_vars", None)), _confidence(calling_convention),
+    )
+    metrics = _block_metrics(func)
+    size = _function_size(func, metrics)
     return {
         "prototype": str(func_type),
         "return_type": str(return_type) if return_type is not None else None,
+        "type_source": None if user is None else ("user" if user else "auto"),
+        "prototype_confidence": min((c for c in confidences if c is not None), default=None),
+        "return_type_confidence": return_confidence,
         "calling_convention": (
             str(calling_convention)
             if calling_convention is not None
@@ -55,6 +105,7 @@ def _function_metadata(func) -> dict[str, Any]:
         ),
         "size": size,
         "size_known": size is not None,
+        "address_span": metrics.address_span,
         "imported": is_imported_function(func),
     }
 

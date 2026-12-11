@@ -168,6 +168,10 @@ def _annotate_containment(ctx, result, identifier, func) -> None:
     meta = ctx._containment_meta(identifier, func)
     if meta:
         result["resolved_from"] = meta
+        if "normalized" in meta:
+            result["thumb_tag_normalized"] = {
+                "from": meta["requested_address"], "to": meta["normalized"],
+            }
 
 
 def _function_thunk_summary(ctx, bv, func) -> dict[str, Any]:
@@ -2560,15 +2564,12 @@ def _cfg(ctx, selector: str | None, identifier, *, view: str = "asm"):
     return result
 
 
-def _listing_index_at(lines: list[str], identifier, func) -> int:
+def _listing_index_at(lines: list[str], resolution: dict[str, str] | None) -> int:
     """Row of the instruction containing an interior address in a sorted
     `addr  bytes  text` listing; 0 for a name or the function's own start."""
-    try:
-        addr = _parse_address(identifier)
-    except ValueError:
+    if not resolution or resolution["offset"] == "+0x0":
         return 0
-    if addr is None or int(addr) == int(func.start):
-        return 0
+    addr = int(resolution.get("normalized", resolution["requested_address"]), 16)
     index = 0
     for i, line in enumerate(lines):
         if int(line.split(None, 1)[0], 16) > addr:
@@ -2607,7 +2608,9 @@ def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
     total_lines = len(all_lines)
     # An address inside the function means "start here": the listing begins at
     # the instruction containing it, and --lines/--count count from there.
-    first = _listing_index_at(all_lines, identifier, func)
+    result: dict[str, Any] = {"function": {"name": func.name, "address": hex(func.start)}}
+    _annotate_containment(ctx, result, identifier, func)
+    first = _listing_index_at(all_lines, result.get("resolved_from"))
     window = all_lines[first:]
     returned_text = "\n".join(window)
     selected_range = {"start": first + 1, "end": total_lines} if first else None
@@ -2636,13 +2639,12 @@ def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
         returned_text = "\n".join(window[start - 1:end])
         selected_range = {"start": first + start, "end": first + end}
 
-    result = {
-        "function": {"name": func.name, "address": hex(func.start)},
+    result.update({
         "text": returned_text,
         "total_lines": total_lines,
         "returned_lines": len(returned_text.splitlines()) if returned_text else 0,
         "line_range": selected_range,
-    }
+    })
     if first:
         result["from_address"] = window[0].split(None, 1)[0]
     # #966: a listing that stops where BN split the body read as a function that
@@ -2665,7 +2667,6 @@ def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
                 f"continue with `bn disasm {hex(int(other.start))}`"
             ),
         }
-    _annotate_containment(ctx, result, identifier, func)
     return result
 
 
@@ -2861,8 +2862,9 @@ def _disasm_linear(ctx, bv, identifier, count: int, *, mode=None,
     thumb_tag_normalized = None
     bv_arch_name = str(getattr(getattr(bv, "arch", None), "name", "") or "")
     if (address & 1) and _is_classic_arm_or_thumb_arch(bv_arch_name):
-        thumb_tag_normalized = address
+        tagged = address
         address &= ~1
+        thumb_tag_normalized = {"from": hex(tagged), "to": hex(address)}
     if not _address_is_mapped(bv, address):
         raise ValueError(
             f"address {hex(address)} is not mapped in this binary; nothing to "
@@ -2949,7 +2951,7 @@ def _disasm_linear(ctx, bv, identifier, count: int, *, mode=None,
     if thumb_tag_normalized is not None:
         note += (
             f"; normalized a Thumb function-pointer tag (bit 0) "
-            f"{hex(thumb_tag_normalized)} -> {hex(address)}"
+            f"{thumb_tag_normalized['from']} -> {thumb_tag_normalized['to']}"
         )
     if snapped_from is not None:
         note += (
@@ -2991,6 +2993,7 @@ def _disasm_linear(ctx, bv, identifier, count: int, *, mode=None,
         "text": "\n".join(lines),
         "boundary_warning": boundary_warning,
         "snapped_from": hex(snapped_from) if snapped_from is not None else None,
+        "thumb_tag_normalized": thumb_tag_normalized,
         "note": note,
     }
 

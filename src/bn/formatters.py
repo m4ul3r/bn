@@ -752,16 +752,15 @@ def _resolution_note(value: Any) -> str:
     """A leading note when a function-scoped read annotated how it resolved the
     requested address (#193 Part 4).
 
-    Two distinct disclosures share one `resolved_from` envelope, and text mode
-    must say exactly what the JSON says:
+    Text mode must say exactly what the `resolved_from` envelope says:
 
     * a non-zero offset means an INTERIOR address resolved to its containing
       function -- without the note, text output silently shows a function whose
       start differs from what was asked, which reads like the wrong answer;
     * ``input_format: decimal`` means a digit-only token was read as an address
-      rather than a symbol name. At offset ``+0x0`` that is the ONLY news: the
-      read answered for exactly the function the caller named, so claiming
-      containment there contradicts the payload.
+      rather than a symbol name;
+    * ``normalized`` names the effective Thumb address. At offset zero
+      neither this adjustment nor decimal parsing means containment.
 
     Returns '' when not applicable.
     """
@@ -782,7 +781,13 @@ def _resolution_note(value: Any) -> str:
     requested = resolved_from.get("requested_address")
     decimal = resolved_from.get("input_format") == "decimal"
     spelling = " (decimal input)" if decimal else ""
+    normalized = _text_value(resolved_from, "normalized")
+    if normalized:
+        requested = f"normalized Thumb tag {requested}{spelling} -> {normalized}"
+        spelling = ""
     if _is_exact_start(resolved_from):
+        if normalized:
+            return f"// bn: {requested}, the exact start of {name}\n"
         if not decimal:
             return ""
         return (
@@ -800,9 +805,7 @@ def _resolution_note(value: Any) -> str:
 def _is_exact_start(resolved_from: dict[str, Any]) -> bool:
     """True when a `resolved_from` disclosure names the function's own start.
 
-    Only a bare-decimal exact request is disclosed with a zero offset (so a
-    digit-only token can't be mistaken for a symbol name); every containment
-    resolution carries a non-zero offset.
+    Decimal inputs and normalized Thumb pointers can name the exact entry.
     """
     offset = str(resolved_from.get("offset") or "")
     try:

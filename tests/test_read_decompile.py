@@ -789,6 +789,54 @@ def test_function_info_includes_metadata(monkeypatch):
     assert result["return_type"] == "int32_t"
     assert result["calling_convention"] == "__cdecl"
     assert result["size"] is None
+    assert result["address_span"] is None
+    assert result["type_source"] == "auto"
+    assert result["prototype_confidence"] is None
+    assert result["return_type_confidence"] is None
+
+
+@pytest.mark.parametrize("user", [False, True])
+def test_type_provenance_uses_bn_override_and_weakest_known_confidence(monkeypatch, user):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+
+    class Parameters(list):
+        confidence = 0
+
+    fn = _FakeFunction(0x8000, "apply_gain")
+    fn.return_type = types.SimpleNamespace(confidence=128)
+    fn.parameter_vars = Parameters()
+    fn.calling_convention = types.SimpleNamespace(confidence=255)
+    if user:
+        fn.set_user_type("int32_t apply_gain(void)")
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    for read in (instance._function_info, instance._get_prototype):
+        result = read(None, "apply_gain")
+        assert result["type_source"] == ("user" if user else "auto")
+        assert result["return_type_confidence"] == 128
+        assert result["prototype_confidence"] == 0  # zero is known, not absent
+
+
+@pytest.mark.parametrize("total_bytes", [None, 12])
+def test_function_size_excludes_gaps_and_span_can_begin_before_entry(monkeypatch, total_bytes):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x8040, "apply_gain", total_bytes=total_bytes)
+    fn.basic_blocks = [_FakeBasicBlock(0x8040, 0x8048), _FakeBasicBlock(0x8000, 0x8004)]
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    rows = [
+        instance._function_info(None, "apply_gain", blocks=True),
+        instance._get_prototype(None, "apply_gain"),
+        instance._list_functions(None)["items"][0],
+        instance._search_functions(None, "apply", sort="size")["items"][0],
+    ]
+    for row in rows:
+        assert row["size_known"] is True
+        assert row["size"] == 12
+        assert row["address_span"] == {"start": "0x8000", "end": "0x8048"}
+    assert instance._list_functions(None, min_size=13)["items"] == []
 
 
 def test_disasm_linear_walks_arbitrary_non_function_address(monkeypatch):
@@ -1002,6 +1050,21 @@ def test_disasm_linear_normalizes_thumb_tagged_pointer(monkeypatch):
     assert res["address"] == "0x1000"  # masked even
     assert res["instructions"][0]["address"] == "0x1000"
     assert "Thumb" in res["note"] and "0x1001" in res["note"]
+    assert res["thumb_tag_normalized"] == {"from": "0x1001", "to": "0x1000"}
+
+
+def test_disasm_linear_thumb_normalization_precedes_snap(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x1000, "apply_gain", arch=_FakeArch({0x1000: 4}, name="thumb2"))
+    fn.basic_blocks = [_FakeBasicBlock(0x1000, 0x1004)]
+    bv = _FakeBV(arch=_FakeArch(name="armv7"), functions=[fn], memory={0x1000: b"\x00" * 4})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    res = instance._disasm(None, "0x1003", linear=1, snap_to_instruction=True)
+    assert res["thumb_tag_normalized"] == {"from": "0x1003", "to": "0x1002"}
+    assert res["snapped_from"] == "0x1002"
+    assert res["address"] == "0x1000"
+    assert "0x1003 -> 0x1002" in res["note"]
 
 
 def test_disasm_linear_no_thumb_mask_on_non_arm(monkeypatch):
@@ -1019,6 +1082,7 @@ def test_disasm_linear_no_thumb_mask_on_non_arm(monkeypatch):
     res = instance._disasm(None, "0x1001", linear=1)
     assert res["address"] == "0x1001"  # NOT masked
     assert "Thumb" not in res["note"]
+    assert res["thumb_tag_normalized"] is None
 
 
 def test_linear_decode_arch_rejects_non_arm_mode(monkeypatch):
@@ -2007,7 +2071,8 @@ def test_function_list_defers_display_projection_to_the_returned_page(monkeypatc
     monkeypatch.setattr(bridge.il_format, "_display_name",
                         lambda fn: (disp_calls.__setitem__("n", disp_calls["n"] + 1), real_disp(fn))[1])
     monkeypatch.setattr(bridge.il_format, "_function_size",
-                        lambda fn: (size_calls.__setitem__("n", size_calls["n"] + 1), real_size(fn))[1])
+                        lambda fn, metrics=None: (
+                            size_calls.__setitem__("n", size_calls["n"] + 1), real_size(fn, metrics))[1])
 
     result = instance._list_functions("active", limit=3)
 
@@ -2127,6 +2192,7 @@ def test_function_list_basic_block_count_guards_bad_function(monkeypatch):
     assert by["0x401000"]["size_known"] is True
     assert by["0x402000"]["size"] == 0
     assert by["0x402000"]["size_known"] is False
+    assert by["0x402000"]["address_span"] is None
     assert result["total"] == 2                          # whole request succeeded
 
 
@@ -3313,6 +3379,51 @@ def test_read_verb_exact_start_has_no_resolved_from(monkeypatch):
 
     assert result["function"]["address"] == "0x401000"
     assert "resolved_from" not in result
+
+
+def test_thumb_function_reads_use_normalized_address_for_offset_and_listing(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x8000, "apply_gain", arch=_FakeArch(name="thumb2"))
+    fn.basic_blocks = [_FakeBasicBlock(0x8000, 0x8008)]
+    bv = _FakeBV(arch=_FakeArch(name="armv7"), functions=[fn], memory={0x8000: b"\x00" * 8})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    for read in (instance._decompile, instance._disasm, instance._function_info):
+        entry = read(None, "0x8001")
+        assert entry["thumb_tag_normalized"] == {"from": "0x8001", "to": "0x8000"}
+        assert entry["resolved_from"] == {
+            "requested_address": "0x8001", "normalized": "0x8000", "offset": "+0x0",
+        }
+    # A bytewise listing of undecodable bytes must start at the untagged byte.
+    interior = instance._disasm(None, str(0x8005))
+    assert interior["resolved_from"] == {
+        "requested_address": "0x8005", "normalized": "0x8004", "offset": "+0x4",
+        "input_format": "decimal",
+    }
+    assert interior["from_address"] == "0x8004"
+    assert "thumb_tag_normalized" not in instance._decompile(None, "0x8004")
+
+
+def test_thumb_entry_without_blocks_resolves_only_for_reads(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x8000, "apply_gain", arch=_FakeArch(name="thumb2"))
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    assert instance._function_info(None, "0x8001")["resolved_from"]["normalized"] == "0x8000"
+    with pytest.raises(RuntimeError, match="No function found"):
+        instance._find_function(bv, "0x8001")
+
+
+def test_odd_non_thumb_interior_offset_is_not_normalized(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, fn = _mid_function_bv()
+    fn.arch = _FakeArch(name="arm64")
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    result = instance._function_info(None, "0x401011")
+    assert result["resolved_from"] == {"requested_address": "0x401011", "offset": "+0x11"}
+    assert "thumb_tag_normalized" not in result
 
 
 def test_containment_meta_decimal_matches_hex(monkeypatch):

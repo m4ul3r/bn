@@ -4615,6 +4615,25 @@ def test_resolution_note_does_not_claim_containment_for_an_exact_start():
     assert "0x401000" in note
 
 
+def test_resolution_note_reports_thumb_adjustment_separately_from_containment():
+    from bn.formatters import _resolution_note
+    value = {
+        "function": {"name": "apply_gain", "address": "0x8000"},
+        "resolved_from": {
+            "requested_address": "0x8001", "normalized": "0x8000",
+            "offset": "+0x0", "input_format": "decimal",
+        },
+    }
+    note = _resolution_note(value)
+    assert "Thumb tag 0x8001 (decimal input) -> 0x8000" in note
+    assert "exact start" in note and "inside" not in note
+    value["resolved_from"] = {
+        "requested_address": "0x8005", "normalized": "0x8004", "offset": "+0x4",
+    }
+    note = _resolution_note(value)
+    assert "Thumb tag 0x8005 -> 0x8004" in note and "inside apply_gain @ 0x8000 (+0x4)" in note
+
+
 def test_resolution_note_discloses_decimal_input_on_an_interior_address():
     # JSON says input_format=decimal; text must say so too, or an agent working
     # in the default text mode never sees the documented disclosure.

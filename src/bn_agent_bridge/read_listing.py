@@ -1885,10 +1885,14 @@ def _project_page_fields(result: dict[str, Any]) -> dict[str, Any]:
             it.setdefault("imported", False)
             it.setdefault("auto_named", False)
             it.setdefault("basic_block_count", None)
+            it.setdefault("address_span", None)
             continue
         if "display_name" not in it:
             it["display_name"] = il_format._display_name(fn)
-        size = it.get("size") if "size" in it else il_format._function_size(fn)
+        metrics = il_format._block_metrics(fn)
+        it["basic_block_count"] = metrics.count
+        it["address_span"] = metrics.address_span
+        size = it["size"] if "size" in it else il_format._function_size(fn, metrics)
         size_known = isinstance(size, int) and not isinstance(size, bool) and size >= 0
         it["size"] = size if size_known else 0
         it["size_known"] = size_known
@@ -1898,15 +1902,6 @@ def _project_page_fields(result: dict[str, Any]) -> dict[str, Any]:
             it["imported"] = is_imported_function(fn)
         if "auto_named" not in it:
             it["auto_named"] = is_auto_function_name(str(getattr(fn, "name", "") or ""))
-        # BN's Function exposes no basic_block_count attribute -- len(basic_blocks)
-        # is the count (materializes the block list, but only for the returned page).
-        # Guard the access (mirrors il_format._function_size): one problematic
-        # function on the page must not fail the whole list/search request (#411).
-        try:
-            bbs = getattr(fn, "basic_blocks", None)
-            it["basic_block_count"] = len(bbs) if bbs is not None else None
-        except Exception:
-            it["basic_block_count"] = None
     return result
 
 

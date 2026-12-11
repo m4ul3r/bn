@@ -352,6 +352,12 @@ bn imports
 
 `bn function search` stays case-insensitive substring matching by default. Add `--regex` when you need regular expressions. `bn function list` and `bn function search` both accept `--min-address` and `--max-address` to filter by function start address.
 
+In JSON, `function list`, `function search`, `function info` and `proto get` distinguish `size` (summed basic-block bytes; check `size_known`) from `address_span` (`{start, end}` in hex, end exclusive, or `null` without readable blocks). The span includes gaps and can start before the entry point. `--min-size` and `--sort size` use byte count, not span.
+
+`function info` and `proto get` report one `type_source` for the prototype and return type: `user` means Binary Ninja's user-type flag is set (including some debug imports), `auto` can include inference or library types. This does not identify the author. `return_type_confidence` is Binary Ninja's 0–255 value; `prototype_confidence` is the lowest available confidence across the function type, return type, parameter list and calling convention. Unknown values are `null`; even 255 does not prove a signature is correct.
+
+When `disasm` or `decompile` clears a Thumb pointer tag, `thumb_tag_normalized` records `{from, to}` in hex. Function reads measure `resolved_from.offset` from the function entry to the normalized address. For `disasm --linear`, normalization precedes any `--snap-to-instruction` adjustment (`snapped_from`).
+
 `bn callsites` is the direct-call lane for exact return-address recovery. It reports both the native `call_addr` and the post-call `caller_static`, where `caller_static = call_addr + instruction_length`. Scope it with `--within <function>` or `--within-file <path>`; the file format is one function identifier per non-empty line, with `#` comments ignored.
 
 Each callsite row also includes:
