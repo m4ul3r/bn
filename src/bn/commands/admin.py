@@ -1664,6 +1664,33 @@ def _session_stop(args: argparse.Namespace) -> int:
             signaller.close()
 
 
+def _require_distinct_reload_paths(
+    instance_id: str, reload_targets: list[tuple[dict[str, Any], str]]
+) -> None:
+    """The bridge reuses an open view by resolved path, even for explicit loads."""
+    if len(reload_targets) < 2:
+        return
+    by_path: dict[Path, list[dict[str, Any]]] = {}
+    for row, path in reload_targets:
+        by_path.setdefault(Path(path).expanduser().resolve(), []).append(row)
+
+    conflicts = []
+    for resolved, targets in by_path.items():
+        if len(targets) < 2:
+            continue
+        conflicts.append(f"  {shlex.quote(str(resolved))}:")
+        for row in targets:
+            selector = row.get("selector") or row.get("target_id") or row["filename"]
+            conflicts.append(f"    {target_option(selector)}  {shlex.quote(row['filename'])}")
+    if conflicts:
+        raise BridgeError("\n".join([
+            f"session restart: instance {instance_id} has targets that would reload "
+            "as one view of the same file; no shutdown was sent.",
+            *conflicts,
+            "Preserve any edits separately, then close all but one target per file and retry.",
+        ]))
+
+
 @command("session", "restart", help="Stop a bridge session and respawn it (same id), reloading its targets",
          args=[
              arg(
@@ -1755,18 +1782,11 @@ def _session_restart(args: argparse.Namespace) -> int:
         }
         for r in project_rows
     ]
-    reload_targets: list[dict[str, Any]] = [
-        {
-            "path": t["filename"],
-            "quick": t.get("analysis_state") == "quick",
-            # #753 review: the database that actually backs this target's
-            # analysis, when it is not the file `filename` names. The bridge
-            # restores `bv.file.filename` to the original path after every
-            # save, so for a target loaded raw and then saved the filename is
-            # the RAW file while the annotations live in the sidecar/cache
-            # database.
-            "database_path": t.get("database_path"),
-        }
+    # A save restores the raw filename but leaves the analysis in the recorded
+    # database (#753). Check the exact paths we will send, not the filenames:
+    # that database may itself be open as a separate view (#1155).
+    reload_targets = [
+        (t, t.get("database_path") or t["filename"])
         for t in rows
         if t.get("filename")
         and not t.get("project_file_id")
@@ -1777,6 +1797,7 @@ def _session_restart(args: argparse.Namespace) -> int:
     # process is stopped: the reload below reopens each target from disk, so
     # anything not saved is gone.
     discarded = _unsaved_targets_or_refuse("restart", target_id, rows, discard=discard)
+    _require_distinct_reload_paths(target_id, reload_targets)
 
     # Preserve private project associations across the same-id restart. Reloads
     # below deliberately carry no caller cwd, so restarting elsewhere cannot
@@ -1828,33 +1849,17 @@ def _session_restart(args: argparse.Namespace) -> int:
                 )
 
     instance = cli.spawn_instance(resolved_id, env=env)
-    # Reload targets without associating the restart command's cwd.
-    #
-    # #753: `prefer_bndb` is False, not True. The captured `path` is the row's
-    # `filename`, which is BN's own `bv.file.filename` -- the file each view
-    # already IS, sidecar or raw. Asking for the sidecar preference again
-    # therefore cannot help (a target already backed by a `.bndb` names that
-    # `.bndb`) and can only substitute a DIFFERENT file for a target that was
-    # deliberately opened raw, e.g. via `--no-bndb`. Worse, when that sidecar
-    # was itself open as a second target, both reloads resolved to one file and
-    # the instance came back with fewer targets than it had. `session restart`
-    # is the remedy `bn doctor` prints for a stale bridge; it must return the
-    # same targets, backed by the same files.
+    # Never re-apply the sidecar preference: it would also substitute a
+    # sibling for a deliberately raw, never-saved view (#753).
     reloaded: list[Any] = []
-    for t in reload_targets:
+    for t, attempted in reload_targets:
         try:
             r = cli.send_request(
                 "load_binary",
                 params={
-                    # Reopen the DATABASE when one backs this target, else the
-                    # file itself. `prefer_bndb` stays off in both cases: naming
-                    # the database is exact, whereas re-enabling the sidecar
-                    # preference would GUESS -- which is #753 itself, silently
-                    # substituting a sibling for a target deliberately opened raw
-                    # and collapsing two targets onto one file.
-                    "path": t.get("database_path") or t["path"],
+                    "path": attempted,
                     "prefer_bndb": False,
-                    "quick": t["quick"],
+                    "quick": t.get("analysis_state") == "quick",
                 },
                 instance_id=instance.instance_id,
             )
@@ -1864,9 +1869,8 @@ def _session_restart(args: argparse.Namespace) -> int:
             # saved target's database is what failed to reopen, "could not load
             # <raw file>" points at a file that was never tried and hides the
             # missing database (#857 review round 2).
-            attempted = t.get("database_path") or t["path"]
-            entry = {"path": t["path"], "error": str(exc)}
-            if attempted != t["path"]:
+            entry = {"path": t["filename"], "error": str(exc)}
+            if attempted != t["filename"]:
                 entry["attempted_path"] = attempted
             reloaded.append(entry)
 
