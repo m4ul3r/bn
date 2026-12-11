@@ -35,7 +35,7 @@ except ModuleNotFoundError:  # importable without the Binary Ninja runtime (test
 from . import il_format
 from . import read_xrefs
 from .bridge_state import analysis_unavailable, require_analysis
-from ._shared import OperationFailure, _project_file_of, _validate_count
+from ._shared import OperationFailure, _validate_count
 from .elf_dynamic import ElfDynamicInfo, parse_elf_dynamic
 
 _STRING_TYPE_NAMES: dict[int, str] = {
@@ -1017,6 +1017,8 @@ def _linked_import_libraries(bv: Any) -> tuple[dict[str, str | None], bool]:
     getter = getattr(bv, "get_external_locations", None)
     if not callable(getter):
         return {}, False
+    from ._shared import _project_file_of
+
     linked: dict[str, str | None] = {}
     try:
         for location in getter() or ():
