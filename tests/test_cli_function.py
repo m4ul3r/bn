@@ -1659,6 +1659,33 @@ def test_xrefs_any_batch_probes_symbols(monkeypatch, capsys):
     assert "--with-xrefs" not in out  # no string probed, no tip
 
 
+def test_xrefs_any_distinguishes_unknown_partial_and_zero_counts(fake_transport, capsys):
+    items = [
+        {"symbol": "dup", "present": True, "ambiguous": True, "note": "Ambiguous function: dup"},
+        {"symbol": "early", "present": True, "code_ref_count": 0, "caller_function_count": 0,
+         "truncated": True, "scan_note": "function budget reached"},
+        {"symbol": "late", "present": True, "code_ref_count": 3, "caller_function_count": 2,
+         "truncated": True, "scan_note": "instruction budget reached"},
+        {"symbol": "unused", "present": True, "code_ref_count": 0, "caller_function_count": 0},
+        {"symbol": "missing", "present": False},
+        {"symbol": "shared", "present": True, "code_ref_count": 2, "caller_function_count": 1,
+         "address": "0x401000", "ambiguous_symbol": {"note": "reporting only the thunk"}},
+    ]
+    fake_transport({"xrefs_any": {"ok": True, "result": {
+        "kind": "symbol_presence", "present": 5, "count": 6, "items": items,
+    }}})
+    assert bn.cli.main(["xrefs", "--target", "active", "--any", *(s["symbol"] for s in items)]) == 0
+    rows = {line.split(":")[0].strip(): line for line in capsys.readouterr().out.splitlines()}
+    assert "ambiguous" in rows["dup"] and "unknown" in rows["dup"] and "Ambiguous function" in rows["dup"]
+    assert "TRUNCATED" in rows["early"] and "function budget" in rows["early"]
+    assert "unknown" in rows["early"] and "0 code refs" not in rows["early"]
+    assert "partial" in rows["late"] and "instruction budget" in rows["late"]
+    assert "3 code refs across 2 fn(s)" in rows["late"]
+    assert "unused: 0 code refs across 0 fn(s)" in rows["unused"]
+    assert "missing: absent" in rows["missing"]
+    assert "2 code refs" in rows["shared"] and "reporting only the thunk" in rows["shared"]
+
+
 def test_xrefs_any_points_string_addresses_at_strings_with_xrefs(monkeypatch, capsys):
     """#1002: `--any` rows count the functions referencing a string but do not
     name them, so an agent mapping strings to functions looped `xrefs` per

@@ -453,11 +453,15 @@ def _xrefs_any(ctx, selector: str | None, symbols: list[Any]) -> dict[str, Any]:
         row = {
             "symbol": sym,
             "present": True,
-            "address": res.get("address"),
-            "code_ref_count": res.get("code_ref_count", 0),
-            "data_ref_count": res.get("data_ref_count", 0),
-            "caller_function_count": res.get("caller_function_count", 0),
+            "address": res["address"],
+            "code_ref_count": res["code_ref_count"],
+            "data_ref_count": res["data_ref_count"],
+            "caller_function_count": res["caller_function_count"],
         }
+        # Keep the evidence qualifying these counts, not the full xref list.
+        for key in ("code_refs_scanned", "truncated", "scan_note", "ambiguous_symbol"):
+            if key in res:
+                row[key] = res[key]
         # A probed address that reads as a string -- its start or a byte inside
         # it: the row only COUNTS the referencing functions, so the renderer
         # points at the one call that names them for a whole string set (#1002).
