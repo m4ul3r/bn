@@ -137,7 +137,9 @@ Keys of `--format json --summary`. Default text shows fewer; full JSON is the de
 - **C++ base clauses are not recorded.** `struct Derived : Base { ... };` declares Derived's own members at their offsets after the bases, with no base and no inherited field; every base clause is listed in `unattached_bases`. A base clause bn cannot read fails the declaration.
 - `declared_types` counts types; the op count counts declarations.
 
-**`struct field set`** replaces, by default, **every member the new field's byte range overlaps**, not only the one at its offset. Each removed member is named in `replaced_members` (text `replaced=N` and a `replaced:` line). Preview first when a struct carries padding arrays. `--no-overwrite` refuses instead of replacing. `struct field delete` accepts a field name or an offset.
+**`struct field set`** replaces, by default, **every member the new field's byte range overlaps**, not only the one at its offset. Each removed member is named in `replaced_members` (text `replaced=N` and a `replaced:` line). Preview first when a struct carries padding arrays. `--no-overwrite` refuses instead of replacing.
+
+**`struct field rename` and `struct field delete`** accept a unique field name or offset. If several members share an offset (as in a union), use a field name.
 
 **`function create`** is for an address auto-analysis missed.
 
