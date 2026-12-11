@@ -118,8 +118,14 @@ def test_native_ambiguous_siblings_never_create_third_database(lane: Lane, tmp_p
         assert duplicate["id"] in str(load_error.value)
         raw_target = lane.project_load(raw["id"], prefer_bndb=False)["target"]
         refused = lane.save(raw_target["selector"])
-        assert refused.returncode != 0
-        assert "Ambiguous" in refused.stderr + refused.stdout
+        assert refused.returncode == 2
+        failure = json.loads(refused.stdout)
+        assert failure["ok"] is False
+        error = failure["error"]
+        assert "save refused: 2 database files" in error
+        assert saved["project_path"] in error
+        assert saved["project_file_id"] in error
+        assert duplicate["id"] in error
         database_ids = {
             row["id"] for row in lane.project_files("ambiguous-save") if row["is_database"]
         }
