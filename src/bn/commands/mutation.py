@@ -220,7 +220,7 @@ def _proto_get(args: argparse.Namespace) -> int:
     )
 
 
-@command("local", "list", help="List locals with stable IDs", target=True,
+@command("local", "list", help="List locals with stable IDs", target=True, paged=True,
          args=[
              arg("--frame", action="store_true",
                  help="Stack frame map: one row per distinct stack offset (aliases collapsed), "
@@ -230,22 +230,15 @@ def _proto_get(args: argparse.Namespace) -> int:
          ],
          estimable=True)
 def _local_list(args: argparse.Namespace) -> int:
-    if args.frame:
-        return _call(
-            args,
-            "list_frame",
-            {"identifier": args.function},
-            require_target=True,
-            text_renderer=_render_local_frame_text,
-            stem="local-frame",
-        )
     return _call(
         args,
-        "list_locals",
-        {"identifier": args.function},
+        "list_frame" if args.frame else "list_locals",
+        {"identifier": args.function, "offset": args.offset, "limit": _effective_limit(args)},
         require_target=True,
-        text_renderer=_render_local_list_text,
-        stem="local-list",
+        text_renderer=_render_local_frame_text if args.frame else _render_local_list_text,
+        paged_spill=True,
+        page_label="stack slots" if args.frame else "locals",
+        stem="local-frame" if args.frame else "local-list",
     )
 
 

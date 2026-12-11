@@ -350,6 +350,10 @@ bn strings --query follow
 bn imports
 ```
 
+`bn decompile --addresses` shows Binary Ninja's address for each statement. Several calls can be folded into one statement; use `bn disasm` for exact instruction addresses. In `bn function structured-il --format json`, `operands_summary` contains display strings, including `name#version` for SSA variables and bracketed lists for call arguments.
+
+`bn proto get` shows object-parameter and first-argument notes in text when Binary Ninja's demangler describes a leading object. JSON retains the caller observations even without that evidence.
+
 `bn function search` stays case-insensitive substring matching by default. Add `--regex` when you need regular expressions. `bn function list` and `bn function search` both accept `--min-address` and `--max-address` to filter by function start address.
 
 `bn callsites` is the direct-call lane for exact return-address recovery. It reports both the native `call_addr` and the post-call `caller_static`, where `caller_static = call_addr + instruction_length`. Scope it with `--within <function>` or `--within-file <path>`; the file format is one function identifier per non-empty line, with `#` comments ignored.
@@ -499,6 +503,7 @@ Any status above other than `verified`/`noop` puts a mutation at exit code `3`. 
 If a declaration parses no named types to persist (including function/extern-variable-only source), `types declare` refuses it as `invalid_request` with exit `3`; the parser-outcome reason appears in `first_error` and the default status output. A genuine idempotent named declaration remains `noop` only when its named types resolve in the live database.
 
 `bn local list` and `bn function info` return stable `local_id` values for parameters and locals. Prefer those IDs for `bn local rename` and `bn local retype`; legacy name-based targeting still works for compatibility.
+`bn local list` pages variables, or distinct stack slots with `--frame`. Use `--limit` and `--offset` to page beyond the first 100 rows, or `--out locals.json` for all rows. Slot distances and frame totals always describe the full frame.
 
 ### Function-entry repair (Refs #966)
 

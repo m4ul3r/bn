@@ -974,8 +974,7 @@ def _render_result(
         # the next (larger) read pre-emptively instead of discovering the spill after
         # paying for it. Stderr only, so stdout/pipes stay clean. The remedy comes
         # from the SAME derived hint as the other two paths: this branch's hardcoded
-        # "--limit/--offset/--lines" was wrong for every command that lacks them
-        # (`local list`).
+        # "--limit/--offset/--lines" was wrong for every command that lacks them.
         print(
             "note: output is within 20% of the spill threshold; a slightly larger next "
             "read (next page / bigger scope) will spill to disk -- "

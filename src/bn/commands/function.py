@@ -455,7 +455,8 @@ def _decompile_many(
                       "round trip, and one that does not resolve becomes a "
                       "failed row rather than aborting the rest."),
              arg("--addresses", action="store_true", default=False,
-                 help="Show address prefixes on each line"),
+                 help="Prefix each line with Binary Ninja's statement address. Folded calls "
+                      "can share a line; use disasm for exact instruction addresses."),
              arg("--lines", type=_parse_line_range, default=None, metavar="START:END",
                  help="Show only lines START through END (1-indexed, inclusive). "
                       "TEXT MODE ONLY: it slices the rendered listing, which "

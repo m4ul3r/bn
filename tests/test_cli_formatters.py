@@ -7459,6 +7459,23 @@ def test_mutation_text_says_how_a_placeholder_name_resolved_1048():
         formatters._mutation_summary({**payload, "results": [plain]}))
 
 
+def test_proto_text_only_shows_object_diagnostics_for_a_demangled_object():
+    from bn.formatters import _render_proto_text
+    payload = {
+        "prototype": "int(int value)",
+        "implicit_object_note": "No demangled object.",
+        "first_argument_entry_value_note": "At none of the call sites ...",
+        "return_width_note": "Check width.",
+        "undefined_type_note": "Declare a type.",
+        "demangled_object_observed": False,
+    }
+    assert _render_proto_text(payload) == (
+        "int(int value)\n\nnote: Check width.\n\nnote: Declare a type.")
+    payload.update(demangled_object_observed=True, implicit_object_note="Leading object.")
+    text = _render_proto_text(payload)
+    assert "Leading object." in text and "At none of the call sites" in text
+
+
 def test_proto_text_prints_entry_value_and_undefined_type_notes_1013():
     from bn.formatters import _render_proto_text
     text = _render_proto_text({
