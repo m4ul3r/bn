@@ -450,6 +450,30 @@ def test_types_declare_allows_a_fragment_that_depends_on_an_earlier_one_760(monk
     assert set(result["defined_types"]) == {"widget_inner_t", "widget_outer_t"}
 
 
+@pytest.mark.parametrize("source_path", [None, "/tmp/example.h"])
+def test_live_fragment_probe_does_not_import_a_library_namesake_1058(monkeypatch, source_path):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeBV()
+    declaration = "typedef int sigset_t; struct Local { sigset_t s; };"
+    imports = []
+
+    def parse(source, *, import_dependencies=True, **kwargs):
+        if declaration in source:
+            return _ParseResult(types={"sigset_t": "int32_t", "Local": "struct Local"})
+        if "struct Local" in source:
+            if not import_dependencies:
+                raise SyntaxError("cannot resolve sigset_t in isolation")
+            imports.append("__sigset_t")
+        return _ParseResult(types={"sigset_t": "int32_t"})
+
+    bv.parse_types_from_string = parse
+    result = instance._op_types_declare(
+        bv, {"op": "types_declare", "declaration": declaration, "source_path": source_path})
+    assert set(result["defined_types"]) == {"Local", "sigset_t"}
+    assert not imports
+
+
 def test_declared_types_verifier_rejects_an_empty_apply_result(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
@@ -809,6 +833,29 @@ def test_parse_type_or_hint_accepts_tag_keyword_and_backticks_on_namespaced_type
     assert "struct `ns::demo::Foo`" in excinfo.value.message
 
 
+def test_demangler_only_library_collision_refuses_before_import_or_override_1102(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x401000, "check")
+    bv = _FakeBV(functions=[fn])
+    bv.get_type_id = lambda key: 'demangle:["std","string"]' if str(key) == "std::string" else ""
+    bv.type_libraries = [types.SimpleNamespace(
+        get_named_type=lambda key: _FakeType("class std::string") if str(key) == "std::string" else None)]
+    imports = []
+
+    def importing_parser(text, **kwargs):
+        imports.append("std::string_1")
+        return "int32_t(class std::string_1* path)", None
+
+    bv.parse_type_string = importing_parser
+    with pytest.raises(bridge.OperationFailure) as exc:
+        instance._op_set_prototype(bv, {"op": "set_prototype", "identifier": "check",
+                                        "prototype": "int check(class `std::string`* path)"})
+    assert exc.value.status == "invalid_request"
+    assert "refusing a duplicate library import" in exc.value.message
+    assert not imports and not fn.has_user_type
+
+
 def test_type_parse_failure_names_the_existing_spelling(monkeypatch):
     """#962: `unknown type name 'mtx_t'` on a view whose `mtx_t` is a UNION tag
     (C does not make a tag a type name) and `undeclared identifier 'ns'` for a
@@ -831,6 +878,33 @@ def test_type_parse_failure_names_the_existing_spelling(monkeypatch):
     assert "count_t" not in hint
     # A diagnostic that names no type yields no hint (the generic advice stays).
     assert me._type_spelling_hint(bv, "struct P { int x }", "error: expected ';'") == ""
+
+
+def test_declare_registers_template_components_and_counts_binding_only_changes_1100(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    me = bridge.mutation_engine
+    name = "ns::Box<other::Tag>"
+    bv = _FakeBV()
+    box = _FakeType(f"struct {name}", width=4, members=[_FakeMember(0, "value", "int32_t")])
+    bv.parse_types_from_string = lambda *a, **kw: _ParseResult(types={name: box})
+    result = instance._op_types_declare(
+        bv, {"op": "types_declare", "declaration": f"struct `{name}` {{ int value; }};"})
+    assert bv.get_type_by_name(me.bn.QualifiedName(["ns", "Box<other::Tag>"])) is box
+    assert bv.get_type_by_name(name) is None
+    assert instance._verify_operation(bv, result)["status"] == "verified"
+    ref = _FakeType(f"struct {name}", type_class="NamedTypeReferenceClass")
+    ref.name = me.bn.QualifiedName(["ns", "Box<other::Tag>"])
+    ref.type_id = "old"
+    member = _FakeMember(0, "value", ref)
+    bv.types["Record"] = _FakeType("struct Record", width=4, members=[member])
+    ops = [{"op": "struct_field_set", "struct_name": "Record"}]
+    before = me._capture_type_snapshots(instance.ctx, bv, ops)
+    ref.type_id = "new"
+    after = me._capture_type_snapshots(instance.ctx, bv, ops)
+    diffs = me._diff_type_snapshots(instance.ctx, before, after)
+    row = {"op": "types_declare", "status": "noop", "defined_types": {"Record": "struct Record"}}
+    assert me._annotate_operation_results(instance.ctx, [row], diffs)[0]["status"] == "verified"
 
 
 def test_declaration_references_to_existing_types_are_not_redefined(monkeypatch):

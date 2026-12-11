@@ -52,6 +52,7 @@ from .mutation_statuses import FAILED_MUTATION_STATUSES
 from ._shared import (
     USER_FACING_ERRORS,
     OperationFailure,
+    _iter_type_references,
     _lookup_named_type,
     _named_type_references,
     _normalize_prototype,
@@ -365,9 +366,47 @@ def _preview_import_refusal(bv, text: str, exc: BaseException, *,
     )
 
 
+def _qualified_library_collision(bv: Any, source: str) -> str | None:
+    """BN's library-aware parser may import a SECOND definition even when
+    the view already holds the qualified name (including a demangler ID).
+    Do not guess from a trailing `_1` or from a bare namespace token."""
+    if "::" not in source:
+        return None
+    for name in re.findall(r"`([^`]+)`", _C_LITERAL_RE.sub('""', _strip_c_comments(source))):
+        if "::" not in name:
+            continue
+        key = bn.QualifiedName(_split_qualified_name(name))
+        if (callable(getattr(bv, "get_type_id", None)) and bv.get_type_id(key)
+                and _library_type(bv, key) is not None):
+            if bv.get_type_by_name(key) is None:
+                raise SyntaxError(f"{name} has no layout in the view; refusing a duplicate library "
+                                  "import. Declare it first or use void* and retype the local later")
+            return name
+    return None
 
 
-def _parse_declaration_source(ctx, bv, declaration: str, *, source_path: str | None = None):
+def _view_only_result(name: str, parsed: Any, errors: list[Any]) -> Any:
+    """Do not retry an unsuccessful view-only parse with the library overlay."""
+    if parsed is None:
+        raise SyntaxError("; ".join(error.message for error in errors)
+                          + f"; resolving {name} without duplicate imports requires "
+                          "all referenced types to be defined in the view first. "
+                          "Declare missing types or use void* and retype the local later")
+    return parsed
+
+
+def _parse_single_type(bv: Any, text: str) -> tuple[Any, Any]:
+    collision = _qualified_library_collision(bv, text)
+    if collision is None:
+        return bv.parse_type_string(text, **_parse_import_kwargs())
+    parsed, errors = bn.TypeParser.default.parse_type_string(
+        text, bv.platform, existing_types=bv.type_container)
+    name, type_obj = _view_only_result(collision, parsed, errors)
+    return type_obj, name
+
+
+def _parse_declaration_source(ctx, bv, declaration: str, *, source_path: str | None = None,
+                              probe: bool = False):
     parse_result = None
     platform = getattr(bv, "platform", None)
     if platform is not None and hasattr(platform, "parse_types_from_source"):
@@ -384,6 +423,17 @@ def _parse_declaration_source(ctx, bv, declaration: str, *, source_path: str | N
             pass
 
     if parse_result is None:
+        collision = _qualified_library_collision(bv, declaration)
+        if collision is not None:
+            parsed, errors = bn.TypeParser.default.parse_types_from_source(
+                declaration, source_path or "input", platform, existing_types=bv.type_container,
+                include_dirs=[_declaration_include_root(source_path)] if source_path else None)
+            parsed = _view_only_result(collision, parsed, errors)
+            return {kind: [(str(entry.name), entry.type) for entry in getattr(parsed, kind)]
+                    for kind in ("types", "variables", "functions")}
+        # A fragment can refer to a typedef in an earlier fragment. Looking
+        # it up alone must never import a library namesake (#1058.2).
+        imports = {"import_dependencies": False} if probe else _parse_import_kwargs()
         try:
             if source_path:
                 # BinaryView's library-aware parser accepts include_dirs but no
@@ -392,11 +442,11 @@ def _parse_declaration_source(ctx, bv, declaration: str, *, source_path: str | N
                 source = f"#line 1 {json.dumps(source_path)}\n{declaration}"
                 parse_result = bv.parse_types_from_string(
                     source, include_dirs=[_declaration_include_root(source_path)],
-                    **_parse_import_kwargs(),
+                    **imports,
                 )
             else:
                 parse_result = bv.parse_types_from_string(
-                    declaration, **_parse_import_kwargs())
+                    declaration, **imports)
         except Exception as exc:
             refusal = _preview_import_refusal(bv, declaration, exc)
             if refusal is not None:
@@ -569,13 +619,15 @@ def _affected_type_names(ctx, bv, operations: list[dict[str, Any]]) -> list[str]
 def _capture_type_snapshots(ctx, bv, operations: list[dict[str, Any]]):
     snapshots: dict[str, dict[str, Any]] = {}
     for type_name in _affected_type_names(ctx, bv, operations):
-        type_obj = bv.get_type_by_name(type_name)
+        type_obj = _lookup_named_type(bv, type_name)
         if type_obj is None:
             continue
         snapshots[type_name] = {
             "type_name": type_name,
             "decl": str(type_obj),
             "layout": ctx._render_type_layout(type_obj, bv),
+            "bindings": _type_bindings(type_obj),
+            "registration": _type_bindings(getattr(type_obj, "registered_name", None)),
         }
     return snapshots
 
@@ -595,7 +647,9 @@ def _diff_type_snapshots(ctx, before: dict[str, Any], after: dict[str, Any]):
                 lineterm="",
             )
         )
-        changed = old["decl"] != new["decl"] or old["layout"] != new["layout"]
+        bindings_changed = (old.get("bindings") != new.get("bindings")
+                            or old.get("registration") != new.get("registration"))
+        changed = old["decl"] != new["decl"] or old["layout"] != new["layout"] or bindings_changed
         entry = {
             # `name` mirrors `type_name` (the qualified type name): an agent keying
             # off affected_types[].name previously read null because only
@@ -608,6 +662,7 @@ def _diff_type_snapshots(ctx, before: dict[str, Any], after: dict[str, Any]):
             "after_layout": new["layout"],
             "layout_diff": layout_diff,
             "changed": changed,
+            **({"bindings_changed": True} if bindings_changed else {}),
         }
         if not changed:
             entry["message"] = "No effective change detected"
@@ -1226,7 +1281,7 @@ def _unrevertible_label(ctx, bv, op: dict[str, Any], *, fn=None) -> str | None:
         return (f"{label} (its prototype needs a type-library type the view does not have "
                 "yet, which a preview does not import"
                 + (f"; name matches: {', '.join(matches)}" if matches else "") + ")")
-    if str(fn.type) == str(expected_type):
+    if str(fn.type) == str(expected_type) and _type_bindings(fn.type) == _type_bindings(expected_type):
         return None
     return label
 
@@ -1529,6 +1584,32 @@ def _verify_delete_comment(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
 
 
 
+def _type_bindings(type_obj: Any) -> list[tuple[tuple[str, ...], str]]:
+    """Names alone conflate a flat backticked name with a scoped name.
+    Keep the reference order too: two members can swap bindings."""
+    bindings = []
+    for ref in _iter_type_references(type_obj):
+        name = ref.name
+        parts = (name,) if isinstance(name, str) else tuple(name.name)
+        bindings.append((parts, str(getattr(ref, "type_id", "") or "")))
+    return bindings
+
+
+def _same_prototype_type(observed: Any, expected: Any) -> bool:
+    """Allow a renamed reference only with the same nonempty ID. Ask BN
+    to substitute that reference, preserving pointer levels and qualifiers."""
+    if str(observed) == str(expected):
+        return _type_bindings(observed) == _type_bindings(expected)
+    want, got = list(_iter_type_references(expected)), list(_iter_type_references(observed))
+    if len(want) != len(got):
+        return False
+    for old, new in zip(want, got):
+        if not old.type_id or old.type_id != new.type_id:
+            return False
+        expected = expected.with_replaced_named_type_reference(old, new)
+    return str(observed) == str(expected)
+
+
 def _prototype_matches_ignoring_param_names(bv, observed_type, expected_str: str) -> bool:
     """True if *observed_type* matches the requested prototype string when
     parameter NAMES are ignored -- only the return type and the per-parameter
@@ -1547,12 +1628,11 @@ def _prototype_matches_ignoring_param_names(bv, observed_type, expected_str: str
     lacks the BN function-type shape -- e.g. the mocked unit suite, where
     ``fn.type`` is a plain string."""
     try:
-        expected_type, _ = bv.parse_type_string(
-            str(expected_str), **_parse_import_kwargs())
+        expected_type, _ = _parse_single_type(bv, str(expected_str))
     except Exception:  # noqa: BLE001 - unparseable expected -> fall back, never raise
         return False
     try:
-        if str(observed_type.return_value) != str(expected_type.return_value):
+        if not _same_prototype_type(observed_type.return_value, expected_type.return_value):
             return False
         # Varargs are part of the signature but not a named parameter, so don't let
         # the name-insensitive compare silently accept a `...` mismatch. getattr
@@ -1568,7 +1648,7 @@ def _prototype_matches_ignoring_param_names(bv, observed_type, expected_str: str
     if len(observed_params) != len(expected_params):
         return False
     for o, e in zip(observed_params, expected_params):
-        if str(o.type) != str(e.type):
+        if not _same_prototype_type(o.type, e.type):
             return False
         # Only ignore the name when the request OMITTED it: BN auto-names an
         # unnamed param arg1/arg2/... on readback, which is the #254 false-negative
@@ -1595,11 +1675,18 @@ def _verify_set_prototype(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     observed = str(fn.type)
     item["observed"] = {"address": item["address"], "prototype": observed}
     expected = item["expected_prototype"]
-    if observed != expected:
+    expected_bindings = item.get("expected_bindings")
+    live = _type_bindings(fn.type) if expected_bindings is not None else None
+    wrong_binding = live != expected_bindings
+    if wrong_binding and [ident for _, ident in live] != [ident for _, ident in expected_bindings]:
+        raise OperationFailure(
+            "verification_failed", f"Prototype type binding did not land at {item['address']}",
+            requested=item.get("requested"), observed={**item["observed"], "bindings": live})
+    if observed != expected or wrong_binding:
         # BN analysis may add an implicit calling convention (e.g.
         # __convention("cdecl")) that wasn't present in the parsed
         # expected type.  Normalize both before rejecting.
-        if _normalize_prototype(observed) != _normalize_prototype(expected):
+        if wrong_binding or _normalize_prototype(observed) != _normalize_prototype(expected):
             # ...and it auto-names unnamed parameters on readback, so a prototype
             # requested without parameter names reads back with arg1/arg2/...; accept
             # when the return type and all parameter TYPES still match (#254).
@@ -1635,7 +1722,8 @@ def _verify_set_prototype(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
             requested=item.get("requested"),
             observed=item["observed"],
         )
-    item["status"] = "noop" if item.get("before_prototype") == expected else "verified"
+    item["status"] = ("noop" if item.get("before_prototype") == expected
+                      and not item.get("bindings_changed") else "verified")
     return item
 
 
@@ -1723,6 +1811,13 @@ def _verify_local_retype(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     # types collide far more often than names (every other local is an
     # int32_t), so a storage-only match could verify the wrong one.
     expected_type = item["expected_type"]
+
+    def matches(candidate: Any) -> bool:
+        if candidate is None:
+            return False
+        live = candidate.type
+        return str(live) == expected_type and _type_bindings(live) == item.get("expected_bindings", [])
+
     storage = int(item["storage"])
     identifier = item.get("identifier")
     var = None
@@ -1735,58 +1830,56 @@ def _verify_local_retype(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
         # hlil.vars (it never lived in parameter_vars/stack_layout), so the
         # canonical scan misses it even though the change landed. The complete
         # func.vars set keeps it; relocate by identifier there. (#156)
-        if var is None or str(var.type) != expected_type:
+        matched = matches(var)
+        if not matched:
             relocated = vars_mod._find_variable_by_identifier(fn, identifier)
             if relocated is not None:
                 var = relocated
+                matched = matches(var)
     else:
         var, _ = vars_mod._find_variable_by_storage(
             fn,
             storage,
             is_parameter=bool(item["is_parameter"]),
         )
-    observed_type = None if var is None else str(var.type)
+        matched = matches(var)
     # If the primary variable still shows the old type, scan the raw
     # variable lists (bypassing dedup) because BN may keep both auto and
     # user entries at the same storage offset after analysis. The alternate
     # entry must still be the *same* variable (matching identifier); an
     # unrelated neighbor that happens to carry the expected type must not
     # count as success (see _verify_local_rename).
-    if var is not None and observed_type != expected_type:
-        is_param = bool(item["is_parameter"])
-        collections = [fn.parameter_vars] if is_param else [fn.stack_layout]
-        for collection in collections:
-            for v in list(collection):
-                if (
-                    int(getattr(v, "storage", -1)) == storage
-                    and str(v.type) == expected_type
+    if var is not None and not matched:
+        collection = fn.parameter_vars if item["is_parameter"] else fn.stack_layout
+        for v in collection:
+            if (int(getattr(v, "storage", -1)) == storage
                     and (identifier is None or vars_mod._variable_identifier(v) == identifier)
-                ):
-                    observed_type = expected_type
-                    var = v
-                    break
-            if observed_type == expected_type:
+                    and matches(v)):
+                var, matched = v, True
                 break
     item["observed"] = {
         "address": item["address"],
         "variable": None if var is None else str(var.name),
-        "type": observed_type,
+        "type": None if var is None else str(var.type),
     }
-    if observed_type != expected_type:
+    if not matched:
+        if var is not None:
+            item["observed"]["bindings"] = _type_bindings(var.type)
         raise OperationFailure(
             "verification_failed",
             f"Live local retype verification failed at {item['address']}",
             requested=item.get("requested"),
             observed=item["observed"],
         )
-    item["status"] = "noop" if item.get("before_type") == expected_type else "verified"
+    item["status"] = ("noop" if item.get("before_type") == expected_type
+                      and not item.get("bindings_changed") else "verified")
     return item
 
 
 
 def _verify_struct_field_set(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     item = dict(result)
-    type_obj = bv.get_type_by_name(item["struct_name"])
+    type_obj = _lookup_named_type(bv, item["struct_name"])
     if type_obj is None:
         raise OperationFailure(
             "verification_failed",
@@ -1820,7 +1913,7 @@ def _verify_struct_field_set(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
 
 def _verify_struct_field_rename(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     item = dict(result)
-    type_obj = bv.get_type_by_name(item["struct_name"])
+    type_obj = _lookup_named_type(bv, item["struct_name"])
     if type_obj is None:
         raise OperationFailure(
             "verification_failed",
@@ -1854,7 +1947,7 @@ def _verify_struct_field_rename(ctx, bv, result: dict[str, Any]) -> dict[str, An
 
 def _verify_struct_field_delete(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     item = dict(result)
-    type_obj = bv.get_type_by_name(item["struct_name"])
+    type_obj = _lookup_named_type(bv, item["struct_name"])
     if type_obj is None:
         raise OperationFailure(
             "verification_failed",
@@ -1932,7 +2025,7 @@ def _verify_declared_types(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     # that is the whole claim, so it is checked rather than assumed.
     if not defined_types and item.get("reference_only"):
         referenced = [str(name) for name in item.get("referenced_existing_types") or []]
-        shadowed = [name for name in referenced if bv.get_type_by_name(name) is not None]
+        shadowed = [name for name in referenced if _lookup_named_type(bv, name) is not None]
         item["observed"] = {"defined_types": {}, "referenced_existing_types": referenced,
                             "shadowing_view_types": shadowed}
         if referenced and not shadowed:
@@ -1950,7 +2043,12 @@ def _verify_declared_types(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     observed_types: dict[str, str | None] = {}
     observed_type_layouts: dict[str, str | None] = {}
     for name, expected in defined_types.items():
-        type_obj = bv.get_type_by_name(name)
+        type_obj = _lookup_named_type(bv, name)
+        bindings = item.get("qualified_bindings", {}).get(name)
+        if bindings and _qualified_bindings(type_obj) != bindings:
+            raise OperationFailure(
+                "verification_failed", f"Qualified type binding did not land for {name}",
+                requested=item.get("requested"), observed={"bindings": _type_bindings(type_obj)})
         observed_types[name] = str(type_obj) if type_obj is not None else None
         observed_type_layouts[name] = ctx._render_type_layout(type_obj, bv) if type_obj is not None else None
         if observed_types[name] != expected:
@@ -3444,7 +3542,7 @@ def _parse_type_or_hint(ctx, bv, op: dict[str, Any], type_text: Any, *, label: s
     if trace is not None:
         trace["parsed"].add(id(op))
     try:
-        return bv.parse_type_string(str(type_text), **_parse_import_kwargs())
+        return _parse_single_type(bv, str(type_text))
     except OperationFailure:
         raise
     except Exception as exc:
@@ -3642,7 +3740,9 @@ def _op_set_prototype(ctx, bv, op: dict[str, Any], restores: list | None = None)
     # are kept so verification can judge the attribute the request changes.
     before_can_return = _function_can_return(fn, before_prototype)
     expected_can_return = _function_can_return(expected_type, expected_prototype)
-    if before_prototype != expected_prototype:
+    bindings = _type_bindings(expected_type)
+    binding_change = _type_bindings(before_type_obj) != bindings
+    if before_prototype != expected_prototype or binding_change:
         # Function.set_user_type is NOT journaled by BN's undo buffer (same
         # class as create_user_var for locals), so revert_undo_actions is a
         # silent no-op for the prototype VALUE -- without an explicit restore,
@@ -3665,6 +3765,8 @@ def _op_set_prototype(ctx, bv, op: dict[str, Any], restores: list | None = None)
         "before_has_user_type": before_has_user_type,
         "before_can_return": before_can_return,
         "expected_prototype": expected_prototype,
+        **({"expected_bindings": bindings, "bindings_changed": binding_change}
+           if bindings or binding_change else {}),
         "expected_can_return": expected_can_return,
         "requested": _operation_requested(ctx, op),
     }
@@ -3799,7 +3901,9 @@ def _op_local_retype(ctx, bv, op: dict[str, Any], restores: list | None = None):
     before_type_obj = var.type
     before_type = str(before_type_obj)
     was_user = bool(fn.is_var_user_defined(var)) if hasattr(fn, "is_var_user_defined") else True
-    if before_type != str(expected_type):
+    bindings = _type_bindings(expected_type)
+    binding_change = _type_bindings(before_type_obj) != bindings
+    if before_type != str(expected_type) or binding_change:
         # create_user_var isn't journaled by BN's undo buffer, so register
         # an explicit restore for the preview/rollback paths.
         _register_local_restore(ctx,
@@ -3819,6 +3923,8 @@ def _op_local_retype(ctx, bv, op: dict[str, Any], restores: list | None = None):
         "is_parameter": is_parameter,
         "before_type": before_type,
         "expected_type": str(expected_type),
+        **({"expected_bindings": bindings, "bindings_changed": binding_change}
+           if bindings or binding_change else {}),
         "requested": _operation_requested(ctx, op),
     }
 
@@ -3943,7 +4049,8 @@ def _struct_builder(ctx, bv, struct_name: str):
 
 
 def _commit_struct_builder(ctx, bv, struct_name: str, builder):
-    bv.define_user_type(struct_name, builder)
+    key = _definition_key(bv, struct_name)
+    bv.define_user_type(key, builder)
 
 
 
@@ -3982,7 +4089,7 @@ def _op_struct_field_set(ctx, bv, op: dict[str, Any]):
             requested=_operation_requested(ctx, op),
         )
     overwrite = _validate_bool(op.get("overwrite_existing"), label="overwrite_existing", default=True)
-    before_type = bv.get_type_by_name(resolved_name)
+    before_type = _lookup_named_type(bv, resolved_name)
     before_member = None
     if before_type is not None:
         member = _find_member(ctx, before_type, offset=offset)
@@ -4394,7 +4501,7 @@ def _declarations_without_named_types(ctx, bv, declaration: str,
         if not _declares_a_type(fragment):
             continue
         try:
-            parsed = _parse_declaration_source(ctx, bv, fragment, source_path=source_path)
+            parsed = _parse_declaration_source(ctx, bv, fragment, source_path=source_path, probe=True)
         except Exception:
             continue
         if not list(parsed.get("types") or []):
@@ -4435,7 +4542,7 @@ def _declares_body_for(declaration: str, name: str) -> bool:
     return re.search(pattern, text) is not None
 
 
-def _library_type(bv, name: str):
+def _library_type(bv, name: Any):
     """``(library, type)`` for the first type library loaded on the view that
     defines *name* (e.g. libc's `struct timespec`), whether or not the view has
     imported it, else None."""
@@ -4695,10 +4802,11 @@ def _clear_dangling_type_names(bv, baseline: _TypeBaseline) -> None:
     leftover = []
     for name in sorted((_view_type_names(bv) or set()) - baseline.names):
         try:
-            type_id = bv.get_type_id(name)
+            key = _definition_key(bv, name)
+            type_id = bv.get_type_id(key)
             if not type_id or bv.get_type_by_id(type_id) is not None:
                 continue
-            bv.define_type(type_id, name, bn.Type.void())
+            bv.define_type(type_id, key, bn.Type.void())
             bv.undefine_type(type_id)
         except Exception as exc:
             bn.log_error(f"BN Agent Bridge: clearing dangling type name {name!r} failed: {exc!r}")
@@ -5053,6 +5161,56 @@ def _refuse_reserved_keyword_tags(ctx, op: dict[str, Any], named_types) -> None:
     )
 
 
+def _definition_key(bv: Any, name: str) -> Any:
+    """Keep an existing flat user definition addressable. Never create a
+    second, indistinguishably printed type alongside it."""
+    if "::" not in name or bv.get_type_by_name(name) is not None:
+        return name
+    return bn.QualifiedName(_split_qualified_name(name))
+
+
+def _repair_flat_definition(bv: Any, name: str) -> None:
+    """An explicit redeclaration can repair a legacy flat user definition
+    colliding with an unresolved demangler ID. Rename inside the undo group
+    to keep existing references to the user type's ID intact."""
+    if "::" not in name or bv.get_type_by_name(name) is None:
+        return
+    parts = _split_qualified_name(name)
+    if len(parts) == 1:  # Only the template argument is qualified, e.g. Box<ns::Tag>.
+        return
+    key = bn.QualifiedName(parts)
+    if bv.get_type_by_name(key) is not None:
+        raise OperationFailure("invalid_request", f"Both flat and scoped types exist for {name}; "
+                               "resolve the name collision before redeclaring it.")
+    if str(bv.get_type_id(key)).startswith("demangle:"):
+        if bv.is_type_auto_defined(name):
+            raise OperationFailure("invalid_request", f"Cannot move the existing automatic type {name}.")
+        bv.rename_type(name, key)
+        if bv.get_type_by_name(key) is None or bv.get_type_by_name(name) is not None:
+            raise OperationFailure("verification_failed", f"Could not bind {name} to its scoped name.")
+
+
+def _scope_type_references(bv: Any, type_obj: Any) -> Any:
+    """The platform parser has no view. Rewrite its flat references via
+    BN's own type-tree operation, not by editing C text or rebuilding types."""
+    for ref in _iter_type_references(type_obj):
+        reference = ref.name
+        name = str(reference)
+        if ("::" not in name or getattr(ref, "type_id", None)
+                or (not isinstance(reference, str) and len(reference.name) != 1)):
+            continue
+        key = _definition_key(bv, name)
+        if isinstance(key, str):
+            continue
+        scoped = bn.Type.named_type_reference(ref.named_type_class, key, type_id="")
+        type_obj = type_obj.with_replaced_named_type_reference(ref, scoped)
+    return type_obj
+
+
+def _qualified_bindings(type_obj: Any) -> list[tuple[tuple[str, ...], str]]:
+    return [(parts, ident) for parts, ident in _type_bindings(type_obj) if len(parts) > 1]
+
+
 @_track_operation
 def _op_types_declare(ctx, bv, op: dict[str, Any]):
     declaration = str(op["declaration"])
@@ -5185,8 +5343,8 @@ def _op_types_declare(ctx, bv, op: dict[str, Any]):
         # observes it and stamps `noop`. A type only a type library defines
         # (`struct timespec;`) has nothing in the view to observe; the result's
         # `reference_only` marker lets the verifier stamp that case `noop` too.
-        named_types = [(name, bv.get_type_by_name(name)) for name in referenced_existing
-                       if bv.get_type_by_name(name) is not None]
+        named_types = [(name, existing) for name in referenced_existing
+                       if (existing := _lookup_named_type(bv, name)) is not None]
     # #965: bn records no C++ base; every base clause is reported instead.
     # Read before anything is defined, so an unreadable clause applies nothing.
     try:
@@ -5200,8 +5358,17 @@ def _op_types_declare(ctx, bv, op: dict[str, Any]):
         existing = ctx._current_type_entry(bv, str(name))
         before_defined_types[str(name)] = existing["decl"] if existing is not None else None
     if not reference_only:
-        for name, type_obj in named_types:
-            bv.define_user_type(name, type_obj)
+        for name, _ in named_types:
+            _repair_flat_definition(bv, name)
+        named_types = [(name, _scope_type_references(bv, ty)) for name, ty in named_types]
+        definitions = [(_definition_key(bv, name), ty) for name, ty in named_types]
+        # Register all names together so a recursive or forward reference
+        # receives the correct ID on the first declaration, not the second.
+        if hasattr(bv, "define_user_types"):
+            bv.define_user_types(definitions, None)
+        else:
+            for key, type_obj in definitions:
+                bv.define_user_type(key, type_obj)
         # #993 item 2: BN imports a library type the parser needed BY VALUE and
         # leaves one only pointed at dangling; import both on purpose (the
         # batch reports what came in). A preview imports nothing: its parse runs
@@ -5218,7 +5385,12 @@ def _op_types_declare(ctx, bv, op: dict[str, Any]):
     # Read back only once everything is defined: a type rendered while a name it
     # uses was still missing (`void (*)(Leaf*)` before `struct Leaf` lands) reads
     # differently afterwards, and verification compares against the final view.
+    qualified_bindings = {}
     for name, type_obj in named_types:
+        bindings = [(parts, ident or bv.get_type_id(bn.QualifiedName(parts)))
+                    for parts, ident in _qualified_bindings(type_obj)]
+        if bindings:
+            qualified_bindings[name] = bindings
         current = ctx._current_type_entry(bv, str(name))
         defined_types[str(name)] = current["decl"] if current is not None else str(type_obj)
         defined_type_layouts[str(name)] = current["layout"] if current is not None else ctx._render_type_layout(type_obj)
@@ -5227,6 +5399,7 @@ def _op_types_declare(ctx, bv, op: dict[str, Any]):
         "defined_types": defined_types,
         "defined_type_layouts": defined_type_layouts,
         "before_defined_types": before_defined_types,
+        **({"qualified_bindings": qualified_bindings} if qualified_bindings else {}),
         "count": 0 if reference_only else len(defined_types),
         "parsed_functions": [name for name, _ in parsed["functions"]],
         "parsed_variables": [name for name, _ in parsed["variables"]],

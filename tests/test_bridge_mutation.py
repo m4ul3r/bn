@@ -1778,6 +1778,32 @@ def test_verify_local_rename_fails_when_name_truly_missing(monkeypatch):
     assert verified["status"] == "verification_failed"
 
 
+def test_local_retype_checks_reference_identity_even_when_text_matches_1100(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    me = bridge.mutation_engine
+
+    def pointer(ident):
+        ty = _FakeType("struct ns::Widget*", width=8, type_class="PointerTypeClass")
+        ty.target = _FakeType("struct ns::Widget", type_class="NamedTypeReferenceClass")
+        ty.target.name = me.bn.QualifiedName(["ns", "Widget"])
+        ty.target.type_id = ident
+        return ty
+
+    old, new = pointer('demangle:["ns","Widget"]'), pointer("registered-widget")
+    var = _FakeVariable(name="this", storage=1, var_type=old, identifier=23)
+    fn = _FakeFunction(0x401000, "poll")
+    fn.parameter_vars = [var]
+    bv = _FakeBV(functions=[fn])
+    bv.parse_type_string = lambda *a, **kw: (new, None)
+    op = {"op": "local_retype", "function": "poll", "variable": "this", "new_type": "struct `ns::Widget`*"}
+    result = instance._op_local_retype(bv, op)
+    assert var.type is new
+    assert instance._verify_operation(bv, result)["status"] == "verified"
+    var.type = old
+    assert instance._verify_operation(bv, result)["status"] == "verification_failed"
+
+
 def test_verify_local_retype_uses_identifier_for_register_locals(monkeypatch):
     """A retyped register/HLIL-visible local lives in neither parameter_vars
     nor stack_layout, so storage-only resolution cannot see it and a change
@@ -3251,6 +3277,30 @@ def test_prototype_matches_ignoring_param_names(monkeypatch):
     # so the existing string-compare tests keep their behavior unchanged
     assert not me._prototype_matches_ignoring_param_names(
         bv_returning(fn_type("void", "int32_t")), "void(int32_t arg1)", "void(int32_t)")
+
+
+def test_prototype_accepts_an_import_rename_only_with_identity_proof_1102(monkeypatch):
+    me = _load_bridge(monkeypatch).mutation_engine
+
+    class Reference(_FakeType):
+        def __init__(self, name, ident):
+            super().__init__("class " + name, type_class="NamedTypeReferenceClass")
+            self.name, self.type_id = name, ident
+
+        def with_replaced_named_type_reference(self, old, new):
+            return new if old is self else self
+
+    def proto(name, ident):
+        ref = Reference(name, ident)
+        return types.SimpleNamespace(return_value=ref, parameters=[types.SimpleNamespace(type=ref, name="s")])
+
+    bv = _FakeBV()
+    bv.parse_type_string = lambda *a, **kw: (proto("std::string_1", "string-id"), None)
+    matches = me._prototype_matches_ignoring_param_names
+    assert matches(bv, proto("std::string", "string-id"), "requested")
+    assert not matches(bv, proto("std::string", "other-id"), "requested")
+    assert not matches(bv, proto("std::string_1", "other-id"), "requested")
+
 
 def test_prototype_matches_rejects_named_param_that_did_not_land(monkeypatch):
     """#263 review: the name-insensitive acceptance must only tolerate names the

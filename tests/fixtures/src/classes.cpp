@@ -16,6 +16,13 @@
 
 namespace svc {
 
+struct Widget {
+    virtual ~Widget() {}
+    int a = 0;
+    long b = 1;
+    long poll() { return b; }
+};
+
 struct Handler {
     virtual ~Handler() {}
     virtual int handle(int code) = 0;
@@ -92,6 +99,7 @@ int dispatch(Handler &h, int code) {
 } // namespace svc
 
 int main(int argc, char **argv) {
+    svc::Widget widget;
     svc::AuditHandler audit;
     svc::EchoHandler echo;
     svc::Box<std::string> box(std::string(argc > 2 ? argv[2] : "box"));
@@ -103,7 +111,7 @@ int main(int argc, char **argv) {
     if (argc > 2) {
         h = &box;
     }
-    pipe.put(codec->probe() + codec->decode(argc) + codec->version());
+    pipe.put(codec->probe() + codec->decode(argc) + codec->version() + widget.poll());
     try {
         return svc::dispatch(*h, argc - 1) + source->get();
     } catch (const svc::ParseError &ex) {

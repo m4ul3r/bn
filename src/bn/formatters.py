@@ -6053,6 +6053,14 @@ def _render_mutation_text(value: Any, *, full_diffs: bool = False) -> str:
             for item in results:
                 lines.append("- " + _format_op_summary(item))
 
+    imported = dict.fromkeys(str(name) for row in results
+                             for name in _field_list(row, "imported_from_library"))
+    if imported:
+        lines.append("imported from a type library: " + ", ".join(imported))
+    kept = _kept_library_imports(value, results)
+    if kept:
+        lines.append("kept library imports (a rollback cannot remove them): " + ", ".join(kept))
+
     # "What landed" detail so a verified mutation confirms itself without a
     # follow-up read: the live prototype for each set_prototype. Emitted per
     # result (not only single-op batches) so a mixed batch still surfaces it.

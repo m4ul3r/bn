@@ -7413,8 +7413,17 @@ def test_dynamic_section_notes_reach_every_text_face_987():
         {"total_symbols": 0, "dynamic_section_notes": [note]})
 
 
+def test_verbose_declare_reports_library_imports_1102():
+    from bn.formatters import _render_mutation_text
+    row = {"op": "types_declare", "status": "verified", "defined_types": {"Stamp": "struct Stamp"},
+           "imported_from_library": ["timespec", "__time_t"]}
+    text = _render_mutation_text({"success": True, "committed": True, "results": [row]})
+    assert "imported from a type library: timespec, __time_t" in text
+    assert "kept library imports" not in text
+
+
 def test_failed_import_preview_counts_reverted_siblings_and_all_kept_types_1012():
-    from bn.formatters import _mutation_summary, _render_mutation_summary_text
+    from bn.formatters import _mutation_summary, _render_mutation_summary_text, _render_mutation_text
     value = {
         "preview": True, "success": False, "committed": False, "rolled_back": True,
         "kept_library_imports": ["passwd", "__uid_t"],
@@ -7432,6 +7441,7 @@ def test_failed_import_preview_counts_reverted_siblings_and_all_kept_types_1012(
     text = _render_mutation_summary_text(summary)
     assert "reverted=1" in text
     assert "kept library imports (a rollback cannot remove them): passwd, __uid_t" in text
+    assert "kept library imports (a rollback cannot remove them): passwd, __uid_t" in _render_mutation_text(value)
 
 
 def test_mutation_text_says_how_a_placeholder_name_resolved_1048():

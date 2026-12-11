@@ -1113,6 +1113,76 @@ class TestTypeStringsAndInheritance:
                               "print(sorted(n for n in ('tms','passwd','group','tm') if bv.get_type_by_name(n) is None))")
         assert probe.stdout.strip().endswith("[]"), probe.stdout
 
+    def test_declaration_binds_demangled_this_and_member_references_1100(self, shared_bn):
+        shared_bn.load(CLASSES_BINARY)
+        method = "svc::Widget::poll"
+        missing = shared_bn.json("proto", "get", method)["undefined_types"]
+        assert any(entry["name"] == "svc::Widget" for entry in missing)
+        declaration = ("struct `svc::Widget` { void* vptr; int a; long long b; }; "
+                       "struct `ns::Box<int>` { struct `svc::Widget`* w; struct `ns::Box<int>`* next; };")
+        shared_bn.json("types", "declare", declaration)
+        assert "this->b" in shared_bn.json("decompile", method)["text"]
+        shared_bn.json("local", "retype", method, "this", "struct `svc::Widget`*")
+        probe = (
+            "box = bv.get_type_by_name(['ns', 'Box<int>'])\n"
+            "result = [list(m.type.target.target(bv).registered_name.name) for m in box.members]")
+        assert shared_bn.json("py", "exec", probe)["result"] == [["svc", "Widget"], ["ns", "Box<int>"]]
+        again = shared_bn.json("types", "declare", declaration)
+        assert again["results"][0]["status"] == "noop", again
+        shared_bn.json("struct", "field", "rename", "svc::Widget", "b", "count")
+        assert "this->count" in shared_bn.json("decompile", method)["text"]
+
+    def test_template_with_only_a_scoped_argument_remains_one_component_1100(self, shared_bn):
+        shared_bn.load(HELLO_BINARY)
+        decl = "struct `Box<ns::Tag>` { int code; };"
+        shared_bn.json("types", "declare", decl)
+        result = shared_bn.json("types", "declare", decl)
+        assert result["results"][0]["status"] == "noop", result
+        probe = "result = list(bv.get_type_by_name('Box<ns::Tag>').registered_name.name)"
+        assert shared_bn.json("py", "exec", probe)["result"] == ["Box<ns::Tag>"]
+
+    def test_redeclaring_a_flat_legacy_type_repairs_its_binding_1100(self, shared_bn):
+        shared_bn.load(CLASSES_BINARY)
+        declaration = "struct `svc::Widget` { void* vptr; int a; long long b; };"
+        legacy = (f"ty = next(iter(bv.platform.parse_types_from_source({declaration!r}).types.values()))\n"
+                  "bv.define_user_type('svc::Widget', ty)\n"
+                  "result = bv.get_type_id('svc::Widget')")
+        original = shared_bn.json("py", "exec", legacy)["result"]
+        keys = "result = [bv.get_type_id('svc::Widget'), bv.get_type_id(['svc', 'Widget'])]"
+        preview = shared_bn.json("types", "declare", declaration, "--preview")
+        assert preview["results"][0]["status"] == "verified", preview
+        assert shared_bn.json("py", "exec", keys)["result"][0] == original
+        live = shared_bn.json("types", "declare", declaration)
+        assert live["results"][0]["status"] == "verified", live
+        assert shared_bn.json("py", "exec", keys)["result"] == ["", original]
+        edit = shared_bn.json("local", "retype", "svc::Widget::poll", "this", "struct `svc::Widget`*")
+        assert edit["results"][0]["status"] == "verified", edit
+        assert "this->b" in shared_bn.json("decompile", "svc::Widget::poll")["text"]
+
+    def test_string_uses_the_registered_library_type_without_importing_duplicates_1102(self, shared_bn):
+        shared_bn.load(CLASSES_BINARY)
+        ids = "result = sorted(bv.type_container.type_ids)"
+        before = set(shared_bn.json("py", "exec", ids)["result"])
+        proto = "int check(void* self, class `std::string`* path)"
+        applied = shared_bn.json("proto", "set", "svc::EchoHandler::handle", proto)
+        assert applied["results"][0]["status"] == "verified", applied
+        assert set(shared_bn.json("py", "exec", ids)["result"]) == before
+        shared_bn.json("types", "declare", "struct Record { class `std::string` name; int a; };")
+        after = set(shared_bn.json("py", "exec", ids)["result"])
+        record = shared_bn.json("py", "exec", "result = bv.get_type_id('Record')")["result"]
+        assert after - before == {record}
+        check = ("result = bv.get_type_by_name('Record').members[0].type.type_id "
+                 "== bv.get_type_id(['std', 'string'])")
+        assert shared_bn.json("py", "exec", check)["result"] is True
+
+    def test_live_local_typedef_does_not_import_a_library_namesake_1058(self, shared_bn):
+        shared_bn.load(HELLO_BINARY)
+        result = shared_bn.json("types", "declare", "typedef int sigset_t; struct Local { sigset_t s; };")
+        assert not result["results"][0].get("imported_from_library"), result
+        check = ("result = [bv.get_type_by_name('sigset_t').width, "
+                 "bv.get_type_by_name('Local').width, bv.get_type_by_name('__sigset_t') is None]")
+        assert shared_bn.json("py", "exec", check)["result"] == [4, 4, True]
+
     def test_typed_vptr_keeps_bn_vtable_and_renders_named_virtual_call(self, shared_bn):
         """#963: BN's parser returns a type a declaration only references as an
         EMPTY named struct; defining it overwrote BN's own `...::VTable` with a
