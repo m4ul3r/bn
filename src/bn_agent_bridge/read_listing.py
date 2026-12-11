@@ -235,6 +235,7 @@ def _attach_callsite_excerpts(bv, page_rows: list[dict[str, Any]]) -> None:
 
 def _callsites_within_function(ctx, bv, callee, func, *, context: int,
                                stub_addrs: frozenset[int] = frozenset(),
+                               stub_lookup=None,
                                variadic_hint: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     func_arch = getattr(func, "arch", None)
     disasm_entries = il_format._structured_disasm_entries(bv, func)
@@ -351,12 +352,12 @@ def _callsites_within_function(ctx, bv, callee, func, *, context: int,
             # decompilation for the rows paging then drops.
             rows[-1]["_excerpt_fn"] = func
     if rows:
-        _attach_callsite_arity(ctx, bv, func, rows)
+        _attach_callsite_arity(stub_lookup, bv, func, rows)
     rows.sort(key=lambda item: int(item["call_addr"], 16))
     return rows
 
 
-def _attach_callsite_arity(ctx, bv, func, rows: list[dict[str, Any]]) -> None:
+def _attach_callsite_arity(stub_lookup, bv, func, rows: list[dict[str, Any]]) -> None:
     """Give each callsite row the arity finding `decompile` marks on the same
     call, in place (#1038 item 6): the row is built from the HLIL statement,
     which renders exactly the arguments the callee's prototype declares, so
@@ -365,7 +366,8 @@ def _attach_callsite_arity(ctx, bv, func, rows: list[dict[str, Any]]) -> None:
     call when that is known, or says the rendered arguments are BN's guess
     (`call_arity._call_arity_findings`, shared with `decompile`). A row with
     no finding gets no key: nothing found is not "every argument is shown"."""
-    findings = {row["address"]: row for row in call_arity._call_arity_findings(bv, func, ctx=ctx)}
+    findings = {row["address"]: row for row in
+                call_arity._call_arity_findings(bv, func, stub_lookup=stub_lookup)}
     for row in rows:
         found = findings.get(int(row["call_addr"], 16))
         if found is None:
@@ -800,8 +802,10 @@ def _callsites(
         callee_symbol_only = True
     # #286: an exported callee's intra-lib callers route through its same-name PLT
     # stub, so a call targeting the stub must count as a call to the callee.
+    stub_lookup = ctx._stub_lookup(bv)
     try:
-        stub_addrs = frozenset(int(s.start) for s in ctx._same_name_stub_functions(bv, callee))
+        stub_addrs = frozenset(int(s.start) for s in
+                               ctx._same_name_stub_functions(bv, callee, lookup=stub_lookup))
     except Exception:
         stub_addrs = frozenset()
     caller_scan_truncated, caller_scan_note = False, None
@@ -844,7 +848,7 @@ def _callsites(
     for scope_index, (within_query, func) in enumerate(scope_functions):
         function_rows = _callsites_within_function(
             ctx, bv, callee, func, context=context, stub_addrs=stub_addrs,
-            variadic_hint=variadic_hint)
+            variadic_hint=variadic_hint, stub_lookup=stub_lookup)
         callers_scanned += 1
         for call_index, row in enumerate(function_rows):
             if row["call_addr"] in rows_by_call:

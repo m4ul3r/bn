@@ -226,7 +226,7 @@ def _demangled_arity(bv, raw_name: str) -> tuple[int, int, bool] | None:
     return len(params), len(params) - int(has_this), variadic
 
 
-def _call_arity_findings(bv, func, *, ctx=None) -> list[dict[str, Any]]:
+def _call_arity_findings(bv, func, *, stub_lookup=None) -> list[dict[str, Any]]:
     """One row per call whose rendered argument list is shorter than the call
     site's (#955), or -- for a mangled callee -- longer than its signature, or
     whose callee's prototype declares no parameters at all while HLIL renders
@@ -275,7 +275,6 @@ def _call_arity_findings(bv, func, *, ctx=None) -> list[dict[str, Any]]:
     except Exception:  # noqa: BLE001 - no IL means nothing to compare
         return []
     rows: list[dict[str, Any]] = []
-    stub_bodies: dict[int, Any] = {}
     for call, window, select_ids in calls:
         try:
             target = il_format._llil_constant_value(getattr(call, "dest", None))
@@ -299,11 +298,9 @@ def _call_arity_findings(bv, func, *, ctx=None) -> list[dict[str, Any]]:
             # A same-view export can be called through a stub typed as
             # `f()` even when its body has a prototype (#1107). It isn't
             # body-less for the register-only shortfall witness either.
-            if (ctx is not None and callee is not None and (no_body or not kind)
+            if (stub_lookup is not None and callee is not None and (no_body or not kind)
                     and signature is None and (rendered or setup)):
-                if target not in stub_bodies:
-                    stub_bodies[target] = ctx._stub_body(bv, callee)
-                body = stub_bodies[target]
+                body = stub_lookup.body_for(callee)
                 if body is not None:
                     callee = body
                     target = int(body.start)

@@ -5568,7 +5568,7 @@ def test_a_note_leaves_stored_comments_redacted_and_session_ones_marked_1000(mon
     rows = [{"address": a, "target": 0x400e00, "label": "open @ 0x400e00", "rendered": 1,
              "expected": 2, "evidence": ("the call site writes x0, x1 just before it",),
              "missing": [("x1", None)]} for a in (0x401004, 0x401008)]
-    monkeypatch.setattr(bridge.read_decompile, "_call_arity_findings", lambda bv, func, ctx: rows)
+    monkeypatch.setattr(bridge.read_decompile, "_call_arity_findings", lambda bv, func, stub_lookup: rows)
     instance.targets._ids_by_object[bv] = "v1"
     instance.targets.note_session_annotations(bv, [
         {"op": "set_comment", "status": "verified", "address": "0x401008",
@@ -5599,7 +5599,7 @@ def _scanned_decompile(monkeypatch, lines, arity_rows, comments):
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
     _install_fake_pseudo_c(monkeypatch, bridge, function, [lines])
     monkeypatch.setattr(bridge.read_decompile, "_call_arity_findings",
-                        lambda bv, func, ctx: arity_rows)
+                        lambda bv, func, stub_lookup: arity_rows)
     scanned = []
     monkeypatch.setattr(bridge.read_decompile, "_raw_string_pointer_findings",
                         lambda bv, func, text: scanned.append(text) or {})
@@ -6142,8 +6142,10 @@ def _no_parameter_case(monkeypatch, setup, *, rendered, adjustment=None, variadi
     return bv, func
 
 
-@pytest.mark.parametrize("bodies", [0, 1, 2], ids=["external", "own-export", "ambiguous"])
-def test_decompile_uses_only_a_unique_local_body_for_plt_arity(monkeypatch, bodies):
+@pytest.mark.parametrize("names", [
+    [], ["draw"], ["draw", "draw"], ["draw", "_Z4drawi"],
+], ids=["external", "own-export", "ambiguous", "conflicting-spellings"])
+def test_decompile_uses_only_a_unique_local_body_for_plt_arity(monkeypatch, names):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     _, case = _arity_case(monkeypatch, [_set_reg("w3", _const(4))], rendered=3, raw_name="draw")
@@ -6152,13 +6154,14 @@ def test_decompile_uses_only_a_unique_local_body_for_plt_arity(monkeypatch, bodi
     caller.llil = case.llil
     caller.calling_convention = case.calling_convention
     caller.get_call_type_adjustment = lambda address: None
-    stub = _FakeFunction(0x400e00, "draw")
+    stub = _FakeFunction(0x400e00, "_Z4drawi@plt")
     stub.symbol = _FakeSymbol("ImportedFunctionSymbol")
     stub.symbol.address = stub.start
+    stub.symbol.short_name = "draw"
     stub.set_auto_type(_ProtoType([], "int32_t()"))
     functions = [caller, stub]
-    for i in range(bodies):
-        body = _FakeFunction(0x402000 + i * 0x100, "draw")
+    for i, name in enumerate(names):
+        body = _FakeFunction(0x402000 + i * 0x100, name)
         body.symbol = _FakeSymbol("FunctionSymbol")
         body.set_auto_type(_ProtoType([object()] * 3, "int32_t(int, int, int)"))
         functions.append(body)
@@ -6173,12 +6176,15 @@ def test_decompile_uses_only_a_unique_local_body_for_plt_arity(monkeypatch, bodi
     result = instance._decompile(None, "redraw")
     warnings = [r for r in result.get("warning_rows", []) if r["code"] == "arity"]
     rows = [{"call_addr": "0x401040"}]
-    bridge.read_listing._attach_callsite_arity(instance.ctx, bv, caller, rows)
-    if bodies == 1:
+    bridge.read_listing._attach_callsite_arity(instance.ctx._stub_lookup(bv), bv, caller, rows)
+    if len(names) == 1:
+        assert instance.ctx._same_name_stub_functions(bv, functions[2]) == [stub]
         assert not warnings
         assert "arity" not in rows[0]
         assert "prototype declares no params" not in result["text"]
     else:
+        for body in functions[2:]:
+            assert instance.ctx._same_name_stub_functions(bv, body) == []
         assert warnings[0]["calls"][0]["shape"] == "no_parameters"
         assert rows[0]["arity"]["shape"] == "no_parameters"
         assert "prototype declares no params" in result["text"]

@@ -1813,7 +1813,9 @@ def _decompile_batch(
     # The target is not per identifier: resolve it once, so a refusal (several
     # targets open, an unknown selector) fails the request with its listing
     # rather than repeating it as N per-row errors (#1033 item 1).
-    ctx._resolve_view(selector)
+    bv = ctx._resolve_view(selector)
+    # Forced reanalysis can change the name index between functions.
+    stub_lookup = None if force_analysis else ctx._stub_lookup(bv)
     rows: list[dict[str, Any]] = []
     for identifier in identifiers:
         try:
@@ -1825,6 +1827,7 @@ def _decompile_batch(
                     addresses=addresses,
                     force_analysis=force_analysis,
                     include_annotations=include_annotations,
+                    stub_lookup=stub_lookup,
                 ),
             })
         except Exception as exc:  # noqa: BLE001 - one miss must not sink the batch
@@ -1929,6 +1932,7 @@ def _decompile(
     addresses: bool = False,
     force_analysis: bool = False,
     include_annotations: bool = False,
+    stub_lookup=None,
 ):
     bv = ctx._resolve_view(selector)
     func = ctx._find_function(bv, identifier, contained=True)
@@ -1941,7 +1945,9 @@ def _decompile(
     # Computed before rendering so the rendered call line can carry its own
     # note (#1000 items 2-3): a trailing warning alone left the line reading
     # like the whole call.
-    arity = _call_arity_findings(bv, func, ctx=ctx)
+    if stub_lookup is None or stub_lookup.bv is not bv:
+        stub_lookup = ctx._stub_lookup(bv)
+    arity = _call_arity_findings(bv, func, stub_lookup=stub_lookup)
     jumps = _unresolved_jump_findings(bv, func)
     anchors = _note_anchors(func, [row["address"] for row in arity])
     by_line: dict[int, list[dict[str, Any]]] = {}

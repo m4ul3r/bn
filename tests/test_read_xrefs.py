@@ -2113,6 +2113,55 @@ def _stub_call_fn(start, name, call_addr, target):
     return fn
 
 
+def test_callsites_arity_reuses_one_validated_name_snapshot(monkeypatch):
+    class Counted(_CountingFunctions):
+        count_reads = 0
+
+        def __len__(self):
+            self.count_reads += 1
+            return super().__len__()
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    impl = _FakeFunction(0x5c40, "draw")
+    impl.symbol = _FakeSymbol("FunctionSymbol")
+    impl.set_auto_type(types.SimpleNamespace(parameters=[object()]))
+    stub = _FakeFunction(0x40f1a0, "draw")
+    callers, imports, refs = [], [stub], []
+    for i in range(5):
+        start = 0x500000 + i * 0x100
+        caller = _stub_call_fn(start, f"caller{i}", start + 16, stub.start)
+        caller.get_call_type_adjustment = lambda address: None
+        other = _FakeFunction(0x401000 + i * 16, f"other{i}")
+        imports.append(other)
+        block = caller.low_level_il[0]
+        block.append(_FakeLLILInstruction(start + 20, _FakeConstPtr(other.start)))
+        for call in block:
+            call.mlil = types.SimpleNamespace(params=[object()])
+        caller.llil = types.SimpleNamespace(basic_blocks=[block])
+        callers.append(caller)
+        refs.append(_FakeCodeRef(start + 16, caller))
+    for fn in imports:
+        fn.symbol = _FakeSymbol("ImportedFunctionSymbol")
+        fn.symbol.address = fn.start
+        fn.set_auto_type(types.SimpleNamespace(parameters=[]))
+    bv = _NotifyingBV(symbols=[fn.symbol for fn in imports], code_refs={stub.start: refs},
+                      disassembly={ref.address: "bl 0x40f1a0" for ref in refs})
+    bv.functions = Counted([impl, *imports, *callers])
+    # Like get_function_at, BN's containment query is indexed. The default
+    # double would charge one unrelated full view walk to every call row.
+    containing = {ref.address: [ref.function] for ref in refs}
+    bv.get_functions_containing = lambda address: containing.get(address, [])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    instance.ctx._find_function(bv, "draw")  # warm the view index
+    bv.functions.count_reads = 0
+    result = instance._callsites(None, hex(impl.start), within_identifiers=[])
+    assert len(result["items"]) == len(callers)
+    assert all("arity" not in row for row in result["items"])
+    assert bv.functions.count_reads == 1
+    assert bv.functions.enumerations == 1
+
+
 def test_callsites_full_path_sees_through_stub_and_no_cross_stub_fp(monkeypatch):
     # End-to-end through _callsites: the wiring (_same_name_stub_functions ->
     # stub_addrs) must find a stub-routed call AND must not match a call that
