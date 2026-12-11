@@ -204,8 +204,14 @@ Targets can be selected with:
 - the full `target_id`
 - the BinaryView basename
 - the full filename
-- the view id
 - `active` when you explicitly want the GUI-selected target
+
+`view_id` is process-local metadata, **not a selector**. A restart or a new
+session with the same instance name can reuse the number for another file.
+Run `bn target list` again after restarting. Bare positive decimal numbers
+like `2` are refused even for a file named `2`; use its listed selector
+(for example `samples/2`) or full `target_id`. Replace an old numeric pin
+with `bn target use <selector>` or remove it with `bn target clear`.
 
 In normal use, prefer the `selector` field. For a single open database, this is usually just the `.bndb` basename:
 

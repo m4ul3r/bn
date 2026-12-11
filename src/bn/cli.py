@@ -67,7 +67,9 @@ from .transport import (  # noqa: F401
     validate_instance_id,
     wait_for_teardown,
 )
-from .target_hint import instance_option, respell_for_option, target_option
+from .target_hint import (
+    VIEW_ID_NOTE, instance_option, is_bare_view_id, respell_for_option, target_option,
+)
 from .version import VERSION, build_id_for_file, build_id_for_package  # noqa: F401
 
 
@@ -525,7 +527,8 @@ def _target_option(
 ) -> None:
     kwargs: dict[str, Any] = {
         "help": (
-            "Target selector from `bn target list` (`selector`, `target_id`, basename, filename, or view id); "
+            "Target selector from `bn target list` (`selector`, full `target_id`, basename or filename; "
+            "bare view numbers are not selectors); "
             "omit only when exactly one target is open, or use `active` to follow the GUI-selected target explicitly "
             "(destructive `close` does not honor `active` -- it needs a concrete selector, a path, or --all) "
             "(env: BN_TARGET)"
@@ -841,6 +844,7 @@ def _build_from_commands(root: BnArgumentParser) -> None:
         cmd.set_defaults(
             handler=spec["handler"],
             _command_path=path,
+            _accepts_target=spec["target"],
             _default_format=spec["fmt"],
             _slice_flags=tuple(
                 (option, action.dest)
@@ -1532,8 +1536,8 @@ def _implicit_target(args: argparse.Namespace, *, strict: bool = False) -> str:
     Returns the stable ``target_id`` from the peek row -- never the volatile
     ``active`` literal, which the bridge re-resolves at act time: for a write
     op a concurrent close/load between peek and act would land the operation
-    on a DIFFERENT binary (#690 R3). View ids are never reused, so a stale
-    pinned id fails as a safe unknown-selector error instead.
+    on a DIFFERENT binary (#690 R3). View ids are never reused within a
+    bridge process, so a stale pinned id fails as an unknown selector.
 
     Close needs a strict peek: once pinned, the request bypasses the
     bridge's own sole-target check, so a partial GUI listing is unsafe.
@@ -1595,6 +1599,16 @@ def _resolve_target(
         if not ambient_empty:
             raise BridgeError(_empty_target_message(args))
         target = None
+    if target is not None and is_bare_view_id(target):
+        # Don't send an old pin to a still-running legacy bridge (#1115).
+        # Ambient defaults don't apply to targetless commands such as load.
+        message = f"Unknown target selector: {target}. {VIEW_ID_NOTE}"
+        if getattr(args, "_sticky_target", False):
+            if not require_target and not getattr(args, "_accepts_target", False):
+                return None
+            message += (" Update or unset BN_TARGET." if "BN_TARGET" in os.environ
+                        else " Clear the old pin with `bn target clear`.")
+        raise BridgeError(message)
     if require_target and target is None:
         if allow_implicit_target:
             return _implicit_target(args)

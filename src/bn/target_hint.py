@@ -25,13 +25,27 @@ from typing import Any, Callable
 
 SELECT_HINT_LINE = "Pass -t <selector> (--target) to choose one."
 OPEN_TARGETS_HEADING = "Open targets:"
-STABLE_ID_NOTE = "note: view_id / target_id are stable across `bn save`"
+STABLE_ID_NOTE = "note: view_id / target_id are stable across `bn save`; only target_id is a selector"
+VIEW_ID_NOTE = (
+    "view_id is process-local and can be reused after restart. "
+    "Use the selector or full target_id from `bn target list`, not a bare view number."
+)
 # #996 review: the tail of a destructive close's refusal when its selector named
 # the target only through a `.bndb`-stripped alias. The bridge ends the message
 # with this lead plus the shell-quoted LISTED selector (which resolves to
 # exactly that target); the CLI replaces the tail with the spelling of the
 # command that was run (`bn close -t X` / `bn target close X`).
 LISTED_SELECTOR_LEAD = "close it by its listed selector instead: "
+
+
+def is_bare_view_id(selector: object) -> bool:
+    """Reserve every spelling a legacy view_id could have had (#1115).
+
+    A stale pin must not fall through to a file named `2` or `2.bndb` either.
+    A path such as `dir/2`, or a name like `002`, is unambiguous here.
+    """
+    value = str(selector).strip()
+    return value.isascii() and value.isdecimal() and not value.startswith("0")
 
 
 def _escape_controls(text: str) -> str:

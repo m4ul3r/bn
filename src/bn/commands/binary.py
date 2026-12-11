@@ -240,9 +240,9 @@ def _close(args: argparse.Namespace) -> int:
     # the list_targets peek instead of sending the volatile literal `active`,
     # which the bridge would re-resolve at close time -- a concurrent close/load
     # between peek and close would land the destructive close on a DIFFERENT
-    # binary. View ids are never reused, so any interleaving turns the pinned
-    # id into a safe unknown-selector error. Round 3: the pinning lives in the
-    # shared cli._implicit_target (every implicit resolution pins now, #690 R3)
+    # binary. View ids are never reused within a bridge process, so any
+    # interleaving turns the pinned id into a safe unknown-selector error.
+    # Round 3: pinning lives in cli._implicit_target (every implicit resolution pins, #690 R3)
     # and only the EXACT "active" literal is intercepted -- a padded ' active '
     # was a safe unknown-selector error before round 2 and must stay one, not
     # become a destructive sole-target close.

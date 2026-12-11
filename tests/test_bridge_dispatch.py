@@ -3791,6 +3791,50 @@ def test_a_views_full_filename_outranks_only_a_stripped_alias_1077(monkeypatch):
         bridge._headless_views.clear()
 
 
+def test_restart_reusing_a_view_id_cannot_select_or_close_a_different_binary(monkeypatch, tmp_path):
+    bridge = _load_bridge(monkeypatch)
+    first = _ClosableBV("/work/main", session_id="11")
+    old = _ClosableBV("/work/worker", session_id="22")
+    _register_views(bridge, first, old)
+    stale = bridge.TargetManager().refresh()[1]["view_id"]
+
+    # Fresh bridge, same counter, but a different set of open files.
+    restarted = bridge.BinaryNinjaBridge()
+    _hermetic_registry(restarted, tmp_path)
+    replacement = _ClosableBV("/work/helper", session_id="33")
+    _register_views(bridge, first, replacement)
+    try:
+        current = restarted.targets.refresh()[1]
+        assert current["view_id"] == stale
+        for op in ("target_info", "close_binary"):
+            response = restarted.dispatch({"op": op, "params": {}, "target": stale})
+            assert response["ok"] is False
+            assert "Unknown target selector" in response["error"]
+            assert "view_id is process-local" in response["error"]
+            assert "-t helper" in response["error"]
+        assert not replacement.closed
+        assert restarted.targets.resolve(current["target_id"]) is replacement
+    finally:
+        bridge._headless_views.clear()
+
+
+@pytest.mark.parametrize("suffix", ["", ".bndb", ".0123456789abcdef.bndb"])
+def test_legacy_view_id_does_not_fall_through_to_a_filename(monkeypatch, suffix):
+    bridge = _load_bridge(monkeypatch)
+    named = _FakeFileBV(f"/samples/23{suffix}", session_id="11")
+    padded = _FakeFileBV("/samples/023", session_id="22")
+    _register_views(bridge, named, padded)
+    manager = bridge.TargetManager()
+    try:
+        row = manager.refresh()[0]
+        with pytest.raises(RuntimeError, match="Unknown target selector"):
+            manager.resolve(" 23 ")
+        assert manager.resolve(row["selector"]) is named
+        assert manager.resolve("023") is padded
+    finally:
+        bridge._headless_views.clear()
+
+
 def test_opening_a_view_never_moves_an_advertised_selector_onto_it_996(monkeypatch):
     # #996 review (blocker): `target list` advertised `2` for the file `/public/2`;
     # a second view then opened and got view id 2. The ranked resolver let the
@@ -3801,18 +3845,14 @@ def test_opening_a_view_never_moves_an_advertised_selector_onto_it_996(monkeypat
     _register_views(bridge, named_two)
     manager = bridge.TargetManager()
     [row] = manager.refresh()
-    assert row["selector"] == "2"
+    assert row["selector"] == "public/2"
     fetch = _FakeFileBV("/public/fetch", session_id="2")
     _register_views(bridge, named_two, fetch)
     rows = {r["filename"]: r for r in manager.refresh()}
     assert rows["/public/fetch"]["view_id"] == "2"
-    try:
-        resolved = manager.resolve("2")
-    except RuntimeError as exc:
-        assert "mbiguous" in str(exc)
-    else:
-        assert resolved is named_two, (
-            "previously advertised selector silently resolves to a different view")
+    assert manager.resolve(row["selector"]) is named_two
+    with pytest.raises(RuntimeError, match="Unknown target selector"):
+        manager.resolve("2")
     for r in rows.values():                 # every listed selector still resolves
         assert manager.resolve(r["selector"]) is (
             named_two if r["filename"] == "/public/2" else fetch)

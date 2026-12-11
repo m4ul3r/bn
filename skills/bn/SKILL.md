@@ -16,6 +16,8 @@ bn -i work target info                       # the `target info` command: archit
 
 Pass `-i <id>` on every later command. One open binary needs no `-t`; with several, pass the `-t <selector>` that `session start` printed. For a long load: `session start --detach`, then `bn -i work session status <job> --wait`.
 
+After a restart, get fresh selectors from `bn -i work target list`. The process-local `view_id` is not a selector.
+
 ## Find code in a stripped binary
 
 - `bn strings <text>` (or `--regex '<re>'`). `--with-xrefs` adds the functions that use each string. Likely-noise strings (code bytes, symbol names) are hidden unless you pass `--include-noise`.
