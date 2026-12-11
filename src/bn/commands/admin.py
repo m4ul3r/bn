@@ -48,7 +48,7 @@ from ..formatters import (
 )
 from ..mutation_statuses import project_auto_link_failed
 from ..paths import project_root
-from ..target_hint import instance_option, pending_load_hint, target_option
+from ..target_hint import instance_option, target_option
 from ..transport import BridgeError, BridgeUnreachableError, _resolve_timeout, unwrap_result
 
 # An ACK starts teardown, not process exit: BN still releases views and native
@@ -2513,11 +2513,11 @@ def _target_list(args: argparse.Namespace) -> int:
     # Wrap the bare list in the {kind, items} envelope the rest of the CLI's
     # collection reads use, so an agent doesn't special-case target list (#358).
     envelope: Any = {"kind": "targets", "items": result if isinstance(result, list) else []}
-    if response.get("pending_loads"):
-        envelope["pending_loads"] = response["pending_loads"]
     # #996: name the bridge that answered -- a lone instance is used from any cwd.
     if isinstance(response, dict) and isinstance(response.get("instance"), str):
         envelope["instance"] = response["instance"]
+    if response.get("pending_loads"):
+        envelope["pending_loads"] = response["pending_loads"]
     cli._emit_result(args, envelope, text_renderer=_render_target_list_text, stem="targets",
                      instance=cli._answering_instance(response, getattr(args, "instance", None)))
     return 0
@@ -2555,6 +2555,8 @@ def _target_use(args: argparse.Namespace) -> int:
         isinstance(item, dict) and _target_matches(item, args.selector) for item in targets
     )
     if not matched:
+        from ..target_hint import pending_load_hint
+
         open_sel = ", ".join(
             str(item.get("selector")) for item in targets if isinstance(item, dict)
         ) or "<none open>"

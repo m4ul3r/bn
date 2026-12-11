@@ -106,15 +106,17 @@ def test_target_flag_root_does_not_clobber_subparser_value():
 
 @pytest.mark.parametrize("argv", [
     ["target", "list"], ["target", "info"], ["-t", "app", "target", "info"],
-    ["refresh"], ["project", "info"], ["close", "--all"],
+    ["refresh"], ["project", "info"], ["project", "load", "app"], ["close", "--all"],
+    ["py", "exec", "result = bv is None"],
 ])
 def test_commands_needing_an_existing_bridge_never_spawn_one(argv, tmp_session, monkeypatch, capsys):
     import bn.transport as transport
 
-    monkeypatch.setattr(transport, "_auto_spawn_locked", lambda **kw: pytest.fail("empty bridge"))
+    monkeypatch.setattr(transport, "_auto_spawn_locked", lambda *a, **kw: pytest.fail("empty bridge"))
     assert bn.cli.main(argv) == 2
     err = capsys.readouterr().err
-    assert "No running Binary Ninja bridge" in err and "bn session start" in err
+    remedy = "bn project open" if argv[0] == "project" else "bn session start"
+    assert "No running Binary Ninja bridge" in err and remedy in err
 
 
 def test_session_status_still_requires_a_named_instance(tmp_session, capsys):
@@ -128,7 +130,7 @@ def test_load_still_starts_an_unnamed_bridge(tmp_session, monkeypatch, capsys):
     binary = tmp_session / "app"
     binary.write_bytes(b"sample")
     instance = _fake_bridge_instance()
-    monkeypatch.setattr(transport, "_auto_spawn_locked", lambda **kw: instance)
+    monkeypatch.setattr(transport, "_auto_spawn_locked", lambda *a, **kw: instance)
     monkeypatch.setattr(transport, "_send_request_to_instance", lambda inst, op, **kw: {
         "ok": True, "result": {"loaded": True, "path": kw["params"]["path"]},
     })

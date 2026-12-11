@@ -1548,10 +1548,7 @@ def choose_instance(
         return _auto_spawn_locked(
             timeout=_spawn_timeout_within(deadline, "auto-starting a bridge")
         )
-    raise BridgeError(
-        "No running Binary Ninja bridge instances found. Open a binary in Binary Ninja "
-        "or start a headless session with `bn session start /path/to/binary`."
-    )
+    raise BridgeError("No running Binary Ninja bridge instances found")
 
 
 
@@ -2428,9 +2425,10 @@ def send_request(
     deadline = time.monotonic() + timeout if timeout is not None else None
     instance = choose_instance(
         instance_id,
-        # Only callers that create bridge state (load, project open/init)
-        # opt in to spawning. An implicit read cannot use an empty bridge.
-        auto_start=spawn_missing_named,
+        # Load and project open/init opt into creating a bridge. Untargeted
+        # Python also works on an empty bridge, but must not create a missing
+        # named instance: a typo could run the script in the wrong process.
+        auto_start=spawn_missing_named or op == "py_exec_untargeted",
         spawn_missing_named=spawn_missing_named,
         timeout=timeout,
     )

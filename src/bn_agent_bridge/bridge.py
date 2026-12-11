@@ -63,7 +63,7 @@ from .seam import BridgeContext
 from .socket_evidence import bound_socket_listing_available, path_has_bound_socket
 from .target_hint import (
     LISTED_SELECTOR_LEAD, format_multi_target_hint, instance_option, open_target_lines,
-    pending_load_hint, target_option, target_row,
+    target_option, target_row,
 )
 from .version import VERSION, build_id_for_file, build_id_for_package
 
@@ -2754,6 +2754,8 @@ class BinaryNinjaBridge:
             observed = getattr(exc, "observed", None) if isinstance(exc, OperationFailure) else None
             error = _serialize_error(exc)
             if isinstance(exc, _TargetUnavailable):
+                from .target_hint import pending_load_hint
+
                 error += pending_load_hint(self._pending_loads())
             return _json_response(
                 ok=False,

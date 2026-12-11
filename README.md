@@ -109,7 +109,7 @@ bn session stop <instance>
 
 `bn session start` spawns a `bn-agent` process, registers it under `~/.cache/bn/instances/<id>.{json,sock}`, and associates the canonical project root in that private registry. No routing files are written to the checkout. Use `bn session list` to see what's running and `bn session stop <id>` to shut one down. You can also start a bridge directly with `python -m bn_agent_bridge /path/to/binary.bndb` if you want to manage the process yourself.
 
-Without a running bridge, `bn target list` and other commands that need one return an error instead of starting an empty process. `bn load`, `bn project open` and `bn project init` can start a bridge when needed.
+Without a running bridge, `bn target list` and other commands that need one return an error instead of starting an empty process. `bn load`, `bn project open`, `bn project init` and `bn py exec --no-target` can start a bridge when needed. `bn project load` requires an already open project.
 
 `bn session start --detach` queues loads. `bn target list` shows pending jobs separately from open views (`pending_loads` alongside `items` in JSON). Use the printed `bn -i <id> session status <job> --wait` to wait for a job before selecting its target.
 
