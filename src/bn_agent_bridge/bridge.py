@@ -3580,6 +3580,11 @@ class BinaryNinjaBridge:
                 bv.update_analysis_and_wait()
                 _quick_loaded_views.discard(bv)
 
+            # Project storage uses suffixless blobs. Capture what BN opened
+            # before publication or automatic linking can change the view.
+            opened_known, opened_record = _opened_annotation_record(
+                bv, Path(pf.path_on_disk) if has_database else None)
+
             with self._write_operation_lock():
                 if manager.current is not state:
                     raise RuntimeError("Project changed while loading; retry against the open project")
@@ -3588,6 +3593,8 @@ class BinaryNinjaBridge:
                     published = True  # latched: view now owned by _headless_views
                 if source is not None:
                     _opened_project_sources[view_session_key(bv)] = source
+                if opened_known:
+                    _opened_annotations[view_session_key(bv)] = opened_record
                 # Register before dirty tracking, but publish no response/registry
                 # snapshot until linking has completed under the writer gate.
                 self.targets.refresh()
