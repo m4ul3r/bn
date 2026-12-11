@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from functools import cached_property
 from typing import Any
 
 try:
@@ -715,12 +716,14 @@ def _call_arity_warning(bv, func, findings: list[dict[str, Any]] | None = None,
         findings = _call_arity_findings(bv, func)
     if not findings:
         return None
-    groups: dict[tuple[int | None, int, int, str], dict[str, Any]] = {}
+    groups: dict[tuple[str, int, int, str], dict[str, Any]] = {}
     for row in findings:
         # One entry per callee and shape, so ten identical calls cannot push a
         # rarer finding past the listing cap (#985 review).
         shape = row.get("shape", "shortfall")
-        group = groups.setdefault((row["target"], row["rendered"], row["expected"], shape), {
+        # Direct labels include the address; indirect imports have a name
+        # but no entry address. Don't group distinct imports under None.
+        group = groups.setdefault((row["label"], row["rendered"], row["expected"], shape), {
             "label": row["label"], "addresses": [], "evidence": {},
         })
         group["addresses"].append(row["address"])
@@ -730,7 +733,7 @@ def _call_arity_warning(bv, func, findings: list[dict[str, Any]] | None = None,
         group["evidence"][row["evidence"]] = group["evidence"].get(row["evidence"], 0) + 1
     described = []
     short = []
-    for (_target, rendered, expected, shape), group in groups.items():
+    for (_label, rendered, expected, shape), group in groups.items():
         addrs = group["addresses"]
         where = ", ".join(hex(a) for a in addrs[:3]) + (
             f" and {len(addrs) - 3} more" if len(addrs) > 3 else "")
@@ -993,14 +996,38 @@ _FRAGMENT_DEPTH = 32
 _DEFAULT_NAME_RE = re.compile(r"^sub_[0-9a-fA-F]+$")
 
 
-def _direct_call_refs(bv, start: int) -> tuple[list, list]:
-    """(every code reference to *start*, the ones that are real calls)."""
-    refs = list(bv.get_code_refs(start) or [])
-    return refs, [r for r in refs
-                  if _llil_op_at(r.function, int(r.address)) in _DIRECT_CALL_OPS]
+class _EntryRefs:
+    """Share one lazy classification between EH and split-body checks."""
+
+    def __init__(self, bv, start: int) -> None:
+        self.bv = bv
+        self.start = start
+
+    @cached_property
+    def data(self) -> list[int]:
+        return list(self.bv.get_data_refs(self.start) or [])
+
+    @cached_property
+    def code(self) -> list[tuple[Any, str]]:
+        return [(r.function, _llil_op_at(r.function, int(r.address)))
+                for r in self.bv.get_code_refs(self.start) or ()]
+
+    def split_entry(self) -> tuple[bool, str | None]:
+        """Direct calls and address takes outrank a tail-jumping parent."""
+        if self.data:
+            return True, None
+        parent = None
+        for owner, op in self.code:
+            if op in _DIRECT_CALL_OPS:
+                return True, None
+            if (op == "LLIL_TAILCALL" and parent is None and owner is not None
+                    and int(owner.start) != self.start):
+                parent = il_format._display_name(owner) or hex(int(owner.start))
+        return False, parent
 
 
-def _is_eh_fragment(bv, func, memo: dict[int, bool] | None = None, _depth: int = 0) -> bool:
+def _is_eh_fragment(bv, func, memo: dict[int, bool] | None = None, _depth: int = 0,
+                    *, entry: _EntryRefs | None = None) -> bool:
     """True when *func* is exception-cleanup or cold-path code BN carved out
     of a parent function: a landing pad, a `.cold` part, or a chain of them.
 
@@ -1041,39 +1068,25 @@ def _is_eh_fragment(bv, func, memo: dict[int, bool] | None = None, _depth: int =
         elif any("_Unwind_Exception" in str(getattr(p, "type", "")) for p in params):
             verdict = True
         else:
-            data = list(bv.get_data_refs(start) or [])
-            if data:
+            if entry is None:
+                entry = _EntryRefs(bv, start)
+            if entry.data:
                 # A callback or vtable slot is not landing-pad evidence.
                 verdict = all(
                     any(section.name == ".gcc_except_table"
                         for section in bv.get_sections_at(address))
-                    for address in data)
+                    for address in entry.data)
             elif bool(getattr(func, "can_return", True)) or _depth >= _FRAGMENT_DEPTH:
                 verdict = False
             else:
-                refs, callers = _direct_call_refs(bv, start)
-                verdict = bool(callers) and len(refs) == len(callers) and all(
-                    r.function is not None
-                    and _is_eh_fragment(bv, r.function, memo, _depth + 1)
-                    for r in callers)
+                verdict = bool(entry.code) and all(
+                    op in _DIRECT_CALL_OPS and owner is not None
+                    and _is_eh_fragment(bv, owner, memo, _depth + 1)
+                    for owner, op in entry.code)
     except Exception:  # noqa: BLE001 - unknown: treat as an ordinary function
         verdict = False
     memo[start] = verdict
     return verdict
-
-
-def _split_entry(bv, start: int) -> tuple[bool, str | None]:
-    """Whether a direct call or address take makes this an ordinary entry,
-    and otherwise a tail-jumping parent, not the loop's own back edge."""
-    refs, callers = _direct_call_refs(bv, start)
-    if callers or list(bv.get_data_refs(start) or []):
-        return True, None
-    for ref in refs:
-        owner = ref.function
-        if (owner is not None and int(owner.start) != start
-                and _llil_op_at(owner, int(ref.address)) == "LLIL_TAILCALL"):
-            return False, il_format._display_name(owner) or hex(int(owner.start))
-    return False, None
 
 
 def _split_body_notes(bv, func) -> list[dict[str, Any]]:
@@ -1092,10 +1105,10 @@ def _split_body_notes(bv, func) -> list[dict[str, Any]]:
     So do they on any piece entered only by jumps or fall-through: the
     `proto set` advice is only for a function something actually calls."""
     notes: list[dict[str, Any]] = []
-    memo: dict[int, bool] = {}
     try:
         params = _callee_saved_parameters(bv, func)
-        if params and _is_eh_fragment(bv, func, memo):
+        entry = _EntryRefs(bv, int(func.start)) if params else None
+        if entry and _is_eh_fragment(bv, func, entry=entry):
             return [_warning_row(
                 "fragment",
                 f"EH/cold fragment: its register parameters ({', '.join(params)}) are "
@@ -1106,7 +1119,7 @@ def _split_body_notes(bv, func) -> list[dict[str, Any]]:
                 "registers, not arguments and not a split to repair. Read it together with "
                 f"the code that jumps here (`bn xrefs {hex(int(func.start))}`).",
             )]
-        called, parent = _split_entry(bv, int(func.start)) if params else (False, None)
+        called, parent = entry.split_entry() if entry else (False, None)
         successor = _fallthrough_successor(bv, func)
         predecessor = _fallthrough_predecessor(bv, func)
     except Exception:  # noqa: BLE001 - a read-only nudge never sinks the read
@@ -3125,24 +3138,10 @@ def _pvs_targets(ctx, bv, pvs, dest=None) -> list[dict[str, Any]]:
         return []
     type_name = getattr(getattr(pvs, "type", None), "name", "") or ""
     addrs: list[int] = []
-    if type_name in {"ImportedAddressValue", "ExternalPointerValue"}:
-        # BN's PossibleValueSet can omit .value for both states. A load's
-        # constant source is the import slot, NOT a function entry. Never
-        # infer an import from the spelling of the expression or a local.
-        op = il_format._il_op_name(dest)
-        source = dest.src if op in ("MLIL_LOAD", "MLIL_LOAD_SSA") else dest
-        slot = (source.constant if il_format._il_op_name(source) in
-                ("MLIL_CONST", "MLIL_CONST_PTR", "MLIL_IMPORT") else None)
-        value = getattr(pvs, "value", None)
-        for addr in (slot, value):
-            if addr is None:
-                continue
-            sym = bv.get_symbol_at(int(addr))
-            kind = getattr(getattr(sym, "type", None), "name", "")
-            if kind in ("ExternalSymbol", "ImportAddressSymbol", "ImportedFunctionSymbol",
-                        "ImportedDataSymbol") and getattr(sym, "name", None):
-                return [{"address": hex(int(addr)), "kind": "import", **_callgraph_names(None, sym)}]
-        return []
+    imported = il_format._indirect_import(bv, dest, pvs)
+    if imported is not None:
+        addr, sym = imported
+        return [{"address": hex(addr), "kind": "import", **_callgraph_names(None, sym)}]
     if type_name in {"ConstantValue", "ConstantPointerValue"}:
         value = getattr(pvs, "value", None)
         if value is not None:

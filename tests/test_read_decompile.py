@@ -5104,10 +5104,13 @@ def test_eh_fragment_gets_one_note_and_no_proto_set_advice_966(tail_refs, tail_r
 def test_tail_jump_into_noreturn_loop_does_not_imply_exception_handling():
     parent = _ref("LLIL_TAILCALL", 0x400300)
     parent.function.name = "run_worker"
+    lookups = []
+    parent.function.get_llil_at = lambda a: lookups.append(a) or _op("LLIL_TAILCALL")
     bv, _, loop = _split_view(tail_mnemonics=["b"], tail_returns=False,
                               tail_refs=[_ref("LLIL_GOTO", 0x4000f8), parent])
     [note] = read_decompile._split_body_notes(bv, loop)
     assert note["code"] == "split"
+    assert lookups == [parent.address]
     assert "tail jump from run_worker" in note["summary"]
     assert "arg1 @ x19" in note["summary"]
     assert "EH/cold" not in note["detail"] and "proto set" not in note["detail"]
@@ -5589,11 +5592,11 @@ def test_literal_format_ignores_fixed_parameters_and_variadic_tags(monkeypatch):
     params[1] = _op("MLIL_CONST_PTR", string=("%d", 0))
     assert call_arity._call_arity_findings(bv, func) == []
     params[1] = _op("MLIL_CONST_PTR", string=("%d %d", 0))
-    [row] = call_arity._call_arity_findings(bv, func)
-    assert row["format"]["index"] == 1 and row["format"]["expected"] == 2
+    # Even the last fixed argument of a variadic function may be data.
+    assert call_arity._call_arity_findings(bv, func) == []
 
 
-@pytest.mark.parametrize("name,leading,shown", [("trace_event", 3, 0), ("printf", 0, 3)])
+@pytest.mark.parametrize("name,leading,shown", [("__sprintf_chk", 3, 0), ("printf", 0, 3)])
 def test_literal_format_marks_the_call_once_even_if_bn_guessed_its_args(
         monkeypatch, name, leading, shown):
     bv, func = _arity_case(monkeypatch, [], rendered=leading + 1 + shown, raw_name=name)
@@ -5617,18 +5620,46 @@ def test_literal_format_marks_the_call_once_even_if_bn_guessed_its_args(
     assert reported["expected"] == leading + 3
 
 
-def test_literal_format_uses_the_rendered_operands_and_accounts_for_stars(monkeypatch):
-    bv, func = _arity_case(monkeypatch, [], rendered=1, raw_name="trace_event")
+def _indirect_arity_case(monkeypatch, name, rendered, state):
+    bv, func = _arity_case(monkeypatch, [], rendered=rendered, raw_name=name,
+                           kind="ImportAddressSymbol")
     call = func.llil[-1]
     call.dest = _reg("x8")
+    bv.get_symbol_at(0x400e00).name = name
+    call.mlil.dest = _op("MLIL_LOAD", src=_op("MLIL_CONST_PTR", constant=0x400e00))
+    call.mlil.dest.possible_values = types.SimpleNamespace(type=types.SimpleNamespace(name=state))
+    return bv, func, call
+
+
+def test_literal_format_uses_the_rendered_operands_and_accounts_for_stars(monkeypatch):
+    bv, func, call = _indirect_arity_case(monkeypatch, "printf", 1, "ExternalPointerValue")
     param = _op("HLIL_CONST_PTR", string=("%*.*s", 0))
     call.mlil.hlil = _op("HLIL_CALL", address=call.address, params=[param, object()])
     warning = read_decompile._call_arity_warning(bv, func)
     [reported] = warning["calls"]
     assert reported["callee_address"] is None
     assert reported["format"]["expected"] == 3
+    assert reported["callee"] == "printf"
     assert "bn disasm 0x401000" in warning["detail"]
+    # The same text on a local is not import evidence.
+    symbol = bv.get_symbol_at(0x400e00)
+    symbol.type.name = "DataSymbol"
+    assert read_decompile._call_arity_warning(bv, func) is None
+    symbol.type.name = "ImportAddressSymbol"
     call.mlil.hlil.params.extend([object(), object()])
+    assert read_decompile._call_arity_warning(bv, func) is None
+
+
+@pytest.mark.parametrize("name,literal,shown", [
+    ("__isoc99_scanf", "%*d%d", 1),
+    ("puts", "Price %d today", 0),
+    ("custom", "Price %d today", 0),
+])
+def test_indirect_calls_need_printf_family_evidence(monkeypatch, name, literal, shown):
+    bv, func, call = _indirect_arity_case(monkeypatch, name, shown + 1, "ImportedAddressValue")
+    call.mlil.params[0] = _op("MLIL_CONST_PTR", string=(literal, 0))
+    assert read_decompile._call_arity_warning(bv, func) is None
+    call.mlil.dest = _op("MLIL_VAR", constant=0x400e00)
     assert read_decompile._call_arity_warning(bv, func) is None
 
 

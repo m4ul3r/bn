@@ -29,8 +29,8 @@ Pass `-i <id>` on every later command. One open binary needs no `-t`; with sever
 - `bn disasm <fn>` lists the whole function; `bn disasm <address> --count 20` lists 20 instructions from an address inside it.
 - Decompiled types, buffer sizes and signedness can be wrong. Before a bounds, width or branch claim, check the instructions with `disasm`.
 - `bn function info <fn>`, `bn read <address> 64` (64 bytes as hex), `bn il <fn> --view mlil`.
-- `strings --min-length` can't lower BN's discovery floor (`analysis.limits.minStringLength`, often 4). For shorter strings: `bn read <addr> 4 --encoding escaped`.
-- BN may prefix digit-leading ELF names with `_`, even in `exports` and symbol `raw_name`.
+- Below `strings`' floor (`analysis.limits.minStringLength`), use `bn read <addr> 4 --encoding escaped`.
+- BN may prefix digit-leading ELF names with `_` in `exports`/`raw_name`.
 - Lists print 100 rows by default and say on stderr when more exist: use `--limit N` / `--offset N`, or `--out FILE` for all of it.
 - JSON lists are `{"kind", "items": [...], "total", "has_more"}`; `row_fields` names each row's keys. Examples: `strings` rows carry `address` and `value`; `function list` rows `address`, `name`, `size`; `callsites` rows `call_addr` and `containing_function.{name,address}`; `function info` nests the name and address under `function`.
 

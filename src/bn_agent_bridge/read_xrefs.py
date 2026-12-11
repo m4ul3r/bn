@@ -260,8 +260,10 @@ def _adrp_pagebase_is_spurious(adrp_il, following_ils, page_base: int, *, block=
             # write also replaces its full X register on AArch64.
             if write and _reg_name(nxt.dest) in (dest, low):
                 break
-            if "CALL" in op and dest in ("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"):
-                return False  # implicit argument or clobber, not a known offset
+            # AAPCS64 passes arguments in x0-x7 and the indirect result
+            # location in x8. None needs to appear in LLIL_CALL's operands.
+            if "CALL" in op and dest in ("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8"):
+                return False
             if op == "LLIL_RET":
                 # RET names the link register, not the values returned to
                 # the caller. Keep either AAPCS64 result register, even if

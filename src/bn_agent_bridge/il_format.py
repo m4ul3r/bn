@@ -180,6 +180,28 @@ def _llil_constant_value(expr) -> int | None:
         return None
 
 
+def _indirect_import(bv, dest, pvs) -> tuple[int, Any] | None:
+    """A symbol-backed MLIL import, not a function entry or a local's spelling."""
+    op = _il_op_name(dest)
+    state = getattr(getattr(pvs, "type", None), "name", "")
+    if op != "MLIL_IMPORT" and state not in ("ImportedAddressValue", "ExternalPointerValue"):
+        return None
+    # PossibleValueSet can omit .value for both states. A constant load
+    # source still identifies the import slot, including with -fno-plt.
+    source = dest.src if op in ("MLIL_LOAD", "MLIL_LOAD_SSA") else dest
+    slot = (source.constant if _il_op_name(source) in
+            ("MLIL_CONST", "MLIL_CONST_PTR", "MLIL_IMPORT") else None)
+    for addr in (slot, getattr(pvs, "value", None)):
+        if addr is None:
+            continue
+        sym = bv.get_symbol_at(int(addr))
+        kind = getattr(getattr(sym, "type", None), "name", "")
+        if kind in ("ExternalSymbol", "ImportAddressSymbol", "ImportedFunctionSymbol",
+                    "ImportedDataSymbol") and getattr(sym, "name", None):
+            return int(addr), sym
+    return None
+
+
 def _coerce_il_list(value: Any) -> list[Any]:
     if value is None:
         return []

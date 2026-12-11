@@ -289,22 +289,26 @@ def _call_arity_findings(bv, func) -> list[dict[str, Any]]:
             if params is None:
                 continue
             rendered = len(params)
-            symbol = bv.get_symbol_at(target) if target is not None else None
-            callee = bv.get_function_at(target) if target is not None else None
-            kind = str(getattr(getattr(symbol, "type", None), "name", ""))
-            raw_name = str(getattr(symbol, "raw_name", "") or getattr(callee, "name", "") or "")
-            if _SIZED_DELETE_RE.match(raw_name):
-                continue
-            no_body = kind in _IMPORT_SYMBOL_KINDS or bool(getattr(callee, "is_thunk", False))
-            signature = _demangled_arity(bv, raw_name)
-            setup, writes = _argument_setup_count(bv.arch, window, arg_regs) if arg_regs else (0, {})
-            unprototyped = (signature is None and rendered > 0
-                            and _declares_no_parameters(func, callee, address))
-            mismatch = _format_mismatch(bv, params, raw_name, callee, signature)
+            if target is None:
+                if not rendered:
+                    continue
+                # A GOT slot identifies the import but isn't a function entry.
+                dest = getattr(mlil, "dest", None)
+                imported = il_format._indirect_import(bv, dest, getattr(dest, "possible_values", None))
+                if imported is None:
+                    continue
+                _, symbol = imported
+                callee = None
+            else:
+                symbol = bv.get_symbol_at(target)
+                callee = bv.get_function_at(target)
+            raw_name = str(getattr(symbol, "raw_name", "") or getattr(symbol, "name", "")
+                           or getattr(callee, "name", "") or "")
+            mismatch = _format_mismatch(bv, params, raw_name)
             if mismatch:
                 rows.append({
                     "address": address, "target": target,
-                    "label": _callee_label(symbol, callee, target) if target is not None else "indirect call",
+                    "label": _callee_label(symbol, callee, target) if target is not None else raw_name,
                     "rendered": rendered, "expected": mismatch["index"] + 1 + mismatch["expected"],
                     "shape": "format_mismatch", "format": mismatch,
                     "evidence": (_format_note(mismatch),), "missing": [],
@@ -312,6 +316,14 @@ def _call_arity_findings(bv, func) -> list[dict[str, Any]]:
                 continue
             if target is None:
                 continue
+            kind = str(getattr(getattr(symbol, "type", None), "name", ""))
+            if _SIZED_DELETE_RE.match(raw_name):
+                continue
+            no_body = kind in _IMPORT_SYMBOL_KINDS or bool(getattr(callee, "is_thunk", False))
+            signature = _demangled_arity(bv, raw_name)
+            setup, writes = _argument_setup_count(bv.arch, window, arg_regs) if arg_regs else (0, {})
+            unprototyped = (signature is None and rendered > 0
+                            and _declares_no_parameters(func, callee, address))
         except Exception:  # noqa: BLE001 - one odd call must not hide the rest
             continue
         setup_text = f"the call site writes {', '.join(writes)} just before it"
@@ -564,65 +576,44 @@ def _window_values(bv, func, window: list, select_ids: set[int]) -> dict[str, st
     return {reg: (value[0] if value is not None else None) for reg, value in values.items()}
 
 
-def _format_mismatch(bv, params: list, raw_name: str, callee,
-                     signature: tuple[int, int, bool] | None) -> dict[str, int] | None:
-    """Compare a printf-like literal with the arguments following it (#1109).
+def _format_mismatch(bv, params: list, raw_name: str) -> dict[str, int] | None:
+    """Compare only a known printf-family format with the operands after it.
 
-    A known format position excludes strings passed as *values*. For unknown
-    loggers take the first plausible format only. A scanf directive or a
-    va_list does not obey printf's one-argument-per-conversion rule.
+    Variadic alone doesn't establish a formatting convention. In particular,
+    scanf's `*` suppresses assignment rather than consuming a width argument.
     """
-    # A literal can be ordinary data. It must not displace the demangler's
-    # evidence for a fixed signature or a variadic call missing fixed args.
-    if not params or (signature and (not signature[2] or len(params) < signature[0])):
+    family = il_format._variadic_format_family(raw_name)
+    if family is None or family[1] or family[0] >= len(params):
         return None
-    name = il_format._normalize_libc_name(raw_name)
-    family = il_format._variadic_format_family(name)
-    if family and family[1]:
+    index = family[0]
+    param = params[index]
+    if il_format._il_op_name(param) not in ("MLIL_CONST_PTR", "HLIL_CONST_PTR"):
         return None
-    if name.startswith("v") and (
-            il_format._variadic_format_family(name[1:]) or name in {"vasprintf", "vasprintf_chk"}):
-        return None
-    position = family[0] if family else None
-    if family is None:
-        declared = getattr(getattr(callee, "type", None), "parameters", None)
-        if declared:
-            if not signature and not il_format._function_is_variadic(callee):
-                return None
-            # In a typed variadic logger the format immediately precedes
-            # the ellipsis. Neither an earlier tag nor a value is a format.
-            position = len(declared) - 1
-    for index, param in enumerate(params):
-        if position is not None and index != position:
-            continue
-        if il_format._il_op_name(param) not in ("MLIL_CONST_PTR", "HLIL_CONST_PTR"):
-            continue
-        try:
-            # BN's .string carries the annotation even for literals below
-            # the discovery floor. Older APIs only expose discovered strings.
-            annotation = getattr(param, "string", ())
-            if annotation is None:
-                continue
-            if annotation:
-                literal = annotation[0]
-            else:
-                address = int(param.constant)
-                ref = bv.get_string_at(address)
-                if ref is None or getattr(ref, "start", address) != address:
-                    continue
-                literal = ref.value
-            directives = il_format._probable_format_directives(literal)
-        except Exception:  # unreadable string metadata must not hide other arity evidence
-            continue
-        if not directives:
-            continue
-        expected = len(directives) + sum(token.count("*") for token in directives)
-        shown = len(params) - index - 1
-        if shown == expected:
+    try:
+        # BN's .string carries the annotation even for literals below
+        # the discovery floor. Older APIs only expose discovered strings.
+        annotation = getattr(param, "string", ())
+        if annotation is None:
             return None
-        return {"index": index, "conversions": len(directives), "expected": expected,
-                "rendered": shown}
-    return None
+        if annotation:
+            literal = annotation[0]
+        else:
+            address = int(param.constant)
+            ref = bv.get_string_at(address)
+            if ref is None or getattr(ref, "start", address) != address:
+                return None
+            literal = ref.value
+        directives = il_format._probable_format_directives(literal)
+    except Exception:  # unreadable string metadata must not hide other arity evidence
+        return None
+    if not directives:
+        return None
+    expected = len(directives) + sum(token.count("*") for token in directives)
+    shown = len(params) - index - 1
+    if shown == expected:
+        return None
+    return {"index": index, "conversions": len(directives), "expected": expected,
+            "rendered": shown}
 
 
 def _format_note(fmt: dict[str, int]) -> str:

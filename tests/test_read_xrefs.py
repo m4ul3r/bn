@@ -1860,6 +1860,19 @@ def _adrp_caller_fn(adrp_addr, add_addr, page_base, call_addr):
     return _Fn()
 
 
+@pytest.mark.parametrize("op", ["LLIL_CALL", "LLIL_TAILCALL"])
+def test_pagebase_in_indirect_result_register_is_live_at_successor_call(monkeypatch, op):
+    spurious = _load_bridge(monkeypatch).read_xrefs._adrp_pagebase_is_spurious
+    page = 0x438000
+    adrp = _adrp("x8", page)
+    offset = _LOp("LLIL_ADD", [_reg("x8"), _const(8)])
+    successor = [_set_reg("x2", _LOp("LLIL_LOAD", [offset]), 1), _LOp(op)]
+    root = types.SimpleNamespace(outgoing_edges=[types.SimpleNamespace(target=successor)])
+    assert not spurious(adrp, [], page, block=root)
+    successor.insert(1, _set_reg("w8", _const(0), 2))
+    assert spurious(adrp, [], page, block=root)
+
+
 @pytest.mark.parametrize("dest,returns", [("x0", []), ("x1", []), ("x9", ["x9"])])
 def test_pagebase_still_live_at_successor_return_is_genuine(monkeypatch, dest, returns):
     bridge = _load_bridge(monkeypatch)
