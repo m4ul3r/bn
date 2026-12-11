@@ -67,7 +67,7 @@ from .transport import (  # noqa: F401
     validate_instance_id,
     wait_for_teardown,
 )
-from .target_hint import instance_option, respell_for_option, target_option
+from .target_hint import instance_option, pending_load_hint, respell_for_option, target_option
 from .version import VERSION, build_id_for_file, build_id_for_package  # noqa: F401
 
 
@@ -2671,6 +2671,8 @@ def _fanout_call(
                 "malformed bridge reply to list_targets (no target list); the "
                 "bridge may be stale -- restart it or pass an explicit --target"
             )
+        if not titems and (pending := tresp.get("pending_loads")):
+            raise BridgeError("no targets open" + pending_load_hint(pending))
         return [t.get("target_id") or t.get("selector")
                 for t in titems if isinstance(t, dict)]
 

@@ -44,6 +44,21 @@ def _escape_controls(text: str) -> str:
     )
 
 
+def pending_load_hint(jobs: Any) -> str:
+    """Suffix shared by target listings and resolution refusals on both sides."""
+    if not isinstance(jobs, list):
+        return ""
+    lines = []
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        path = _escape_controls(str(job.get("path", "<unknown>")))
+        lines.append(f"Detached load {job.get('state')}: {path} [job {job.get('job_id')}]")
+        if job.get("status_command"):
+            lines.append(f"  wait: {job['status_command']} --wait")
+    return "\n" + "\n".join(lines) if lines else ""
+
+
 def target_option(selector: str) -> str:
     """The `-t` argument for *selector*, shell-quoted. A selector starting with
     `-` would be read as the next option after a bare `-t`, so it is attached:

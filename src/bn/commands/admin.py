@@ -48,7 +48,7 @@ from ..formatters import (
 )
 from ..mutation_statuses import project_auto_link_failed
 from ..paths import project_root
-from ..target_hint import instance_option, target_option
+from ..target_hint import instance_option, pending_load_hint, target_option
 from ..transport import BridgeError, BridgeUnreachableError, _resolve_timeout, unwrap_result
 
 # An ACK starts teardown, not process exit: BN still releases views and native
@@ -2487,12 +2487,12 @@ def _instance_clear(args: argparse.Namespace) -> int:
 
 
 @command("instance", "gc",
-         help="Reap dead instances' leftover logs/sockets from ~/.cache/bn", fmt="text")
+         help="Reap dead instances' cache files (use -i ID to limit cleanup to one instance)", fmt="text")
 def _instance_gc(args: argparse.Namespace) -> int:
     # CLI-side maintenance: purge cache litter left by crashed/long-gone bridges
     # (the lazy liveness sweep keeps .log breadcrumbs forever) without touching
     # any live instance or the shared spawn lock (#80).
-    result: Any = cli.gc_instances()
+    result: Any = cli.gc_instances(getattr(args, "instance", None))
     cli._emit_result(args, result, text_renderer=_render_instance_gc_text, stem="instance-gc")
     return 0
 
@@ -2513,6 +2513,8 @@ def _target_list(args: argparse.Namespace) -> int:
     # Wrap the bare list in the {kind, items} envelope the rest of the CLI's
     # collection reads use, so an agent doesn't special-case target list (#358).
     envelope: Any = {"kind": "targets", "items": result if isinstance(result, list) else []}
+    if response.get("pending_loads"):
+        envelope["pending_loads"] = response["pending_loads"]
     # #996: name the bridge that answered -- a lone instance is used from any cwd.
     if isinstance(response, dict) and isinstance(response.get("instance"), str):
         envelope["instance"] = response["instance"]
@@ -2559,6 +2561,7 @@ def _target_use(args: argparse.Namespace) -> int:
         raise BridgeError(
             f"Unknown target selector: {args.selector}. Open targets: {open_sel}. "
             f"Run `bn target list` to see them. The pin was left unchanged."
+            + pending_load_hint(response.get("pending_loads"))
         )
     cli.session_state.update(target=args.selector)
     result: Any = {"target": args.selector, "set": True}
