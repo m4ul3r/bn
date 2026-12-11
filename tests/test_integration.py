@@ -3004,6 +3004,24 @@ class TestDataRetypeRoundtrip:
             if inst:
                 _session_stop(inst)
 
+    def test_data_retype_requires_array_start(self, shared_bn):
+        """BN returns the containing array at an interior address (#1154)."""
+        shared_bn.load(DISPATCH_BINARY)
+        array = "uint32_t[4]"
+        typed = shared_bn.json("data", "retype", "g_out", array)["results"][0]
+        start = typed["address"]
+        interior = hex(int(start, 16) + 4)
+        for new_type in (array, "uint16_t"):
+            refused = shared_bn.run("data", "retype", interior, new_type, "--format", "json")
+            assert refused.returncode == 3, f"{refused.stdout}\n{refused.stderr}"
+            row = json.loads(refused.stdout)["results"][0]
+            assert row["status"] == "invalid_request", row
+            assert row["observed"] == {"address": start, "type": typed["expected_type"]}
+
+        again = shared_bn.json("data", "retype", start, array)["results"][0]
+        assert again["status"] == "noop", again
+        assert again["observed"]["address"] == start
+
     def test_preview_reverts_the_data_var_type(self, shared_bn):
         shared_bn.load(DISPATCH_BINARY)
         addr = self._writable_data_address(shared_bn.run)
