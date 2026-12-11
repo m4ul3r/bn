@@ -136,6 +136,20 @@ def test_render_local_list_header_escapes_function_name():
     assert out.splitlines()[0].startswith("fn\\nname @ 0x1000"), out
 
 
+@pytest.mark.parametrize("key", ["total", "offset"])
+@pytest.mark.parametrize("frame", [False, True])
+def test_empty_local_page_does_not_state_an_unreadable_count(key, frame):
+    from bn.formatters import _render_local_frame_text, _render_local_list_text
+
+    render = _render_local_frame_text if frame else _render_local_list_text
+    page = {"items": [], "total": 3, "offset": 3, "returned": 0, "has_more": False}
+    zero, seven, malformed = [render({**page, key: probe}) for probe in (0, 7, "many")]
+    assert zero != seven
+    body, separator, disclosure = malformed.partition("\n! malformed")
+    assert separator and key in disclosure
+    assert body not in (zero, seven)
+
+
 def test_format_local_entry_escapes_type_cell():
     """#771 round 2: the local entry's neighbouring `type` cell is interpolated
     into the same row as the name the PR escaped, so it takes the escaper too --
@@ -3733,6 +3747,10 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
     renderers = {}
     for label, render in _probe_renderers():
         renderers.setdefault(label.split("(")[0], render)
+    # The local page helper states counts on an empty page, inside the
+    # list renderer's disclosure boundary.
+    renderers["_local_page_note"] = renderers["_render_local_list_text"]
+    merged["_local_page_note"] = {"items": []}
 
     def body(out):
         # Everything the renderer said BEFORE the boundary's disclosure note.
