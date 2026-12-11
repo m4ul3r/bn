@@ -10,6 +10,7 @@ import pytest
 
 from bn.transport import BridgeError
 from test_project_integration import (
+    HELLO_BINARY,
     Lane,
     _cache_dir_within_socket_budget,
     _project_bridge,  # noqa: F401 - imported pytest fixture
@@ -51,6 +52,42 @@ def test_native_saved_reload_reuses_view_and_database(lane: Lane):
         assert json.loads(second_save.stdout)["mode"] == "snapshot"
         databases = [row for row in lane.project_files("saved-reload") if row["is_database"]]
         assert [row["id"] for row in databases] == [saved["project_file_id"]]
+    finally:
+        lane.project_close(force=True)
+
+
+def test_native_project_reimport_checks_database_source(lane: Lane, tmp_path):
+    folder = "reimport"
+    try:
+        raw, _, saved = _save_raw(lane, folder)
+        lane.project_close()
+        lane.ensure_open()
+        lane.wire("project_delete", {"selector": raw["id"]})
+        identical = lane.project_import(HELLO_BINARY, folder)
+        assert identical["id"] != raw["id"]
+        assert lane.project_load(identical["path"])["project_file_id"] == saved["project_file_id"]
+
+        lane.project_close()
+        lane.ensure_open()
+        lane.wire("project_delete", {"selector": identical["id"]})
+        replacement = tmp_path / HELLO_BINARY.name
+        replacement.write_bytes(HELLO_BINARY.read_bytes() + b"new build")
+        changed = lane.project_import(replacement, folder)
+        with pytest.raises(BridgeError, match="different bytes") as refused:
+            lane.project_load(changed["path"])
+        assert "--no-bndb" in str(refused.value)
+        assert not lane.target_rows()
+
+        db = lane.project_load(saved["project_path"])
+        assert db["project_file_id"] == saved["project_file_id"]
+        with pytest.raises(BridgeError, match="different bytes"):
+            lane.project_load(changed["id"])
+        assert lane.project_load(saved["project_file_id"])["already_open"]
+        current = lane.project_load(changed["id"], prefer_bndb=False)
+        assert current["project_file_id"] == changed["id"]
+        refused_save = lane.save(changed["path"])
+        assert refused_save.returncode == 2 and "already has a database" in refused_save.stderr
+        assert lane.project_load(saved["project_path"])["target"]["target_id"] == db["target"]["target_id"]
     finally:
         lane.project_close(force=True)
 

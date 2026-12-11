@@ -1615,12 +1615,12 @@ class TargetManager:
                     vid: binding for vid, binding in self._project_bindings.items()
                     if vid in alive
                 }
-                # The provenance verdicts and open-time annotation records,
+                # Open-time provenance and annotation records,
                 # keyed on the file session id so a GUI tab's transient wrapper
                 # cannot lose one; pruned here (same complete-snapshot rule)
                 # since nothing else drops a closed view's entry.
                 open_sessions = {record.session_id for record in alive.values()}
-                for verdicts in (_source_verified, _opened_annotations):
+                for verdicts in (_source_verified, _opened_annotations, _opened_project_sources):
                     for key in [k for k in verdicts if k not in open_sessions]:
                         del verdicts[key]
                 # Discard unsaved provider assignments with their live views.
@@ -3473,29 +3473,32 @@ class BinaryNinjaBridge:
         the same #609 leak cleanup, and dedup by identity -- here the project
         file id, since a project view's filename is an opaque blob path.
         Sidecar/cache substitution does not apply; the project analogue is the
-        `<name>.bndb` sibling project file, preferred unless *prefer_bndb* is
-        false. A database-backed file carries its analysis, so `quick` is a
-        no-op there, as for a `.bndb` load.
+        `<name>.bndb` sibling project file, preferred only when it matches
+        the requested bytes and *prefer_bndb* is true. A database-backed file
+        carries its analysis, so `quick` is a no-op there.
         """
         manager = self.projects
         with self._write_operation_lock():
             state = manager.require()
             pf = manager.resolve_file(selector)
-            project_ops._refuse_finding_path(manager.path_in_project(pf))
+            requested_path = manager.path_in_project(pf)
+            project_ops._refuse_finding_path(requested_path)
+            sibling = manager.sibling_database(pf) if prefer_bndb else None
+            project_path = requested_path
+            raw_blob: Path | None = None
             notes: list[str] = []
             substituted_from: str | None = None
-            if prefer_bndb:
-                sibling = manager.sibling_database(pf)
-                if sibling is not None:
-                    notes.append(
-                        f"Loaded the project database {manager.path_in_project(sibling)} "
-                        f"instead of the raw file {manager.path_in_project(pf)} "
-                        "(pass --no-bndb to open the raw bytes)"
-                    )
-                    substituted_from = str(pf.id)
-                    pf = sibling
+            if sibling is not None:
+                substituted_from = str(pf.id)
+                raw_blob = Path(pf.path_on_disk)
+                pf = sibling
+                project_path = manager.path_in_project(pf)
+                notes.append(
+                    f"Loaded the project database {project_path} "
+                    f"instead of the raw file {requested_path} "
+                    "(pass --no-bndb to open the raw bytes)"
+                )
             file_id = str(pf.id)
-            project_path = manager.path_in_project(pf)
 
         # One in-flight open per project file, like `_load_binary`'s per-path
         # waiter: a second `project load` of the same file waits, then dedups.
@@ -3508,6 +3511,12 @@ class BinaryNinjaBridge:
                 existing = self.targets.view_for_project_file(
                     file_id, blob_path=str(pf.path_on_disk))
                 if existing is not None:
+                    if raw_blob is not None:
+                        # A first save or a view opened outside this bridge may
+                        # have a source stamp, but its live bytes prove nothing.
+                        source = (_opened_project_sources.get(view_session_key(existing))
+                                  or _recorded_source_identity(existing))
+                        _verify_project_sibling(existing, source, raw_blob, requested_path, project_path)
                     return {
                         "loaded": False,
                         "already_open": True,
@@ -3546,6 +3555,18 @@ class BinaryNinjaBridge:
                 raise RuntimeError(f"Failed to open project file: {project_path}")
 
             has_database = bool(getattr(bv.file, "has_database", False))
+            source = None
+            if has_database:
+                # Even an explicitly opened legacy database can later be a
+                # sibling. Capture its bytes before patches, without stamping it.
+                source = _recorded_source_identity(bv) or _stored_bytes_identity(bv)
+            if raw_blob is not None:
+                _verify_project_sibling(bv, source, raw_blob, requested_path, project_path)
+            elif not has_database:
+                # Stamp the bytes the view actually opened, before any patches.
+                stamp_note = _stamp_opened_view(bv, None)
+                if stamp_note:
+                    notes.append(stamp_note)
             quick_effective = bool(quick) and not has_database
             if quick_effective:
                 notes.append(
@@ -3565,6 +3586,8 @@ class BinaryNinjaBridge:
                 with _headless_views_lock:
                     _headless_views.append(bv)
                     published = True  # latched: view now owned by _headless_views
+                if source is not None:
+                    _opened_project_sources[view_session_key(bv)] = source
                 # Register before dirty tracking, but publish no response/registry
                 # snapshot until linking has completed under the writer gate.
                 self.targets.refresh()
@@ -6041,6 +6064,10 @@ class _SourceIdentity:
     size: int
 
 
+# File session id -> database source at project open. Pruned with _source_verified.
+_opened_project_sources: dict[str, _SourceIdentity] = {}
+
+
 def _hash_file(path: str | Path) -> _SourceIdentity:
     """sha256 + size of the file at *path*, streamed in 1 MiB chunks. Raises OSError."""
     digest = hashlib.sha256()
@@ -6211,6 +6238,31 @@ def _explicit_database_verdict(bv, database: Path) -> tuple[bool | None, str | N
         f"bytes no longer on disk. To analyze the current file: `bn load "
         f"{shlex.quote(str(raw))} --no-bndb` (`bn load` of the raw path prefers "
         "an adjacent database only when it matches)."
+    )
+
+
+def _verify_project_sibling(bv: Any, source: _SourceIdentity | None, raw_blob: Path,
+                            requested: str, database: str) -> None:
+    """A project path can be reused by another build. Require positive evidence
+    even for a live view; never change a legacy database just to check it."""
+    current = _load_identity(raw_blob)
+    if current is None:
+        reason = "the current raw file could not be read"
+    elif not getattr(bv.file, "has_database", False):
+        reason = "the sibling did not open as a database"
+    else:
+        if source is None:
+            reason = "no source hash recorded or captured at open"
+        elif source.sha256 == current.sha256:
+            return
+        else:
+            reason = (
+                f"different bytes (database: sha256 {source.sha256[:12]}; "
+                f"raw file: sha256 {current.sha256[:12]})"
+            )
+    raise RuntimeError(
+        f"Refusing to substitute {database} for {requested}: {reason}. "
+        f"Pass --no-bndb to open the raw file or select {database} explicitly."
     )
 
 
