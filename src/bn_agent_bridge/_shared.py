@@ -272,7 +272,7 @@ _PLACEHOLDER_SYMBOL_NAME = re.compile(
     r"^(?:func(?:_[0-9a-fA-F]+)?"
     r"|sub"
     r"|(?:init|start)_routine(?:_[0-9a-fA-F]+)?"
-    r"|_?init|_?fini|main|dest|(?:destr|compar)(?:_[0-9a-fA-F]+)?)$"
+    r"|_?init|_?fini|main|(?:dest|destr|compar)(?:_[0-9a-fA-F]+)?)$"
 )
 
 

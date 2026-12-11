@@ -2660,6 +2660,48 @@ def _source_verified_fragment(annotations: Any) -> str:
     return f", source-verified={'true' if verdict else 'false'}"
 
 
+def _inherited_annotation_lines(annotations: dict[str, Any]) -> list[str]:
+    if not _flag_field(annotations, "opened_from_database"):
+        return []
+    # Only the open-time samples can distinguish inherited annotations from
+    # this session's edits. GUI tabs and older bridges may have only live rows.
+    captured = _field_present(annotations, "locations_at_open")
+    at_open = _field_dict(annotations, "present_at_open")
+    samples = _field_dict(annotations, "locations_at_open") if captured else annotations
+    prefix = "inherited" if captured else "possibly inherited"
+    lines = []
+    for counter, locations, label in (
+        ("analyst_symbols", "analyst_symbol_locations", "names"),
+        ("function_comments", "function_comment_locations", "function docs"),
+        ("comments", "comment_locations", "comments"),
+    ):
+        # Even a counts-only snapshot rules out inheritance for a zero.
+        if not captured and _field_present(at_open, counter) and _count_field(at_open, counter) == 0:
+            continue
+        total = _count_field(at_open if captured else annotations, counter)
+        if total <= 0:
+            continue
+        rows = _row_list(samples, locations)
+        if not rows:
+            continue
+        entries = []
+        for row in rows[:8]:
+            entry = _text_value(row, "address") or "?"
+            name = _text_value(row, "name")
+            if counter == "analyst_symbols" or name:
+                entry += f" {name or '?'}"
+            if counter != "analyst_symbols":
+                entry += f": {_text_value(row, 'comment') or '?'}"
+            entries.append(_escape_control_chars(entry))
+        tail = ""
+        if total > len(entries):
+            # The bridge also caps its samples and may lack some addresses.
+            listed = "all" if len(rows) == total else f"{len(rows)} of {total}"
+            tail = f" (+{total - len(entries)}; --format json lists {listed})"
+        lines.append(f"\t{prefix} {label}: {', '.join(entries)}{tail}")
+    return lines
+
+
 @_discloses
 def _render_target_info_annotations_text(value: Any) -> str:
     """Render the #793 annotation counts / provenance block for `target info`.
@@ -2698,6 +2740,7 @@ def _render_target_info_annotations_text(value: Any) -> str:
     row += _database_flags_fragment(annotations)
     row += _source_verified_fragment(annotations)
     lines = [row]
+    lines.extend(_inherited_annotation_lines(annotations))
     lines.extend(f"\t{line}" for line in _own_save_lines(annotations))
     hint = annotations.get("provenance_hint")
     if hint:

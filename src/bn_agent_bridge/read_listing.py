@@ -1274,8 +1274,8 @@ def _annotation_summary(ctx, bv) -> dict[str, Any]:
     }
 
 
-# The counts `_opened_annotations` records for a database open (#973); the
-# record's other keys (its path, `written_by_this_bridge`) are not counts.
+# Only the counts go into `present_at_open`; `locations_at_open` carries the
+# corresponding samples separately from the view's current annotations.
 OPENED_ANNOTATION_COUNTS = (
     "comments", "function_comments", "analyst_symbols", "placeholder_symbols")
 
@@ -1411,7 +1411,8 @@ def _existing_annotations(ctx, bv, *, filename: str = "",
         **annotations,
         **flags,
         "source_verified": source_verified,
-        **({"present_at_open": present_at_open} if opened is not None else {}),
+        **({"present_at_open": present_at_open, "locations_at_open": opened["locations_at_open"]}
+           if opened is not None else {}),
         **({"written_by_this_bridge": own_save} if own_save is not None else {}),
         "provenance_hint": hint,
     }

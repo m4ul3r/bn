@@ -3968,6 +3968,31 @@ def _existing_block(bridge, db, opened_record, filename):
         bridge._opened_annotations.pop(db.file.session_id, None)
 
 
+def test_inherited_annotation_samples_survive_edits_with_unchanged_counts(monkeypatch, tmp_path):
+    from bn.commands.binary import _render_target_info_text_with_annotations
+
+    bridge = _load_bridge(monkeypatch)
+    path = tmp_path / "prior.bndb"
+    db = _AnnotatedDatabaseView(str(path), comments={0x401004: "before"},
+                                docs=[(0x401000, "original doc")],
+                                symbols={0x401000: "parse_header"})
+    known, record = bridge._opened_annotation_record(db, path)
+    assert known
+    db.address_comments[0x401004] = "after"
+    db.functions[0].comment = "new doc"
+    db._symbols[0].raw_name = "parse_record"
+    block = _existing_block(bridge, db, record, str(path))
+
+    assert block["analyst_symbol_locations"][0]["name"] == "parse_record"
+    assert block["comment_locations"][0]["comment"] == "after"
+    assert block["function_comment_locations"][0]["comment"] == "new doc"
+    text = _render_target_info_text_with_annotations({"existing_annotations": block})
+    assert "inherited names: 0x401000 parse_header" in text
+    assert "inherited function docs: 0x401000 sub_401000: original doc" in text
+    assert "inherited comments: 0x401004: before" in text
+    assert "parse_record" not in text and "new doc" not in text and "after" not in text
+
+
 def _exporting_manager(bridge, tmp_path, *, verified_rows=()):
     """A bridge that committed *verified_rows* on a raw view, then exported it
     to `out/demod.bndb` and closed the source."""

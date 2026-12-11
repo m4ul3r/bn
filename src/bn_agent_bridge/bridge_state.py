@@ -57,7 +57,7 @@ _project_links: dict[str, dict[str, str] | None] = {}
 # None for a view opened from raw bytes, which cannot have inherited an
 # annotation; for a view opened from a database, the annotation counts it held
 # at open (`read_listing._annotation_summary`'s comments / function_comments /
-# analyst_symbols / placeholder_symbols) plus the database's ``path``. Absent
+# analyst_symbols / placeholder_symbols), bounded samples and database ``path``. Absent
 # for a view the bridge did not open (a GUI tab) or whose counts could not be
 # read at open, so the provenance hint keeps judging those by filename and
 # current counts. Recorded once, before publish, so annotations written by
