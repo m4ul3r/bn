@@ -2068,6 +2068,66 @@ def test_session_restart_reloads_each_target_as_the_file_it_is_753(monkeypatch, 
     assert set(opened) == {"/fw/svc_a", "/fw/svc_a.bndb"}
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_session_restart_refuses_saved_raw_and_open_database_before_shutdown_1155(
+    monkeypatch, tmp_path, capsys, alias,
+):
+    database = tmp_path / "parser.bndb"
+    database.touch()
+    saved_path = database
+    if alias:
+        saved_path = tmp_path / "alias.bndb"
+        saved_path.symlink_to(database)
+    raw = {"filename": "/work/parser", "selector": "parser", "target_id": "t1",
+           "database_path": str(saved_path), "unsaved": False}
+    db = {"filename": str(database), "selector": "parser.bndb", "target_id": "t2",
+          "unsaved": False}
+    other = {"filename": "/work/helper", "selector": "helper", "unsaved": False}
+    rows = [db, other, raw] if alias else [raw, other, db]
+    calls = _unsaved_guard_fixture(monkeypatch, rows)
+
+    # Discarding unsaved changes does not consent to losing a view.
+    flags = ["--discard-unsaved"] if alias else []
+    assert bn.cli.main(["session", "restart", "fix-1", *flags]) == 2
+    assert [op for op, _ in calls] == ["list_targets"]
+    assert not _FakeSignaller.instances
+    err = capsys.readouterr().err
+    assert "-t parser " in err and "-t parser.bndb " in err
+    assert "/work/parser" in err and str(database) in err
+    assert "helper" not in err
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_session_restart_saved_raw_alone_restores_its_database_1155(
+    monkeypatch, capsys, available,
+):
+    raw = "/work/parser"
+    database = "/cache/parser.bndb"
+    _unsaved_guard_fixture(monkeypatch, [
+        {"filename": raw, "selector": "parser", "unsaved": False, "database_path": database},
+    ])
+    send = bn.cli.send_request
+
+    def reload(op, **kwargs):
+        if op != "load_binary":
+            return send(op, **kwargs)
+        if kwargs["params"]["path"] == database:
+            if not available:
+                raise bn.cli.BridgeError("database missing")
+            return {"ok": True, "result": {"path": database, "analysis_state": "full"}}
+        return {"ok": True, "result": {"path": raw, "analysis_state": "quick"}}
+
+    monkeypatch.setattr(bn.cli, "send_request", reload)
+    rc = bn.cli.main(["session", "restart", "fix-1", "--format", "json"])
+    loaded, = json.loads(capsys.readouterr().out)["loaded"]
+    if available:
+        assert rc == 0
+        assert loaded["path"] == database
+    else:
+        assert rc == 1
+        assert loaded == {"path": raw, "attempted_path": database, "error": "database missing"}
+
+
 def _restart_project_fixture(monkeypatch, *, meta, rows):
     """Fake registry + bridge for `session restart` with a project payload
     (project + project_targets registry keys). Returns the ordered `(op, params)` call log."""
