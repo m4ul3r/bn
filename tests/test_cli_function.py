@@ -1418,6 +1418,27 @@ def test_xrefs_json_limit_pages_instead_of_erroring(monkeypatch, capsys):
     assert captured["params"].get("limit") == 3
 
 
+@pytest.mark.parametrize(("suffix", "offset"), [("json", 0), ("ndjson", 2)])
+def test_xrefs_inferred_format_pages_the_artifact(fake_transport, tmp_path, capsys, suffix, offset):
+    out = tmp_path / f"refs.{suffix}"
+    item = {"kind": "code", "address": "0x401020", "function": "caller"}
+    page = {"kind": "xrefs", "offset": offset, "limit": 1, "returned": 1,
+            "total": 4, "has_more": True}
+    calls = fake_transport({"xrefs": {"ok": True, "result": {**page, "items": [item]}}})
+    argv = ["xrefs", "main", "-t", "active", "--limit", "1", "--out", str(out)]
+    if offset:
+        argv.extend(["--offset", str(offset)])
+
+    assert bn.cli.main(argv) == 0
+    assert calls[-1]["params"] == {"identifier": "main", "offset": offset, "limit": 1}
+    assert capsys.readouterr().err.count(f"inferring --format {suffix}") == 1
+    if suffix == "json":
+        assert json.loads(out.read_text()) == {**page, "items": [item]}
+    else:
+        assert [json.loads(line) for line in out.read_text().splitlines()] == [
+            item, {**page, "_meta": True}]
+
+
 def test_xrefs_function_pointer_scan_routes_to_bridge(monkeypatch, capsys):
     captured = _capture_xrefs_call(monkeypatch)
 

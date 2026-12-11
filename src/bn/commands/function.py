@@ -323,9 +323,8 @@ def _function_delete(args: argparse.Namespace) -> int:
 def _require_text_format(args: argparse.Namespace, flag: str) -> None:
     """Reject display-only flags outside text mode instead of ignoring them.
 
-    Flags like --lines and xrefs --limit only affect the text renderer; JSON
-    and ndjson output always carry the full payload, so silently accepting
-    them would misrepresent what the caller asked for.
+    Decompile and IL slice rendered text, not the structured payload.
+    Silently accepting --lines in machine formats would lose the slice.
     """
     if args.format != "text":
         raise BridgeError(f"{flag} only applies to --format text")

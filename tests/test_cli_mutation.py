@@ -506,6 +506,24 @@ def test_mutation_explicit_json_still_full_envelope_645(fake_transport, capsys):
     assert out["kind"] != "mutation_summary" if "kind" in out else True
 
 
+@pytest.mark.parametrize("suffix", ["json", "ndjson", "txt"])
+def test_mutation_out_keeps_full_detail_in_inferred_or_default_format(
+    fake_transport, tmp_path, capsys, suffix,
+):
+    fake_transport({"set_comment": _big_batch_result(ops=1, comment_len=8)})
+    out = tmp_path / f"audit.{suffix}"
+
+    rc = bn.cli.main(["comment", "set", "-t", "active", "0x401120", "note", "--out", str(out)])
+
+    assert rc == 0
+    body = out.read_text()
+    if suffix == "txt":
+        assert "set_comment" in body and "[verified]" in body
+    else:
+        assert json.loads(body)["results"][0]["status"] == "verified"
+        assert capsys.readouterr().err.count(f"inferring --format {suffix}") == 1
+
+
 def test_mutation_summary_flag_still_accepted_645(fake_transport, capsys):
     """#645: --summary/--quiet stay accepted for compatibility -- and still force
     compactness under an explicit --format json."""
