@@ -198,24 +198,13 @@ def _reg_name(obj) -> str:
     return str(obj)
 
 
-def _expr_contains_reg(expr, reg: str) -> bool:
-    """True if *expr* (recursively) reads register *reg* via an ``LLIL_REG``."""
-    if expr is None or getattr(expr, "operation", None) is None:
-        return False
-    if il_format._il_op_name(expr) == "LLIL_REG" and _reg_name(expr) == reg:
-        return True
-    for operand in getattr(expr, "operands", None) or []:
-        if _expr_contains_reg(operand, reg):
-            return True
-    return False
-
-
-def _expr_reg_offset(expr, reg: str):
-    """The constant in-page offset *k* if *expr* contains ``ADD(REG(reg), CONST(k))``
-    (either operand order, at any depth), else ``None``. Captures both an explicit
-    ``add xN, xN, #k`` and a ``[xN, #k]`` load/store address expression."""
+def _expr_reg_offset(expr, reg: str) -> int | None:
+    """None for no use, zero for ANY direct/unknown use, else a nonzero offset.
+    A store can both address ``[xN, #k]`` and store xN itself: the latter wins."""
     if expr is None or getattr(expr, "operation", None) is None:
         return None
+    if il_format._il_op_name(expr) == "LLIL_REG":
+        return 0 if _reg_name(expr) == reg else None
     if il_format._il_op_name(expr) == "LLIL_ADD":
         operands = list(getattr(expr, "operands", None) or [])
         if len(operands) == 2:
@@ -226,29 +215,21 @@ def _expr_reg_offset(expr, reg: str):
                     k = il_format._llil_constant_value(maybe_const)
                     if k is not None:
                         return k
+    offset = None
     for operand in getattr(expr, "operands", None) or []:
         found = _expr_reg_offset(operand, reg)
+        if found == 0:
+            return 0
         if found is not None:
-            return found
-    return None
+            offset = found
+    return offset
 
 
-def _adrp_pagebase_is_spurious(adrp_il, following_ils, page_base: int) -> bool:
-    """Decide whether an adrp that materializes *page_base* is a spurious xref to
-    a function starting at that page base (#284).
-
-    An ``adrp xN, <page>`` produces the 4 KB page base; the real referent is
-    ``page + offset`` from the paired ``add``/``ldr``/``str``. Given the adrp's
-    LLIL instruction and the LLIL instructions that follow it in the same basic
-    block, this scans the *whole* window up to a redefinition of the destination
-    register (not just the first consumer): the page base is *spurious* iff every
-    consumer seen offsets it by a NONZERO constant and none offsets it by zero or
-    uses it directly before the register is redefined (so the true target is
-    elsewhere in the page). A zero offset, a direct use (function-pointer take),
-    a redefinition before use, or a non-``SET_REG`` ref (a call/branch) are all
-    decisive genuine evidence and short-circuit the scan -- the rule only ever
-    drops on exhausting the window with nothing but nonzero-offset evidence, so
-    it can never hide a real caller behind an earlier nonzero-offset consumer."""
+def _adrp_pagebase_is_spurious(adrp_il, following_ils, page_base: int, *, block=None) -> bool:
+    """Drop an adrp only if all observed uses offset the page by a nonzero
+    constant. Scan the rest of its block, then up to four successor blocks
+    and 32 more instructions across ALL live paths. A redefinition ends only
+    that path; an incomplete walk cannot rule out a genuine use (#284, #1109)."""
     if il_format._il_op_name(adrp_il) != "LLIL_SET_REG":
         return False
     if il_format._llil_constant_value(getattr(adrp_il, "src", None)) != int(page_base):
@@ -257,27 +238,42 @@ def _adrp_pagebase_is_spurious(adrp_il, following_ils, page_base: int) -> bool:
     if not dest:
         return False
     saw_nonzero_offset = False
-    for nxt in following_ils:
-        body = getattr(nxt, "src", None) if il_format._il_op_name(nxt) == "LLIL_SET_REG" else nxt
-        offset = _expr_reg_offset(body, dest)
-        if offset == 0:
-            return False  # zero-offset consumer -> decisive genuine evidence
-        if offset is not None:
-            # A nonzero-offset consumer is not decisive by itself -- record it
-            # and keep scanning for a later zero-offset/direct-use consumer. But
-            # fall through to the redefinition check below: `add xN, xN, #k`
-            # BOTH consumes and REDEFINES xN, and after it xN no longer holds
-            # the page base.
-            saw_nonzero_offset = True
-        elif _expr_contains_reg(body, dest):
-            return False  # pointer used as-is -> genuine &fn
-        # A redefinition of the tracked register stops the scan. This must run
-        # even when the same instruction consumed the register with a nonzero
-        # offset (add xN, xN, #k) -- otherwise a LATER zero-offset/direct use of
-        # the now-REDEFINED register would be wrongly credited to the stale
-        # page-base identity, and the redefinition check would be unreachable.
-        if il_format._il_op_name(nxt) == "LLIL_SET_REG" and _reg_name(getattr(nxt, "dest", None)) == dest:
-            break  # page base redefined -> stop scanning
+    pending = [(block, following_ils)]
+    low = "w" + dest[1:]
+    seen: set[int] = set()
+    remaining = 32
+    while pending:
+        block, instructions = pending.pop()
+        for nxt in instructions:
+            if instructions is not following_ils:
+                if not remaining:
+                    return False
+                remaining -= 1
+            op = il_format._il_op_name(nxt)
+            write = op == "LLIL_SET_REG"
+            offset = _expr_reg_offset(nxt.src if write else nxt, dest)
+            if offset == 0:
+                return False
+            if offset is not None:
+                saw_nonzero_offset = True
+            # `add xN, xN, #k` consumes AND redefines the base. A W-register
+            # write also replaces its full X register on AArch64.
+            if write and _reg_name(nxt.dest) in (dest, low):
+                break
+            if "CALL" in op and dest in ("x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"):
+                return False  # implicit argument or clobber, not a known offset
+        else:
+            for edge in getattr(block, "outgoing_edges", ()):
+                target = edge.target
+                if target is None:
+                    return False
+                key = getattr(target, "start", id(target))
+                if key in seen:
+                    continue
+                if len(seen) == 4:
+                    return False
+                seen.add(key)
+                pending.append((target, target))
     return saw_nonzero_offset
 
 
@@ -305,16 +301,13 @@ def _is_spurious_adrp_pagebase(bv, ref, address: int) -> bool:
         il = None
     if il is None:
         return False
-    bb = getattr(il, "il_basic_block", None)
-    following = []
-    if bb is not None:
-        idx = int(getattr(il, "instr_index", -1))
-        try:
-            following = [j for j in bb if int(getattr(j, "instr_index", -1)) > idx]
-            following.sort(key=lambda j: int(getattr(j, "instr_index", 0)))
-        except Exception:
-            following = []
-    return _adrp_pagebase_is_spurious(il, following, int(address))
+    try:
+        bb = il.il_basic_block
+        idx = int(il.instr_index)
+        following = (j for j in bb if int(j.instr_index) > idx)
+        return _adrp_pagebase_is_spurious(il, following, int(address), block=bb)
+    except Exception:  # an unreadable block/edge is not evidence against a ref
+        return False
 
 
 def _code_refs_once(bv, address: int, *, propagate_read_errors: bool = False) -> tuple[list, list]:

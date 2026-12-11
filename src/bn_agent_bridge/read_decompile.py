@@ -715,7 +715,7 @@ def _call_arity_warning(bv, func, findings: list[dict[str, Any]] | None = None,
         findings = _call_arity_findings(bv, func)
     if not findings:
         return None
-    groups: dict[tuple[int, int, int, str], dict[str, Any]] = {}
+    groups: dict[tuple[int | None, int, int, str], dict[str, Any]] = {}
     for row in findings:
         # One entry per callee and shape, so ten identical calls cannot push a
         # rarer finding past the listing cap (#985 review).
@@ -741,7 +741,10 @@ def _call_arity_warning(bv, func, findings: list[dict[str, Any]] | None = None,
         else:
             evidence = " / ".join(f"{n} of {len(addrs)}: {'; '.join(ev)}"
                                   for ev, n in variants.items())
-        if shape == "no_parameters":
+        if shape == "format_mismatch":
+            described.append(f"{group['label']} ({noun} at {where}): {evidence}")
+            count = f"format mismatch ({rendered}/{expected} total)"
+        elif shape == "no_parameters":
             described.append(f"{group['label']} ({noun} at {where}) renders {rendered} "
                              f"arguments, but {evidence}")
             count = f"{rendered} guessed"
@@ -758,7 +761,8 @@ def _call_arity_warning(bv, func, findings: list[dict[str, Any]] | None = None,
                      + (f" +{len(addrs) - 2}" if len(addrs) > 2 else ""))
     calls = len(findings)
     guessed = sum(1 for row in findings if row.get("shape") == "no_parameters")
-    wrong = calls - guessed
+    formats = sum(1 for row in findings if row.get("shape") == "format_mismatch")
+    wrong = calls - guessed - formats
     listed = described[:_ARITY_LISTED_MAX]
     more = len(described) - len(listed)
     marked = sum(1 for row in findings if row["address"] in inline)
@@ -784,10 +788,16 @@ def _call_arity_warning(bv, func, findings: list[dict[str, Any]] | None = None,
                        "does not give")
         detail_counted.append(f"{guessed} call(s) render arguments their callee's "
                               "prototype does not declare")
+    if formats:
+        counted.append(f"{formats} call(s) disagree with a literal format")
+        detail_counted.append(counted[-1])
     head = short[:3]
     summary = (" and ".join(counted) + f"{summary_mark}: "
                + "; ".join(head) + (f"; +{len(short) - 3} more callee(s)" if len(short) > 3 else ""))
     meaning = []
+    if formats:
+        meaning.append("The comparison assumes printf-style formatting; check the actual "
+                       "callee and argument setup before trusting the rendered arguments.")
     if wrong:
         meaning.append("The callee's prototype (often from a type library) has the wrong "
                        "arity, so the decompiled call silently drops or invents arguments.")
@@ -798,22 +808,28 @@ def _call_arity_warning(bv, func, findings: list[dict[str, Any]] | None = None,
             "registers BN's call-site analysis picked: any of them may be a value the "
             "call does not pass, and an argument it does pass may be missing.")
     first = findings[0]
+    if first.get("shape") == "format_mismatch":
+        advice = f"Check the call in `bn disasm {hex(int(func.start))}`."
+    else:
+        # #1033: a printed command runs as printed, so it names a real callee.
+        advice = (
+            f"Read a call's real arguments in its disassembly with `bn callsites "
+            f"{hex(first['target'])} --within {hex(int(func.start))} --context 4` (for "
+            f"{_short_callee(first['label'])}; use the callee's address for another). "
+            f"`bn proto get {hex(first['target'])}` shows the prototype BN has; apply the "
+            "real one with `proto set`."
+        )
     detail = (
         f"call arity: {' and '.join(detail_counted)}: {'; '.join(listed)}"
         + (f"; and {more} more callee(s)" if more > 0 else "")
-        + ". " + " ".join(meaning) + " " + marked_text
-        # #1033: a printed command runs as printed, so it names a real callee.
-        + f"Read a call's real arguments in its disassembly with `bn callsites "
-        f"{hex(first['target'])} --within {hex(int(func.start))} --context 4` (for "
-        f"{_short_callee(first['label'])}; use the callee's address for another). "
-        f"`bn proto get {hex(first['target'])}` shows the prototype BN has; apply the "
-        "real one with `proto set`."
+        + ". " + " ".join(meaning) + " " + marked_text + advice
     )
     return _warning_row("arity", summary, detail, calls=[
         {
             "address": hex(row["address"]),
             "callee": _short_callee(row["label"]),
-            "callee_address": hex(row["target"]),
+            "callee_address": hex(row["target"]) if row["target"] is not None else None,
+            **({"format": row["format"]} if "format" in row else {}),
             "shape": row.get("shape", "shortfall"),
             "rendered": row["rendered"],
             # A no-parameter prototype gives no count to compare against.
@@ -973,7 +989,7 @@ _DIRECT_CALL_OPS = ("LLIL_CALL", "LLIL_CALL_STACK_ADJUST")
 # BN chains a long cleanup through synthetic calls, one fragment per object
 # destroyed; a stock C++ binary had chains well past three links.
 _FRAGMENT_DEPTH = 32
-# BN's placeholder name for a function no symbol names. Fragments are never named.
+# BN's placeholder name for a function no symbol names.
 _DEFAULT_NAME_RE = re.compile(r"^sub_[0-9a-fA-F]+$")
 
 
@@ -995,14 +1011,11 @@ def _is_eh_fragment(bv, func, memo: dict[int, bool] | None = None, _depth: int =
     (#985 review). Recognised by any of:
       * a `.cold` name, or a parameter typed `_Unwind_Exception` (BN's own
         landing-pad reading of the exception object);
-      * nothing CALLS it and nothing takes its address -- it is reached only by
-        jumps, falls, or the unwinder -- and it never returns, or nothing
-        references it at all (an LSDA landing pad has no code or data
-        reference; a vtable or callback-table entry makes it an ordinary
-        function called indirectly);
-      * it never returns and every function calling it is itself a fragment
-        (BN chains a long cleanup through synthetic calls).
-    A shared tail split off a normal function returns, so it is not matched.
+      * a reference from an exception table;
+      * it never returns and every predecessor calls it from a proven
+        fragment (BN chains a long cleanup through synthetic calls).
+    No callers, a tail jump or a non-returning body alone proves nothing:
+    BN also outlines hot loops that way (#1109).
     A function with a real name (`.cold` aside) is never a fragment: an
     exported method that nothing in the binary calls looks unreferenced too.
     *memo* caches verdicts by start address across one read's lookups.
@@ -1018,7 +1031,7 @@ def _is_eh_fragment(bv, func, memo: dict[int, bool] | None = None, _depth: int =
     try:
         name = str(getattr(func, "name", "") or "")
         params = list(getattr(getattr(func, "type", None), "parameters", None) or [])
-        if ".cold" in name:
+        if re.search(r"\.cold(?:\.|$)", name):
             verdict = True
         elif not _DEFAULT_NAME_RE.match(name):
             # A named function -- exported, or from the symbol table -- is an
@@ -1028,17 +1041,18 @@ def _is_eh_fragment(bv, func, memo: dict[int, bool] | None = None, _depth: int =
         elif any("_Unwind_Exception" in str(getattr(p, "type", "")) for p in params):
             verdict = True
         else:
-            refs, callers = _direct_call_refs(bv, start)
-            returns = bool(getattr(func, "can_return", True))
-            if not callers:
-                # An address-taken function (vtable slot, callback table) is
-                # called indirectly; a landing pad is never address-taken (the
-                # LSDA locates it by offset), so any data reference vetoes it.
-                verdict = not list(bv.get_data_refs(start) or []) and (not returns or not refs)
-            elif returns or _depth >= _FRAGMENT_DEPTH:
+            data = list(bv.get_data_refs(start) or [])
+            if data:
+                # A callback or vtable slot is not landing-pad evidence.
+                verdict = all(
+                    any(section.name == ".gcc_except_table"
+                        for section in bv.get_sections_at(address))
+                    for address in data)
+            elif bool(getattr(func, "can_return", True)) or _depth >= _FRAGMENT_DEPTH:
                 verdict = False
             else:
-                verdict = all(
+                refs, callers = _direct_call_refs(bv, start)
+                verdict = bool(callers) and len(refs) == len(callers) and all(
                     r.function is not None
                     and _is_eh_fragment(bv, r.function, memo, _depth + 1)
                     for r in callers)
@@ -1048,15 +1062,18 @@ def _is_eh_fragment(bv, func, memo: dict[int, bool] | None = None, _depth: int =
     return verdict
 
 
-def _has_callers(bv, start: int) -> bool:
-    """Whether anything can call the function at *start*: a direct call site,
-    or a data reference -- a vtable slot, a `.data.rel.ro` entry, a callback
-    table. An address-taken function is an ordinary function reached
-    indirectly, not a piece of another body (#985 re-review), the same test
-    `_is_eh_fragment` applies before calling anything a landing pad."""
-    if _direct_call_refs(bv, start)[1]:
-        return True
-    return bool(list(bv.get_data_refs(start) or []))
+def _split_entry(bv, start: int) -> tuple[bool, str | None]:
+    """Whether a direct call or address take makes this an ordinary entry,
+    and otherwise a tail-jumping parent, not the loop's own back edge."""
+    refs, callers = _direct_call_refs(bv, start)
+    if callers or list(bv.get_data_refs(start) or []):
+        return True, None
+    for ref in refs:
+        owner = ref.function
+        if (owner is not None and int(owner.start) != start
+                and _llil_op_at(owner, int(ref.address)) == "LLIL_TAILCALL"):
+            return False, il_format._display_name(owner) or hex(int(owner.start))
+    return False, None
 
 
 def _split_body_notes(bv, func) -> list[dict[str, Any]]:
@@ -1089,7 +1106,7 @@ def _split_body_notes(bv, func) -> list[dict[str, Any]]:
                 "registers, not arguments and not a split to repair. Read it together with "
                 f"the code that jumps here (`bn xrefs {hex(int(func.start))}`).",
             )]
-        called = bool(params) and _has_callers(bv, int(func.start))
+        called, parent = _split_entry(bv, int(func.start)) if params else (False, None)
         successor = _fallthrough_successor(bv, func)
         predecessor = _fallthrough_predecessor(bv, func)
     except Exception:  # noqa: BLE001 - a read-only nudge never sinks the read
@@ -1136,15 +1153,15 @@ def _split_body_notes(bv, func) -> list[dict[str, Any]]:
             "'<prototype without them>'`.",
         ))
     elif params:
+        entry = f" (entered by a tail jump from {parent})" if parent else ""
         notes.append(_warning_row(
             "split",
-            f"parameters in callee-saved/link registers ({', '.join(params)}) are live-ins "
-            "of the code that jumps here, not arguments; nothing calls this function",
-            f"prototype takes parameters in callee-saved/link registers ({', '.join(params)}), "
-            "and nothing calls this function -- it is entered only by jumps or fall-through, "
-            "so it is a piece of another function's body and these are registers live in "
-            "the code that jumps here, not arguments. Do not drop them; read it with the "
-            f"code that jumps here (`bn xrefs {hex(int(func.start))}`).",
+            f"possible split body{entry}: register parameters ({', '.join(params)}) "
+            "may be live registers of the code that jumps here, not arguments",
+            f"BN may have split off part of another function{entry}. Its parameters "
+            f"in callee-saved/link registers ({', '.join(params)}) may be the caller's "
+            "live registers. No direct call or address take was found. Read it together "
+            f"with the code that jumps here (`bn xrefs {hex(int(func.start))}`).",
         ))
     return notes
 
@@ -3103,12 +3120,30 @@ def _defuse(ctx, selector, identifier, var_selector: str):
     return result
 
 
-def _pvs_targets(ctx, bv, pvs) -> list[dict[str, Any]]:
+def _pvs_targets(ctx, bv, pvs, dest=None) -> list[dict[str, Any]]:
     if pvs is None:
         return []
     type_name = getattr(getattr(pvs, "type", None), "name", "") or ""
     addrs: list[int] = []
-    if type_name in {"ConstantValue", "ConstantPointerValue", "ImportedAddressValue", "ExternalPointerValue"}:
+    if type_name in {"ImportedAddressValue", "ExternalPointerValue"}:
+        # BN's PossibleValueSet can omit .value for both states. A load's
+        # constant source is the import slot, NOT a function entry. Never
+        # infer an import from the spelling of the expression or a local.
+        op = il_format._il_op_name(dest)
+        source = dest.src if op in ("MLIL_LOAD", "MLIL_LOAD_SSA") else dest
+        slot = (source.constant if il_format._il_op_name(source) in
+                ("MLIL_CONST", "MLIL_CONST_PTR", "MLIL_IMPORT") else None)
+        value = getattr(pvs, "value", None)
+        for addr in (slot, value):
+            if addr is None:
+                continue
+            sym = bv.get_symbol_at(int(addr))
+            kind = getattr(getattr(sym, "type", None), "name", "")
+            if kind in ("ExternalSymbol", "ImportAddressSymbol", "ImportedFunctionSymbol",
+                        "ImportedDataSymbol") and getattr(sym, "name", None):
+                return [{"address": hex(int(addr)), "kind": "import", **_callgraph_names(None, sym)}]
+        return []
+    if type_name in {"ConstantValue", "ConstantPointerValue"}:
         value = getattr(pvs, "value", None)
         if value is not None:
             try:
@@ -3202,10 +3237,11 @@ def _resolved_calls(ctx, selector, identifier, *, direction: str = "both", resol
                 row.update({"kind": "direct",
                             "target": {"address": hex(target), **_callgraph_names(fn, sym)}})
             else:
-                row.update({"kind": "indirect", "dest_expr": str(getattr(ins, "dest", ""))})
+                dest = getattr(ins, "dest", None)
+                row.update({"kind": "indirect", "dest_expr": str(dest)})
                 if resolve_indirect:
-                    pvs = getattr(getattr(ins, "dest", None), "possible_values", None)
-                    resolved = _pvs_targets(ctx, bv, pvs)
+                    pvs = getattr(dest, "possible_values", None)
+                    resolved = _pvs_targets(ctx, bv, pvs, dest)
                     row["resolved"] = resolved
                     type_name = getattr(getattr(pvs, "type", None), "name", "") or "none"
                     row["resolution"] = "possible_values" if resolved else "unresolved"

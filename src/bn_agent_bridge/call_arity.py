@@ -226,11 +226,68 @@ def _demangled_arity(bv, raw_name: str) -> tuple[int, int, bool] | None:
     return len(params), len(params) - int(has_this), variadic
 
 
+def _format_mismatch(bv, params: list, raw_name: str) -> dict[str, int] | None:
+    """Compare a printf-like literal with the arguments following it (#1109).
+
+    A known format position excludes strings passed as *values*. For unknown
+    loggers take the first plausible format only. A scanf directive or a
+    va_list does not obey printf's one-argument-per-conversion rule.
+    """
+    name = il_format._normalize_libc_name(raw_name)
+    family = il_format._variadic_format_family(name)
+    if family and family[1]:
+        return None
+    if name.startswith("v") and (
+            il_format._variadic_format_family(name[1:]) or name in {"vasprintf", "vasprintf_chk"}):
+        return None
+    for index, param in enumerate(params):
+        if family and index != family[0]:
+            continue
+        if il_format._il_op_name(param) not in ("MLIL_CONST_PTR", "HLIL_CONST_PTR"):
+            continue
+        try:
+            # BN's .string carries the annotation even for literals below
+            # the discovery floor. Older APIs only expose discovered strings.
+            annotation = getattr(param, "string", ())
+            if annotation is None:
+                continue
+            if annotation:
+                literal = annotation[0]
+            else:
+                address = int(param.constant)
+                ref = bv.get_string_at(address)
+                if ref is None or getattr(ref, "start", address) != address:
+                    continue
+                literal = ref.value
+            directives = il_format._probable_format_directives(literal)
+        except Exception:  # unreadable string metadata must not hide other arity evidence
+            continue
+        if not directives:
+            continue
+        expected = len(directives) + sum(token.count("*") for token in directives)
+        shown = len(params) - index - 1
+        if shown == expected:
+            return None
+        return {"index": index, "conversions": len(directives), "expected": expected,
+                "rendered": shown}
+    return None
+
+
+def _format_note(fmt: dict[str, int]) -> str:
+    count, shown = fmt["conversions"], fmt["rendered"]
+    stars = fmt["expected"] - count
+    width = f" plus {stars} width/precision argument(s)" if stars else ""
+    return (f"format has {count} conversion{'s' if count != 1 else ''}{width}, "
+            f"{shown} argument{'s' if shown != 1 else ''} shown after it")
+
+
 def _call_arity_findings(bv, func) -> list[dict[str, Any]]:
     """One row per call whose rendered argument list is shorter than the call
     site's (#955), or -- for a mangled callee -- longer than its signature, or
     whose callee's prototype declares no parameters at all while HLIL renders
-    some (#1038 item 1).
+    some (#1038 item 1), or whose literal format disagrees with the number
+    of following arguments (#1109). The last is a comparison, not a claim
+    about the prototype, and takes precedence over a generic guess.
 
     HLIL renders exactly the callee prototype's parameter count. When that
     prototype is short -- BN's bundled C++ type libraries declare many library
@@ -279,18 +336,29 @@ def _call_arity_findings(bv, func) -> list[dict[str, Any]]:
         try:
             target = il_format._llil_constant_value(getattr(call, "dest", None))
             address = int(getattr(call, "address", 0))
-            if target is None:
-                continue
             mlil = getattr(call, "mlil", None)
-            params = getattr(mlil, "params", None)
+            hlil = getattr(mlil, "hlil", None)
+            rendered_call = (hlil if il_format._il_op_name(hlil) in ("HLIL_CALL", "HLIL_TAILCALL")
+                             and hlil.address == address else mlil)
+            params = getattr(rendered_call, "params", None)
             if params is None:
                 continue
-            rendered = len(list(params))
-            symbol = bv.get_symbol_at(target)
-            callee = bv.get_function_at(target)
+            rendered = len(params)
+            symbol = bv.get_symbol_at(target) if target is not None else None
+            callee = bv.get_function_at(target) if target is not None else None
             kind = str(getattr(getattr(symbol, "type", None), "name", ""))
             raw_name = str(getattr(symbol, "raw_name", "") or getattr(callee, "name", "") or "")
-            if _SIZED_DELETE_RE.match(raw_name):
+            mismatch = _format_mismatch(bv, params, raw_name)
+            if mismatch:
+                rows.append({
+                    "address": address, "target": target,
+                    "label": _callee_label(symbol, callee, target) if target is not None else "indirect call",
+                    "rendered": rendered, "expected": mismatch["index"] + 1 + mismatch["expected"],
+                    "shape": "format_mismatch", "format": mismatch,
+                    "evidence": (_format_note(mismatch),), "missing": [],
+                })
+                continue
+            if target is None or _SIZED_DELETE_RE.match(raw_name):
                 continue
             no_body = kind in _IMPORT_SYMBOL_KINDS or bool(getattr(callee, "is_thunk", False))
             signature = _demangled_arity(bv, raw_name)
@@ -552,6 +620,8 @@ def _window_values(bv, func, window: list, select_ids: set[int]) -> dict[str, st
 def _arity_text(row: dict[str, Any]) -> str:
     """What one arity finding says about its call, in a few words: the body
     of the inline `/* bn: ... */` note and of a `callsites` row's `arity`."""
+    if row.get("shape") == "format_mismatch":
+        return _format_note(row["format"])
     if row.get("shape") == "no_parameters":
         return (f"prototype declares no params; the {row['rendered']} "
                 f"arg{'s' if row['rendered'] != 1 else ''} shown are BN's guess")

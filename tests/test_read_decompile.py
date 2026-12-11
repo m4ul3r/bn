@@ -3521,6 +3521,41 @@ def test_defuse_exact_start_has_no_resolved_from(monkeypatch):
     assert "resolved_from" not in result
 
 
+@pytest.mark.parametrize("state,kind", [
+    ("ExternalPointerValue", "ExternalSymbol"),
+    ("ImportedAddressValue", "ImportAddressSymbol"),
+])
+def test_callgraph_import_from_constant_load_even_without_pvs_value(monkeypatch, state, kind):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    slot = 0x405020
+    symbol = types.SimpleNamespace(type=types.SimpleNamespace(name=kind),
+                                   name="_Z5readyv", short_name="ready")
+    bv = types.SimpleNamespace(get_symbol_at=lambda a: symbol if a == slot else None)
+    dest = _op("MLIL_LOAD_SSA", src=_op("MLIL_CONST_PTR", constant=slot))
+    dest.possible_values = types.SimpleNamespace(type=types.SimpleNamespace(name=state))
+    ins = _op("MLIL_CALL_SSA", dest=dest, address=0x401020)
+    func = types.SimpleNamespace(name="dispatch", start=0x401000,
+                                 mlil=types.SimpleNamespace(instructions=[ins]))
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda sel: bv)
+    monkeypatch.setattr(instance.ctx, "_find_function", lambda bv, ident, **kw: func)
+
+    def callee(**kwargs):
+        return instance._resolved_calls(None, "dispatch", direction="callees", **kwargs)["callees"][0]
+
+    row = callee()
+    assert row["kind"] == "indirect" and row["resolution_detail"] == state
+    assert row["resolved"] == [{"kind": "import", "name": "_Z5readyv",
+                                "display_name": "ready", "address": hex(slot)}]
+    assert "resolved" not in callee(resolve_indirect=False)
+    dest.src = _op("MLIL_VAR_SSA")
+    assert callee()["resolution"] == "unresolved"
+    dest.possible_values.value = slot
+    assert callee()["resolved"] == row["resolved"]
+    symbol.type.name = "DataSymbol"
+    assert callee()["resolution"] == "unresolved"
+
+
 def test_callgraph_result_carries_kind_envelope(monkeypatch):
     """dataflow callgraph JSON must carry kind:'callgraph' so a consumer of the
     {kind, ...} family can identify it, instead of a bare {function, callees,
@@ -5048,22 +5083,34 @@ def test_disasm_discloses_where_execution_continues_966(monkeypatch):
 
 
 @pytest.mark.parametrize("tail_refs,tail_returns", [
-    # A landing pad: nothing references it (the unwinder enters it via the LSDA).
+    # The exception table refers to the landing pad; a jump is optional.
     ([], True),
-    # Cleanup reached only by a jump from its parent, and it never returns.
     ([_ref("LLIL_GOTO", 0x400200)], False),
 ])
 def test_eh_fragment_gets_one_note_and_no_proto_set_advice_966(tail_refs, tail_returns):
     # The fragment's x19 is its parent's live register: dropping it with
     # `proto set` would break the frame accesses (#985 review).
     bv, head, tail = _split_view(tail_mnemonics=["str"], tail_returns=tail_returns,
-                                 tail_refs=tail_refs)
+                                 tail_refs=tail_refs, tail_data_refs=[0x450000])
+    bv.get_sections_at = lambda a: [types.SimpleNamespace(name=".gcc_except_table")]
     notes = [n["detail"] for n in read_decompile._split_body_notes(bv, tail)]
     assert len(notes) == 1 and notes[0].startswith("EH/cold fragment:")
     assert "(arg1 @ x19)" in notes[0] and "proto set" not in notes[0]
     # Its parent running into it is not a shared-tail split either.
     assert read_decompile._fallthrough_successor(bv, head) is None
     assert not any("runs straight into" in n["detail"] for n in read_decompile._split_body_notes(bv, head))
+
+
+def test_tail_jump_into_noreturn_loop_does_not_imply_exception_handling():
+    parent = _ref("LLIL_TAILCALL", 0x400300)
+    parent.function.name = "run_worker"
+    bv, _, loop = _split_view(tail_mnemonics=["b"], tail_returns=False,
+                              tail_refs=[_ref("LLIL_GOTO", 0x4000f8), parent])
+    [note] = read_decompile._split_body_notes(bv, loop)
+    assert note["code"] == "split"
+    assert "tail jump from run_worker" in note["summary"]
+    assert "arg1 @ x19" in note["summary"]
+    assert "EH/cold" not in note["detail"] and "proto set" not in note["detail"]
 
 
 def test_callee_note_skips_an_eh_fragment_but_not_a_shared_tail_966():
@@ -5082,7 +5129,7 @@ def test_jump_only_tail_gets_no_proto_set_advice_966():
     bv, head, tail = _split_view(tail_mnemonics=["str"])
     tail_notes = [n["detail"] for n in read_decompile._split_body_notes(bv, tail)]
     saved = [n for n in tail_notes if "callee-saved/link registers" in n]
-    assert len(saved) == 1 and "nothing calls this function" in saved[0]
+    assert len(saved) == 1 and "No direct call or address take" in saved[0]
     assert "proto set" not in saved[0]
     # The head IS called (from main), so its stray parameters keep the advice.
     head_saved = [n["detail"] for n in read_decompile._split_body_notes(bv, head)
@@ -5092,10 +5139,11 @@ def test_jump_only_tail_gets_no_proto_set_advice_966():
 
 def test_eh_fragment_chain_longer_than_three_links_966():
     # BN chains cleanup fragments through synthetic calls; each never returns,
-    # and the chain's root is entered only by a jump.
+    # and the chain's root has a .cold symbol.
     chain = [types.SimpleNamespace(start=0x405600 + 0xc * i, name=f"sub_{i}",
                                    type=types.SimpleNamespace(parameters=[]),
                                    can_return=False) for i in range(8)]
+    chain[0].name = "run_worker.cold"
     for fn in chain:
         fn.get_llil_at = lambda a: _op("LLIL_CALL")
     refs = {chain[0].start: [_ref("LLIL_GOTO", 0x414f00)]}
@@ -5104,9 +5152,8 @@ def test_eh_fragment_chain_longer_than_three_links_966():
     bv = types.SimpleNamespace(get_code_refs=lambda a: refs.get(a, []),
                                get_data_refs=lambda a: [])
     assert read_decompile._is_eh_fragment(bv, chain[-1])
-    # ...while the same chain under a root that returns is ordinary code.
-    chain[0].can_return = True
-    refs[chain[0].start] = [_ref("LLIL_CALL", 0x400100)]
+    # Removing that evidence leaves only jumps and noreturn calls.
+    chain[0].name = "sub_405600"
     assert not read_decompile._is_eh_fragment(bv, chain[-1])
 
 
@@ -5149,11 +5196,10 @@ def test_call_arity_group_counts_each_kind_of_evidence_955(monkeypatch):
             "`this`") in warning
 
 
-def test_a_named_unreferenced_function_is_not_an_eh_fragment_966():
-    # An exported method nothing in the binary calls has no references either;
-    # only BN's placeholder `sub_` name can be a carved-out fragment.
+def test_an_unreferenced_function_is_not_by_itself_an_eh_fragment_966():
+    # Absence of callers is not landing-pad evidence, even for sub_*.
     bv, _head, tail = _split_view(tail_mnemonics=["ret"], tail_refs=[])
-    assert read_decompile._is_eh_fragment(bv, tail)
+    assert not read_decompile._is_eh_fragment(bv, tail)
     tail.name = "_ZNSi8readsomeEPcl"
     assert not read_decompile._is_eh_fragment(bv, tail)
 
@@ -5515,6 +5561,60 @@ def test_call_arity_summary_says_which_calls_carry_the_inline_note_1000(monkeypa
     assert "1 of the 2 calls are marked inline" in part["detail"]
     none = read_decompile._call_arity_warning(bv, func, findings)
     assert "inline" not in none["summary"] and "inline" not in none["detail"]
+
+
+@pytest.mark.parametrize("name,leading,shown", [("trace_event", 3, 0), ("printf", 0, 3)])
+def test_literal_format_marks_the_call_once_even_if_bn_guessed_its_args(
+        monkeypatch, name, leading, shown):
+    bv, func = _arity_case(monkeypatch, [], rendered=leading + 1 + shown, raw_name=name)
+    callee = bv.get_function_at(0x400e00)
+    callee.type = types.SimpleNamespace(parameters=[], has_variable_arguments=name == "printf")
+    bv.get_function_at = lambda a: callee
+    func.get_call_type_adjustment = lambda a: None
+    call = func.llil[-1]
+    call.mlil.params[leading] = _op("MLIL_CONST_PTR", constant=0x404000)
+    bv.get_string_at = lambda a: types.SimpleNamespace(start=a, value="task %s: %04x %%")
+    [row] = call_arity._call_arity_findings(bv, func)
+    assert read_decompile._arity_line_note(row) == (
+        f"/* bn: format has 2 conversions, {shown} arguments shown after it */")
+    warning = read_decompile._call_arity_warning(bv, func, [row], {call.address})
+    assert "1 call(s) disagree with a literal format, marked inline" in warning["summary"]
+    assert "wrong arity" not in warning["detail"]
+    [reported] = warning["calls"]
+    assert reported["shape"] == "format_mismatch" and reported["inline"]
+    assert reported["format"] == {"index": leading, "conversions": 2,
+                                   "rendered": shown, "expected": 2}
+    assert reported["expected"] == leading + 3
+
+
+def test_literal_format_uses_the_rendered_operands_and_accounts_for_stars(monkeypatch):
+    bv, func = _arity_case(monkeypatch, [], rendered=1, raw_name="trace_event")
+    call = func.llil[-1]
+    call.dest = _reg("x8")
+    param = _op("HLIL_CONST_PTR", string=("%*.*s", 0))
+    call.mlil.hlil = _op("HLIL_CALL", address=call.address, params=[param, object()])
+    warning = read_decompile._call_arity_warning(bv, func)
+    [reported] = warning["calls"]
+    assert reported["callee_address"] is None
+    assert reported["format"]["expected"] == 3
+    assert "bn disasm 0x401000" in warning["detail"]
+    call.mlil.hlil.params.extend([object(), object()])
+    assert read_decompile._call_arity_warning(bv, func) is None
+
+
+@pytest.mark.parametrize("name,literals", [
+    ("printf", ("%s", "%s %d")),
+    ("fprintf", ("%s %x", "%s", "name")),
+    ("printf", ("100% done",)),
+    ("trace_event", ("%%",)),
+    ("trace_event", ("bad %s %",)),
+    ("vprintf", ("%s %x", "args")),
+    ("sscanf", ("input", "%*s %d", "field")),
+])
+def test_format_arity_skips_values_nonformats_and_other_conventions(monkeypatch, name, literals):
+    bv, func = _arity_case(monkeypatch, [], rendered=len(literals), raw_name=name)
+    func.llil[-1].mlil.params = [_op("MLIL_CONST_PTR", string=(s, 0)) for s in literals]
+    assert read_decompile._call_arity_warning(bv, func) is None
 
 
 def test_pseudo_c_appends_a_note_to_the_first_statement_line_at_its_address_1000(monkeypatch):

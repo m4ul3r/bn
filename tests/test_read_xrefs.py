@@ -1860,6 +1860,49 @@ def _adrp_caller_fn(adrp_addr, add_addr, page_base, call_addr):
     return _Fn()
 
 
+def test_pagebase_follows_successors_before_hiding_a_reference(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+
+    class Block(list):
+        def __init__(self, *instructions, successors=()):
+            super().__init__(instructions)
+            self.outgoing_edges = [types.SimpleNamespace(target=b) for b in successors]
+
+    addr = 0x438000
+    fn = _adrp_caller_fn(0x420100, 0x420104, addr, 0x420200)
+    adrp = fn.get_low_level_il_at(0x420100)
+    add = _set_reg("x0", _LOp("LLIL_ADD", [_reg("x0"), _const(0x120)]), 3)
+    direct = _set_reg("x2", _reg("x0"), 4)
+    consumer = Block(add, direct)  # uses the redefined x0
+    middle = Block(successors=[consumer])
+    adrp.il_basic_block = Block(adrp, successors=[middle])
+    ref = _FakeCodeRef(0x420100, fn)
+    user = _FakeFunction(0x401000, "real_user")
+    bv = _FakeBV(strings=[_FakeStringRef(addr, 5, "hello")],
+                 code_refs={addr: [ref, _FakeCodeRef(0x401008, user)]},
+                 disassembly={0x420100: "adrp x0, 0x438000"})
+    instance = bridge.BinaryNinjaBridge()
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    def users():
+        [row] = instance._strings(None, query=None, offset=0, limit=10, with_xrefs=True)["items"]
+        return {item["name"] for item in row["xref_functions"]}
+
+    assert users() == {"real_user"}
+    # Another arm reads the page itself. Ending the first arm at its
+    # redefinition must not end the search along the other arm.
+    other = Block(direct)
+    adrp.il_basic_block = Block(adrp, successors=[other, middle])
+    assert users() == {"real_user", "caller"}
+    other.insert(0, _set_reg("w0", _const(0), 2))
+    assert users() == {"real_user"}
+    # Evidence beyond the instruction budget cannot justify dropping a ref.
+    other[:1] = [_LOp("LLIL_NOP")] * 32
+    assert users() == {"real_user", "caller"}
+    other[:] = [_LOp("LLIL_STORE", [_LOp("LLIL_ADD", [_reg("x0"), _const(8)]), _reg("x0")])]
+    assert users() == {"real_user", "caller"}
+
+
 def test_xrefs_to_address_drops_spurious_adrp_pagebase(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()

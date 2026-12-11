@@ -4034,8 +4034,10 @@ def _render_callgraph_text(value: Any, *, per_site: bool = False, mangled: bool 
                 resolved = _field_list(c, "resolved")
                 if resolved:
                     tgts = ", ".join(
-                        f"{_shown_name(_as_dict(r), mangled=mangled) or '?'}@{_as_dict(r).get('address')}"
-                        for r in resolved)
+                        f"{_shown_name(target, mangled=mangled) or '?'}"
+                        + (" (import) " if target.get("kind") == "import" else "")
+                        + f"@{target.get('address')}"
+                        for target in map(_as_dict, resolved))
                     suffix = f"resolved: {tgts}"
                 else:
                     suffix = f"UNRESOLVED ({c.get('resolution_detail', 'indirect')})"
