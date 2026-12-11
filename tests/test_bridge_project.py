@@ -560,9 +560,9 @@ def test_project_load_requires_positive_legacy_evidence(world, already_open, sto
     db = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)
     if stored is not None:
         db.file.raw = _RawView(stored)
-    if already_open:
-        _rows(world, db)
     _install_load(world, lambda pf: db)
+    if already_open:
+        world.instance._project_load(f.app_db.id)
     with pytest.raises(RuntimeError, match=reason) as refused:
         world.instance._project_load(f.app.id)
     assert "/fw/app.bndb" in str(refused.value) and "--no-bndb" in str(refused.value)
@@ -571,6 +571,43 @@ def test_project_load_requires_positive_legacy_evidence(world, already_open, sto
     assert not world.module._load_in_progress
     if already_open:
         assert world.instance._project_load(f.app_db.id)["already_open"]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_project_load_live_legacy_rechecks_original_source_after_patch(world, explicit):
+    f = world.files
+    db = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)
+    db.file.raw = _RawView(Path(f.app.path_on_disk).read_bytes())
+    calls = _install_load(world, lambda pf: db)
+    opened = world.instance._project_load(f.app_db.id if explicit else f.app.id)
+
+    patched = b"\x7fNEW"
+    db.file.raw = _RawView(patched)
+    again = world.instance._project_load(f.app.id)
+    assert again["already_open"] and again["target"]["target_id"] == opened["target"]["target_id"]
+
+    world.project.delete_file(f.app)
+    replacement = world.project.add_file(f.app.name, f.app.folder, data=patched)
+    with pytest.raises(RuntimeError, match="different bytes"):
+        world.instance._project_load(replacement.id)
+    assert world.instance._project_load(f.app_db.id)["already_open"]
+    assert calls == [f.app_db] and not db.closed
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_project_load_never_uses_live_bytes_when_open_evidence_is_missing(world, external):
+    f = world.files
+    db = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)
+    if external:
+        _rows(world, db)  # A GUI tab the bridge didn't open.
+    else:
+        _install_load(world, lambda pf: db)
+        world.instance._project_load(f.app_db.id)  # No readable bytes at open.
+    db.file.raw = _RawView(Path(f.app.path_on_disk).read_bytes())
+    assert world.instance._project_load(f.app_db.id)["already_open"]
+    with pytest.raises(RuntimeError, match="no source hash"):
+        world.instance._project_load(f.app.id)
+    assert not db.closed
 
 
 def test_project_load_cannot_verify_missing_raw_blob(world):
@@ -607,7 +644,7 @@ def test_project_load_quick_skips_analysis_for_a_raw_file(world):
 def test_project_load_dedups_by_file_id(world):
     f = world.files
     already = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)
-    already.file.raw = _RawView(Path(f.app.path_on_disk).read_bytes())
+    world.module._record_source_identity(already, world.module._hash_file(f.app.path_on_disk))
     _rows(world, already)
     calls = _install_load(world, lambda pf: pytest.fail("must not load again"))
     for selector in ("fw/app", "fw/app.bndb", f.app_db.id):

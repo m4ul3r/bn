@@ -1615,12 +1615,12 @@ class TargetManager:
                     vid: binding for vid, binding in self._project_bindings.items()
                     if vid in alive
                 }
-                # The provenance verdicts and open-time annotation records,
+                # Open-time provenance and annotation records,
                 # keyed on the file session id so a GUI tab's transient wrapper
                 # cannot lose one; pruned here (same complete-snapshot rule)
                 # since nothing else drops a closed view's entry.
                 open_sessions = {record.session_id for record in alive.values()}
-                for verdicts in (_source_verified, _opened_annotations):
+                for verdicts in (_source_verified, _opened_annotations, _opened_project_sources):
                     for key in [k for k in verdicts if k not in open_sessions]:
                         del verdicts[key]
             active = focused
@@ -3520,7 +3520,11 @@ class BinaryNinjaBridge:
                     file_id, blob_path=str(pf.path_on_disk))
                 if existing is not None:
                     if raw_blob is not None:
-                        _verify_project_sibling(existing, raw_blob, requested_path, project_path)
+                        # A first save or a view opened outside this bridge may
+                        # have a source stamp, but its live bytes prove nothing.
+                        source = (_opened_project_sources.get(view_session_key(existing))
+                                  or _recorded_source_identity(existing))
+                        _verify_project_sibling(existing, source, raw_blob, requested_path, project_path)
                     return {
                         "loaded": False,
                         "already_open": True,
@@ -3559,8 +3563,13 @@ class BinaryNinjaBridge:
                 raise RuntimeError(f"Failed to open project file: {project_path}")
 
             has_database = bool(getattr(bv.file, "has_database", False))
+            source = None
+            if has_database:
+                # Even an explicitly opened legacy database can later be a
+                # sibling. Capture its bytes before patches, without stamping it.
+                source = _recorded_source_identity(bv) or _stored_bytes_identity(bv)
             if raw_blob is not None:
-                _verify_project_sibling(bv, raw_blob, requested_path, project_path)
+                _verify_project_sibling(bv, source, raw_blob, requested_path, project_path)
             elif not has_database:
                 # Stamp the bytes the view actually opened, before any patches.
                 stamp_note = _stamp_opened_view(bv, None)
@@ -3585,6 +3594,8 @@ class BinaryNinjaBridge:
                 with _headless_views_lock:
                     _headless_views.append(bv)
                     published = True  # latched: view now owned by _headless_views
+                if source is not None:
+                    _opened_project_sources[view_session_key(bv)] = source
                 # Register before dirty tracking, but publish no response/registry
                 # snapshot until linking has completed under the writer gate.
                 self.targets.refresh()
@@ -6062,6 +6073,10 @@ class _SourceIdentity:
     size: int
 
 
+# File session id -> database source at project open. Pruned with _source_verified.
+_opened_project_sources: dict[str, _SourceIdentity] = {}
+
+
 def _hash_file(path: str | Path) -> _SourceIdentity:
     """sha256 + size of the file at *path*, streamed in 1 MiB chunks. Raises OSError."""
     digest = hashlib.sha256()
@@ -6235,7 +6250,8 @@ def _explicit_database_verdict(bv, database: Path) -> tuple[bool | None, str | N
     )
 
 
-def _verify_project_sibling(bv: Any, raw_blob: Path, requested: str, database: str) -> None:
+def _verify_project_sibling(bv: Any, source: _SourceIdentity | None, raw_blob: Path,
+                            requested: str, database: str) -> None:
     """A project path can be reused by another build. Require positive evidence
     even for a live view; never change a legacy database just to check it."""
     current = _load_identity(raw_blob)
@@ -6244,11 +6260,8 @@ def _verify_project_sibling(bv: Any, raw_blob: Path, requested: str, database: s
     elif not getattr(bv.file, "has_database", False):
         reason = "the sibling did not open as a database"
     else:
-        # A recorded source survives patches. For legacy databases the stored
-        # bytes are the only evidence; a same-size difference is not a match.
-        source = _recorded_source_identity(bv) or _stored_bytes_identity(bv)
         if source is None:
-            reason = "no source hash or readable stored bytes to verify"
+            reason = "no source hash recorded or captured at open"
         elif source.sha256 == current.sha256:
             return
         else:
