@@ -1068,6 +1068,16 @@ def _mirrors_auto_symbol(bv, address: str, name: str) -> bool:
 # placeholders -- the 20-row samples are what an agent reads; the numbers are what
 # a gate reads.
 _ANNOTATION_SAMPLE_LIMIT = 20
+_COMMENT_SAMPLE_CHARS = 160
+
+
+def _comment_sample(address: int, text: str, fn: Any = None) -> dict[str, Any]:
+    row: dict[str, Any] = {"address": hex(int(address)), "comment": text[:_COMMENT_SAMPLE_CHARS]}
+    if fn is not None:
+        row["name"] = str(getattr(fn, "name", ""))
+    if len(text) > _COMMENT_SAMPLE_CHARS:
+        row["comment_truncated"] = True
+    return row
 
 
 def _annotation_summary(ctx, bv) -> dict[str, Any]:
@@ -1108,12 +1118,7 @@ def _annotation_summary(ctx, bv) -> dict[str, Any]:
         # that ever hands back the live store -- which the regression tests model
         # with a fake whose `items()` adds an entry mid-walk.
         for address, text in list(dict(address_comments).items())[:_ANNOTATION_SAMPLE_LIMIT]:
-            comment_locations.append(
-                {
-                    "address": hex(int(address)),
-                    "comment": str(text)[:160],
-                }
-            )
+            comment_locations.append(_comment_sample(address, str(text)))
 
     function_comments = 0
     function_comment_locations: list[dict[str, Any]] = []
@@ -1127,24 +1132,14 @@ def _annotation_summary(ctx, bv) -> dict[str, Any]:
         for address, text in local_comments.items():
             if len(comment_locations) >= _ANNOTATION_SAMPLE_LIMIT:
                 break
-            comment_locations.append(
-                {
-                    "name": str(getattr(fn, "name", "")),
-                    "address": hex(int(address)),
-                    "comment": str(text)[:160],
-                }
-            )
+            comment_locations.append(_comment_sample(address, str(text), fn))
         try:
             text = str(getattr(fn, "comment", "") or "").strip()
             if text:
                 function_comments += 1
                 if len(function_comment_locations) < _ANNOTATION_SAMPLE_LIMIT:
                     function_comment_locations.append(
-                        {
-                            "name": str(getattr(fn, "name", "")),
-                            "address": hex(int(getattr(fn, "start", 0))),
-                            "comment": text[:160],
-                        }
+                        _comment_sample(getattr(fn, "start", 0), text, fn)
                     )
         except Exception:
             continue

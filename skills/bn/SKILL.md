@@ -16,7 +16,7 @@ bn -i work target info                       # the `target info` command: archit
 
 Pass `-i <id>` on every later command. One open binary needs no `-t`; with several, pass the `-t <selector>` that `session start` printed. For a long load: `session start --detach`, then `bn -i work session status <job> --wait`.
 
-In `bn target info`, `user-symbols` counts symbols BN marks non-automatic. `placeholders` includes generated names, debug names and automatic aliases. `analyst-symbols` is the remainder, not proof of authorship. On a fresh raw load these names come from BN or the binary, not prior edits. Database loads show up to eight inherited entries per category (JSON samples up to 20).
+`bn target info` samples inherited annotations; `analyst-symbols` doesn't prove authorship.
 
 ## Find code in a stripped binary
 

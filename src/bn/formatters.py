@@ -2692,6 +2692,8 @@ def _inherited_annotation_lines(annotations: dict[str, Any]) -> list[str]:
                 entry += f" {name or '?'}"
             if counter != "analyst_symbols":
                 entry += f": {_text_value(row, 'comment') or '?'}"
+                if _flag_field(row, "comment_truncated"):
+                    entry += "…"
             entries.append(_escape_control_chars(entry))
         tail = ""
         if total > len(entries):
