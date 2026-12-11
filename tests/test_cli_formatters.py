@@ -2576,7 +2576,14 @@ def _probe_renderers():
         renderer = getattr(formatters, _COMPOSED_ENTRY_POINTS[transform_name])
 
         def composed(payload, _t=transform, _r=renderer):
-            rendered = _r(_t(payload))
+            value = _t(payload)
+            # The additive transform copies the envelope when it supplies
+            # `ok`. Keep observing reads of the forwarded keys in that copy;
+            # otherwise a watched container survives but its key probe dies.
+            if (_t is formatters._add_mutation_ok and isinstance(payload, _KeyProbe)
+                    and value is not payload):
+                value = _KeyProbe(value, payload.seen)
+            rendered = _r(value)
             return rendered if isinstance(rendered, str) else str(rendered)
 
         out.append((f"{transform_name}(via "

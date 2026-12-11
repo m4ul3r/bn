@@ -938,6 +938,84 @@ def test_type_parse_failure_names_the_existing_spelling(monkeypatch):
     assert me._type_spelling_hint(bv, "struct P { int x }", "error: expected ';'") == ""
 
 
+def test_flat_namesake_cannot_verify_a_scoped_definition_1102(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeBV()
+    name = "ns::Widget"
+    widget = _FakeType("struct Widget", width=4, members=[_FakeMember(0, "a", "int")])
+    bv.parse_types_from_string = lambda *a, **kw: _ParseResult(types={name: widget})
+    row = instance._op_types_declare(
+        bv, {"op": "types_declare", "declaration": f"struct `{name}` {{ int a; }};"})
+    bv.get_type_by_name = lambda key: widget if key == name else None
+    assert instance._verify_operation(bv, row)["status"] == "verification_failed"
+
+
+def test_scoped_library_reference_is_not_defined_as_a_stub_1102(monkeypatch):
+    import ctypes
+
+    me = _load_bridge(monkeypatch).mutation_engine
+    bv = _FakeBV()
+    name = "ns::Box<other::Tag>"
+    parts = ["ns", "Box<other::Tag>"]
+    ty = _FakeType("class Box", width=16)
+    lib = types.SimpleNamespace(get_named_type=lambda key: ty if getattr(key, "name", None) == parts else None)
+    bv.type_libraries = [lib]
+    bv.get_type_id = lambda key: ""
+    ref = _FakeType(name, type_class="NamedTypeReferenceClass")
+    ref.name = me.bn.QualifiedName(name)
+    ref.named_type_class = "class"
+    ref.ntr_handle = ctypes.pointer(ctypes.c_int())
+    holder = _FakeType("struct Holder", width=16, members=[
+        _FakeMember(0, "first", ref), _FakeMember(8, "second", ref)])
+    decl = f"struct Holder {{ class `{name}` *first, *second; }};"
+    kept, referenced, created = me._drop_references_to_existing_types(
+        None, bv, decl, [("Holder", holder), (name, _FakeType("class", members=[]))])
+    assert kept == [("Holder", holder)] and referenced == [name] and not created
+    assert me._import_referenced_library_types(bv, kept, apply=False) == [name]
+    assert not bv._qualified_types
+
+    def import_type(key, library):
+        assert library is lib
+        bv.define_user_type(key, library.get_named_type(key))
+
+    bv.import_library_type = import_type
+    me._import_referenced_library_types(bv, kept)
+    assert bv.get_type_by_name(me.bn.QualifiedName(parts)) is ty
+    assert bv.get_type_by_name(name) is None
+    assert not me._import_referenced_library_types(bv, kept)
+
+    replacements = []
+
+    def replace(old, key):
+        replacements.append(key.name)
+        return holder
+
+    monkeypatch.setattr(me.bn, "Type", types.SimpleNamespace(
+        named_type_reference=lambda kind, key, type_id: key), raising=False)
+    holder.with_replaced_named_type_reference = replace
+    me._scope_type_references(bv, holder)
+    assert replacements == [parts]
+
+
+def test_rollback_clears_only_new_dangling_components_1102(monkeypatch):
+    me = _load_bridge(monkeypatch).mutation_engine
+    bv = _FakeBV()
+    scoped = me.bn.QualifiedName(["ns", "Ghost"])
+    flat = me.bn.QualifiedName(["ns::Ghost"])
+    bv.type_names = {scoped}
+    baseline = me._TypeBaseline(me._view_type_names(bv), {"old"})
+    bv.type_names.add(flat)
+    ids = {scoped: "old", flat: "new"}
+    bv.get_type_id = ids.get
+    bv.get_type_by_id = lambda ident: None
+    monkeypatch.setattr(me.bn, "Type", types.SimpleNamespace(void=object), raising=False)
+    bv.define_type = lambda ident, key, ty: bv.define_user_type(key, ty)
+    bv.undefine_type = lambda ident: bv.type_names.remove(next(k for k in ids if ids[k] == ident))
+    me._clear_dangling_type_names(bv, baseline)
+    assert bv.type_names == {scoped}
+
+
 def test_declare_registers_template_components_and_counts_binding_only_changes_1100(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()

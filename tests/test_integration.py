@@ -1195,6 +1195,50 @@ class TestTypeStringsAndInheritance:
         shared_bn.json("types", "declare", "--file", str(outer))
         assert "stamp" in shared_bn.json("types", "show", "Timed")["layout"]
 
+    def test_scoped_library_pointer_imports_before_binding_and_preserves_layout_1102(self, shared_bn):
+        shared_bn.load(VCALLS_BINARY)  # links libstdc++ without using std::string
+        ids = "result = sorted(bv.type_container.type_ids)"
+        before = set(shared_bn.json("py", "exec", ids)["result"])
+        assert not shared_bn.json("py", "exec", "result = bv.get_type_id(['std', 'string'])")["result"]
+        decl = "struct Envelope { class `std::string` *name; class `std::string` *other; };"
+        refused = shared_bn.run("types", "declare", decl, "--preview", "--format", "json")
+        assert refused.returncode == 3, refused.stdout
+        preview = json.loads(refused.stdout)
+        assert preview["results"][0]["status"] == "unsupported", preview
+        assert "std::string" in preview["results"][0]["observed"]["library_types"]
+        assert not preview.get("kept_library_imports")
+        assert set(shared_bn.json("py", "exec", ids)["result"]) == before
+
+        applied = shared_bn.json("types", "declare", decl)["results"][0]
+        assert "std::string" in applied["imported_from_library"], applied
+        assert not applied.get("created_by_reference"), applied
+        imported = set(shared_bn.json("py", "exec", ids)["result"])
+        shared_bn.json("types", "declare", "struct Detail { `std::string` name; int count; };")
+        check = (
+            "key = ['std', 'string']\n"
+            "ty = bv.get_type_by_name(key)\n"
+            "detail = bv.get_type_by_name('Detail')\n"
+            "refs = [m.type.target for m in bv.get_type_by_name('Envelope').members]\n"
+            "result = [ty.width, detail.width, [[m.name, m.offset] for m in detail.members], "
+            "all(r.type_id == bv.get_type_id(key) for r in refs + [detail.members[0].type]), "
+            "bv.get_type_id('std::string'), bv.get_type_id(['std', 'string_1']), bv.get_type_id('Detail')]")
+        width, size, fields, bound, flat, duplicate, detail_id = shared_bn.json("py", "exec", check)["result"]
+        assert width > 0 and size >= width + 4
+        assert fields == [["name", 0], ["count", width]]
+        assert bound and not flat and not duplicate
+        assert set(shared_bn.json("py", "exec", ids)["result"]) - imported == {detail_id}
+
+    def test_existing_empty_scoped_library_stub_cannot_verify_a_value_member_1102(self, shared_bn):
+        shared_bn.load(VCALLS_BINARY)
+        shared_bn.json("py", "exec", "import binaryninja as bn\n"
+                       "bv.define_user_type(['std', 'string'], bn.Type.structure([]))")
+        refused = shared_bn.run("types", "declare", "struct Detail { `std::string` name; int count; };",
+                                "--format", "json")
+        assert refused.returncode == 3, refused.stdout
+        row = json.loads(refused.stdout)["results"][0]
+        assert row["status"] == "invalid_request" and "no layout" in row["message"], row
+        assert shared_bn.json("py", "exec", "result = bv.get_type_by_name('Detail') is None")["result"]
+
     def test_string_uses_the_registered_library_type_without_importing_duplicates_1102(self, shared_bn):
         shared_bn.load(CLASSES_BINARY)
         ids = "result = sorted(bv.type_container.type_ids)"

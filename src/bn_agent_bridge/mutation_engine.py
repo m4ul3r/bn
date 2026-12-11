@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import ctypes
 import difflib
 import functools
 import json
@@ -375,10 +376,11 @@ def _qualified_library_collision(bv: Any, source: str) -> str | None:
     for name in re.findall(r"`([^`]+)`", _C_LITERAL_RE.sub('""', _strip_c_comments(source))):
         if "::" not in name:
             continue
-        key = bn.QualifiedName(_split_qualified_name(name))
+        key = _definition_key(bv, name)
         if (callable(getattr(bv, "get_type_id", None)) and bv.get_type_id(key)
-                and _library_type(bv, key) is not None):
-            if bv.get_type_by_name(key) is None:
+                and _library_type(bv, name) is not None):
+            layout = bv.get_type_by_name(key)
+            if layout is None or not layout.width:
                 raise SyntaxError(f"{name} has no layout in the view; refusing a duplicate library "
                                   "import. Declare it first or use void* and retype the local later")
             return name
@@ -2058,7 +2060,10 @@ def _verify_declared_types(ctx, bv, result: dict[str, Any]) -> dict[str, Any]:
     observed_types: dict[str, str | None] = {}
     observed_type_layouts: dict[str, str | None] = {}
     for name, expected in defined_types.items():
-        type_obj = _lookup_named_type(bv, name)
+        # A different registration with the same printed name is not the
+        # definition we wrote, even if its declaration and layout match.
+        parts = item.get("qualified_definitions", {}).get(name)
+        type_obj = bv.get_type_by_name(bn.QualifiedName(parts)) if parts else _lookup_named_type(bv, name)
         bindings = item.get("qualified_bindings", {}).get(name)
         if bindings and _qualified_bindings(type_obj) != bindings:
             raise OperationFailure(
@@ -4565,33 +4570,34 @@ def _declares_body_for(declaration: str, name: str) -> bool:
     return re.search(pattern, text) is not None
 
 
-def _library_type(bv, name: Any):
-    """``(library, type)`` for the first type library loaded on the view that
-    defines *name* (e.g. libc's `struct timespec`), whether or not the view has
-    imported it, else None."""
+def _library_type(bv: Any, name: str) -> tuple[Any, Any, Any] | None:
+    """Return the library, type and exact import key. Prefer a C++ scope to
+    a single component spelled with literal colons, as for new definitions."""
     try:
-        libraries = list(getattr(bv, "type_libraries", None) or [])
+        libraries = getattr(bv, "type_libraries", None) or ()
     except Exception:
         return None
-    for library in libraries:
-        try:
-            found = library.get_named_type(name)
-        except Exception:
-            continue
-        if found is not None:
-            return library, found
+    key = _scoped_key(name)
+    for candidate in (name,) if isinstance(key, str) else (key, name):
+        for library in libraries:
+            try:
+                found = library.get_named_type(candidate)
+            except Exception:
+                continue
+            if found is not None:
+                return library, found, candidate
     return None
 
 
-def _view_type_names(bv) -> set[str] | None:
-    """Every type name the view defines, or None when the view cannot list them."""
+def _view_type_names(bv: Any) -> set[Any] | None:
+    """Keep BN's keys: `['ns::T']` and `['ns', 'T']` print identically."""
     try:
-        return {str(name) for name in bv.type_names}
+        return set(bv.type_names)
     except Exception:
         return None
 
 
-def _is_library_import(bv, name: str) -> bool:
+def _is_library_import(bv: Any, name: Any) -> bool:
     """Whether the view's *name* is an AUTO type imported from a type library
     (never a user type: those are the undo journal's to revert)."""
     try:
@@ -4601,8 +4607,8 @@ def _is_library_import(bv, name: str) -> bool:
         return False
 
 
-def _import_referenced_library_types(bv, type_objs, *, apply: bool = True) -> list[str]:
-    """#993 item 2: every type a loaded type library defines that *type_objs*
+def _import_referenced_library_types(bv: Any, named_types: list, *, apply: bool = True) -> list[str]:
+    """#993 item 2: every type a loaded type library defines that *named_types*
     reference, transitively, and that the view lacks -- imported through BN's
     own ``import_library_type`` when *apply* (so a declaration that points at
     libc's `struct timespec` lands with the type it names, and BN renames a
@@ -4612,8 +4618,10 @@ def _import_referenced_library_types(bv, type_objs, *, apply: bool = True) -> li
     BN's import is the only path: bn never removes an imported type (BN would
     keep its imported-record and refuse to import it again), so the record and
     the view always agree and the import does what BN's parser would."""
-    pending = [name for type_obj in type_objs for name in _named_type_references(type_obj)]
-    seen: set[str] = set()
+    # Import before registration so BN binds the references to their real
+    # IDs. The declaration's own definitions take precedence over namesakes.
+    pending = [name for _, ty in named_types for name in _named_type_references(ty)]
+    seen = {name for name, _ in named_types}
     missing: list[str] = []
     while pending:
         name = pending.pop(0)
@@ -4623,13 +4631,29 @@ def _import_referenced_library_types(bv, type_objs, *, apply: bool = True) -> li
         found = _library_type(bv, name)
         if found is None:
             continue
-        library, library_type = found
+        library, library_type, key = found
         missing.append(name)
         if apply:
+            if not isinstance(key, str) and bv.get_type_id(key):
+                raise OperationFailure(
+                    "invalid_request", f"{name} has no layout in the view; refusing a duplicate library import.")
+            # BN registers some concrete templates under their simplified
+            # name. Importing the alias as well would create e.g. string_1.
+            key_to_import = key
+            if not isinstance(key, str) and "NamedTypeReference" in _type_class_name(library_type):
+                target = library_type.name
+                if (bn.simplify_demangled_template_name(target) == key
+                        and library.get_named_type(target) is not None):
+                    key_to_import = target
             try:
-                bv.import_library_type(name, library)
+                bv.import_library_type(key_to_import, library)
             except Exception as exc:
-                bn.log_error(f"BN Agent Bridge: importing library type {name!r} failed: {exc!r}")
+                raise OperationFailure("verification_failed", f"Could not import {name}: {exc}") from exc
+            # Follow the actual view names, not pre-import names that may
+            # have been simplified or renamed to avoid collisions.
+            library_type = bv.get_type_by_name(key)
+            if library_type is None:
+                raise OperationFailure("verification_failed", f"Library type {name} did not land in the view.")
         pending.extend(_named_type_references(library_type))
     return missing
 
@@ -4658,7 +4682,7 @@ class _TypeBaseline(NamedTuple):
     renames an import that collides with a user type (`__time_t` comes in as
     `__time_t_1` under id `<guid>:["__time_t"]`), so a name diff can be hidden
     by a same-named user type, while a new id cannot."""
-    names: set[str]
+    names: set[Any]
     ids: set[str] | None
 
 
@@ -4721,7 +4745,7 @@ def _import_library_name(bv, name: str, type_id: str | None) -> str | None:
     library = _library_for_type_id(bv, type_id) if type_id else None
     if library is None:
         try:
-            record = bv.lookup_imported_type_library(name)
+            record = bv.lookup_imported_type_library(_definition_key(bv, name))
         except Exception:
             record = None
         library = record[0] if isinstance(record, tuple) and record else record
@@ -4738,18 +4762,18 @@ def _new_library_imports(bv, baseline: _TypeBaseline) -> dict[str, str | None]:
     current_ids = _view_type_ids(bv) if baseline.ids is not None else None
     if current_ids is None:
         current = _view_type_names(bv) or set()
-        return {name: None for name in current - baseline.names
+        return {str(name): None for name in current - baseline.names
                 if _PREVIEW_PARSE.get() or _is_library_import(bv, name)}
     found: dict[str, str | None] = {}
     for type_id in current_ids - baseline.ids:
         try:
-            name = str(bv.get_type_name_by_id(type_id) or "")
+            name = bv.get_type_name_by_id(type_id)
         except Exception:
             name = ""
         if _PREVIEW_PARSE.get():
-            found[name or type_id] = type_id
+            found[str(name or type_id)] = type_id
         elif name and (_is_library_import(bv, name) or _library_for_type_id(bv, type_id) is not None):
-            found[name] = type_id
+            found[str(name)] = type_id
     return found
 
 
@@ -4822,19 +4846,20 @@ def _clear_dangling_type_names(bv, baseline: _TypeBaseline) -> None:
     under its id and undefining that does. Only names added since *baseline*
     with nothing behind them are touched. Raises when one stays, so the
     revert reports itself incomplete instead of clean."""
-    leftover = []
-    for name in sorted((_view_type_names(bv) or set()) - baseline.names):
+    cleared = set()
+    for key in (_view_type_names(bv) or set()) - baseline.names:
         try:
-            key = _definition_key(bv, name)
             type_id = bv.get_type_id(key)
             if not type_id or bv.get_type_by_id(type_id) is not None:
                 continue
             bv.define_type(type_id, key, bn.Type.void())
             bv.undefine_type(type_id)
         except Exception as exc:
-            bn.log_error(f"BN Agent Bridge: clearing dangling type name {name!r} failed: {exc!r}")
-        if name in (_view_type_names(bv) or set()):
-            leftover.append(name)
+            bn.log_error(f"BN Agent Bridge: clearing dangling type name {key!r} failed: {exc!r}")
+        cleared.add(key)
+    if not cleared:
+        return
+    leftover = sorted(map(str, cleared.intersection(_view_type_names(bv) or set())))
     if leftover:
         raise RuntimeError(f"could not clear dangling type name(s): {', '.join(leftover)}")
 
@@ -5184,12 +5209,19 @@ def _refuse_reserved_keyword_tags(ctx, op: dict[str, Any], named_types) -> None:
     )
 
 
+def _scoped_key(name: str) -> Any:
+    if "::" not in name:
+        return name
+    parts = _split_qualified_name(name)
+    return bn.QualifiedName(parts) if len(parts) > 1 else name
+
+
 def _definition_key(bv: Any, name: str) -> Any:
     """Keep an existing flat user definition addressable. Never create a
     second, indistinguishably printed type alongside it."""
     if "::" not in name or bv.get_type_by_name(name) is not None:
         return name
-    return bn.QualifiedName(_split_qualified_name(name))
+    return _scoped_key(name)
 
 
 def _repair_flat_definition(bv: Any, name: str) -> None:
@@ -5216,16 +5248,28 @@ def _repair_flat_definition(bv: Any, name: str) -> None:
 def _scope_type_references(bv: Any, type_obj: Any) -> Any:
     """The platform parser has no view. Rewrite its flat references via
     BN's own type-tree operation, not by editing C text or rebuilding types."""
+    seen: set[int] = set()
+    replacements: dict[tuple[str, Any], Any] = {}
     for ref in _iter_type_references(type_obj):
         reference = ref.name
         name = str(reference)
         if ("::" not in name or getattr(ref, "type_id", None)
                 or (not isinstance(reference, str) and len(reference.name) != 1)):
             continue
-        key = _definition_key(bv, name)
-        if isinstance(key, str):
+        # BN replaces all uses of one native reference, not all references
+        # with equal names. Two separately parsed fields can have distinct
+        # handles; a shared reference can have several Python wrappers.
+        handle = ctypes.addressof(ref.ntr_handle.contents)
+        if handle in seen:
             continue
-        scoped = bn.Type.named_type_reference(ref.named_type_class, key, type_id="")
+        seen.add(handle)
+        identity = (name, ref.named_type_class)
+        if identity not in replacements:
+            key = _definition_key(bv, name)
+            if isinstance(key, str):
+                continue
+            replacements[identity] = bn.Type.named_type_reference(ref.named_type_class, key, type_id="")
+        scoped = replacements[identity]
         type_obj = type_obj.with_replaced_named_type_reference(ref, scoped)
     return type_obj
 
@@ -5377,21 +5421,13 @@ def _op_types_declare(ctx, bv, op: dict[str, Any]):
     defined_types = {}
     defined_type_layouts = {}
     before_defined_types = {}
+    qualified_definitions = {}
     for name, _type_obj in named_types:
         existing = ctx._current_type_entry(bv, str(name))
         before_defined_types[str(name)] = existing["decl"] if existing is not None else None
     if not reference_only:
         for name, _ in named_types:
             _repair_flat_definition(bv, name)
-        named_types = [(name, _scope_type_references(bv, ty)) for name, ty in named_types]
-        definitions = [(_definition_key(bv, name), ty) for name, ty in named_types]
-        # Register all names together so a recursive or forward reference
-        # receives the correct ID on the first declaration, not the second.
-        if hasattr(bv, "define_user_types"):
-            bv.define_user_types(definitions, None)
-        else:
-            for key, type_obj in definitions:
-                bv.define_user_type(key, type_obj)
         # #993 item 2: BN imports a library type the parser needed BY VALUE and
         # leaves one only pointed at dangling; import both on purpose (the
         # batch reports what came in). A preview imports nothing: its parse runs
@@ -5399,12 +5435,23 @@ def _op_types_declare(ctx, bv, op: dict[str, Any]):
         # uses; one it parses anyway (a tag only pointed at) is refused here.
         previewing = _PREVIEW_PARSE.get()
         needed = _import_referenced_library_types(
-            bv, [type_obj for _, type_obj in named_types], apply=not previewing)
+            bv, named_types, apply=not previewing)
         if previewing and needed:
             raise OperationFailure(
                 "unsupported", _preview_library_refusal(bv, needed),
                 requested=_operation_requested(ctx, op),
                 observed={"library_types": needed, "imported": False})
+        named_types = [(name, _scope_type_references(bv, ty)) for name, ty in named_types]
+        definitions = [(_definition_key(bv, name), ty) for name, ty in named_types]
+        qualified_definitions = {str(key): tuple(key.name) for key, _ in definitions
+                                 if not isinstance(key, str)}
+        # Register all names together so a recursive or forward reference
+        # receives the correct ID on the first declaration, not the second.
+        if hasattr(bv, "define_user_types"):
+            bv.define_user_types(definitions, None)
+        else:
+            for key, type_obj in definitions:
+                bv.define_user_type(key, type_obj)
     # Read back only once everything is defined: a type rendered while a name it
     # uses was still missing (`void (*)(Leaf*)` before `struct Leaf` lands) reads
     # differently afterwards, and verification compares against the final view.
@@ -5422,6 +5469,7 @@ def _op_types_declare(ctx, bv, op: dict[str, Any]):
         "defined_types": defined_types,
         "defined_type_layouts": defined_type_layouts,
         "before_defined_types": before_defined_types,
+        **({"qualified_definitions": qualified_definitions} if qualified_definitions else {}),
         **({"qualified_bindings": qualified_bindings} if qualified_bindings else {}),
         "count": 0 if reference_only else len(defined_types),
         "parsed_functions": [name for name, _ in parsed["functions"]],
