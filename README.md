@@ -282,8 +282,12 @@ Every command supports:
 - `--format ndjson`
 - `--out <path>`
 
-Interactive read commands and `plugin install` / `skill install` (and their `uninstall` counterparts) default to `text`. Other setup and export commands default to `json`.
+Reads default to `text`. Mutations such as `symbol rename` print a compact text status by default; use `--format json --summary` for a structured status or `--format json` for the full result.
 Add `--format json` when you need stable fields for automation or piping into structured tooling.
+
+`bn capabilities --format json` lists each command's `default_format` and `output` controls: `formats`, `out`, `estimate_output`, `paged` (both `--limit` and `--offset`), and `slice_flags` such as `--lines`. These describe the command, not every combination of flags. For example, `strings --count` returns a single answer and refuses paging, while `disasm --count N` selects a window.
+
+Where supported, `--estimate-output` runs the read and reports its size instead of printing or saving the result. It cannot be combined with `--out`. The estimate includes a `rerun` hint when applicable; counts and aggregate summaries need no smaller page.
 
 Examples:
 

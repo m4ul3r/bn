@@ -850,6 +850,9 @@ def _build_from_commands(root: BnArgumentParser) -> None:
             ),
         )
 
+    # Let capabilities inspect this exact parser tree without building it again.
+    root.set_defaults(_command_parsers=node_parsers)
+
 
 def _render_result(
     value: Any,
@@ -1410,6 +1413,12 @@ def _slice_hint_for_args(args: argparse.Namespace, fmt: str) -> str | None:
     """The derived remedy for the invocation in *args* -- no parser walk."""
     flags = tuple(getattr(args, "_slice_flags", ()))
     accepted = {option for option, _ in flags}
+    if getattr(args, "_aggregate_mode", None):
+        # One aggregate has no smaller page. An estimate needs no rerun;
+        # for an actual spill only the file remedy still applies.
+        if getattr(args, "estimate_output", False):
+            return None
+        accepted.intersection_update(("--out",))
     used = {
         option for option, dest in flags
         # A store_true default (False) and an unset value (None) both mean "the
@@ -1769,6 +1778,9 @@ def _refuse_count_only_slices(args: argparse.Namespace, *, command: str,
             f"{', '.join(offenders)} would be silently ignored. Drop {mode} for "
             f"the paged list, or drop the flags for the {noun}."
         )
+    # Record the handler's decision, not the spelling: `disasm --count N`
+    # is a window and mutation --summary is not a list aggregate.
+    args._aggregate_mode = mode
 
 
 def read_text_input(path: Path, *, what: str, hint: str | None = None) -> str:
