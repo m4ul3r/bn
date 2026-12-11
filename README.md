@@ -492,11 +492,15 @@ Mutation results now distinguish:
 
 When verification fails, JSON output also includes `requested` and `observed` state for the failed op.
 
+For a failed reversible edit, `--verbose` distinguishes an apply failure from a verification failure and warns if the rollback itself failed. When the bridge identifies the failed phase, detailed JSON reports `failure_phase` (`apply` or `verification`).
+
 Any status above other than `verified`/`noop` puts a mutation at exit code `3`. Exit `4` is the separate "unverifiable" case: the call did not fail, but its compact summary reports `measured: false` because the counts could not be derived — the result carried no `results[]` rows to derive them from *and* the command registered no summary of its own to count with, or a field they are derived from arrived in a shape no value reads out of and was refused, and disclosed by name, rather than read as a zero. The summary then also sets a fail-safe `dirty_after: true` and a `first_error` explaining that the counts are unknown. `4` is distinct from `3` (a failure, which still wins when both apply) and from `0`, so a script that only checks `$?` cannot read an unconfirmed write as a clean success. The rule is keyed on `measured: false` rather than on the kind of call, so a `--preview` that comes back unmeasured is `4` as well — nothing was applied there, and what could not be confirmed is what *would* have landed. A command that reports through its own counters instead of `results[]` — `bn project link`, for example — registers a compact summary that counts them and is measured exactly when they read, so it exits `0` on success like any other. One whose counter arrives in a shape no count reads out of is refused and disclosed by name rather than read as a zero, which leaves that run `measured: false` and exit `4` like any other unmeasured one: counting from its own source is a different measurement source, not a guarantee of measurement. A measured all-`noop` is `0` too.
 
 `bn types declare` now uses Binary Ninja's source parser when available. When you pass `--file`, the CLI also forwards the source path so relative includes resolve the same way they would during header import in the GUI.
 
 If a declaration parses no named types to persist (including function/extern-variable-only source), `types declare` refuses it as `invalid_request` with exit `3`; the parser-outcome reason appears in `first_error` and the default status output. A genuine idempotent named declaration remains `noop` only when its named types resolve in the live database.
+
+Name each data member: `struct Card { int; };` is refused rather than replacing `Card` with an empty type. An intentional `struct Card {};` remains valid.
 
 `bn local list` and `bn function info` return stable `local_id` values for parameters and locals. Prefer those IDs for `bn local rename` and `bn local retype`; legacy name-based targeting still works for compatibility.
 

@@ -370,7 +370,25 @@ def _preview_import_refusal(bv, text: str, exc: BaseException, *,
 def _parse_declaration_source(ctx, bv, declaration: str, *, source_path: str | None = None):
     parse_result = None
     platform = getattr(bv, "platform", None)
-    if platform is not None and hasattr(platform, "parse_types_from_source"):
+    # `struct S { int; };` parses as an empty structure and can silently
+    # replace a populated S. Promote only Clang's missing-declaration warning:
+    # empty bodies, forward declarations and method-only classes are valid.
+    # Platform.parse_types_from_source has no options parameter; its type
+    # container does. Keep the same diagnostic on the view fallback (#1136).
+    options = ["-Werror=missing-declarations"]
+    container = getattr(platform, "type_container", None)
+    if container is not None:
+        parsed, _ = container.parse_types_from_source(
+            declaration, source_path or "sources.hpp", options=options,
+            include_dirs=[_declaration_include_root(source_path)] if source_path else None,
+            import_dependencies=False,
+        )
+        if parsed is not None:
+            return {
+                key: [(str(entry.name), entry.type) for entry in getattr(parsed, key)]
+                for key in ("types", "variables", "functions")
+            }
+    elif platform is not None and hasattr(platform, "parse_types_from_source"):
         kwargs: dict[str, Any] = {}
         if source_path:
             kwargs["filename"] = source_path
@@ -391,12 +409,12 @@ def _parse_declaration_source(ctx, bv, declaration: str, *, source_path: str | N
                 # (and its original line numbers) in diagnostics from that parser.
                 source = f"#line 1 {json.dumps(source_path)}\n{declaration}"
                 parse_result = bv.parse_types_from_string(
-                    source, include_dirs=[_declaration_include_root(source_path)],
+                    source, options=options, include_dirs=[_declaration_include_root(source_path)],
                     **_parse_import_kwargs(),
                 )
             else:
                 parse_result = bv.parse_types_from_string(
-                    declaration, **_parse_import_kwargs())
+                    declaration, options=options, **_parse_import_kwargs())
         except Exception as exc:
             refusal = _preview_import_refusal(bv, declaration, exc)
             if refusal is not None:
@@ -2903,6 +2921,7 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
                 "preview": preview,
                 "success": False,
                 "committed": False,
+                "failure_phase": "apply",
                 "rolled_back": reverted,
                 "message": message,
                 "results": _mark_unverified_results(ctx, results, result_note, status=result_status)
@@ -3079,6 +3098,10 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
                 # present regardless of outcome.
                 "rolled_back": restored if (preview or failed) else False,
             }
+            if failed:
+                # A verifier can raise any OperationFailure, including an
+                # unsupported request. Its status alone cannot name the phase.
+                result["failure_phase"] = "verification"
             if proto_residue:
                 # Structured disclosure of the unclearable has_user_type override, in
                 # addition to success:false / rolled_back:false (#630).

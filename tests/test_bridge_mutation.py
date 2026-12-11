@@ -154,7 +154,8 @@ def test_mutation_refused_on_quick_view_before_any_analysis(monkeypatch):
     bridge._quick_loaded_views.discard(bv)
 
 
-def test_mutation_reverts_on_verification_failure(monkeypatch):
+@pytest.mark.parametrize("status", ["verification_failed", "unsupported"])
+def test_mutation_reverts_on_verification_failure(monkeypatch, status):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     bv = _FakeMutationBV()
@@ -182,7 +183,7 @@ def test_mutation_reverts_on_verification_failure(monkeypatch):
         "_verify_operation",
         lambda ctx, bv, result: {
             **result,
-            "status": "verification_failed",
+            "status": status,
             "message": "Live rename verification failed at 0x401000",
         },
     )
@@ -191,6 +192,7 @@ def test_mutation_reverts_on_verification_failure(monkeypatch):
         {"op": "rename_symbol", "identifier": "sub_401000", "new_name": "player_update"}])
 
     assert result["success"] is False
+    assert result["failure_phase"] == "verification"
     assert result["committed"] is False
     assert _has_event(bv, "revert")
     assert not _has_event(bv, "commit")
@@ -6648,6 +6650,7 @@ def test_set_comment_refuses_an_unmapped_address_781(monkeypatch):
     result = _commit_mutation(monkeypatch, instance, bv, [
         {"op": "set_comment", "address": "0xdead0000", "comment": "note"}])
     row = result["results"][0]
+    assert result["failure_phase"] == "apply"
     assert row["status"] == "invalid_request", row
     assert "not mapped" in row.get("message", "")
 

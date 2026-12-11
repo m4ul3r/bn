@@ -177,6 +177,50 @@ def test_types_declare_refuses_source_without_named_types(monkeypatch):
     assert bv.defined == []
 
 
+@pytest.mark.parametrize("from_file", [False, True])
+def test_types_declare_refuses_missing_member_before_overwriting_layout(monkeypatch, tmp_path, from_file):
+    """BN normally accepts `int;` and returns an empty structure on both parsers."""
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    original = _FakeType("struct Card", width=4, members=[_FakeMember(0, "value", "int")])
+    empty = _FakeType("struct Card", width=1, members=[])
+
+    class _Container:
+        def parse_types_from_source(self, source, filename, *, options, **kwargs):
+            if "int;" in source and "-Werror=missing-declarations" in options:
+                return None, ["declaration does not declare anything"]
+            entry = types.SimpleNamespace(name="Card", type=empty)
+            return types.SimpleNamespace(types=[entry], variables=[], functions=[]), []
+
+    class _View(_FakeBV):
+        platform = types.SimpleNamespace(
+            type_container=_Container(),
+            parse_types_from_source=lambda *a, **kw: _ParseResult(types={"Card": empty}),
+        )
+
+        def parse_types_from_string(self, source, *, options=(), **kwargs):
+            if "int;" in source and "-Werror=missing-declarations" in options:
+                raise SyntaxError("declaration does not declare anything")
+            return _ParseResult(types={"Card": empty})
+
+        def define_user_type(self, name, type_obj):
+            self.types[str(name)] = type_obj
+
+    bv = _View(types_={"Card": original})
+    op = {"op": "types_declare", "declaration": "struct Card { int; };"}
+    if from_file:
+        op["source_path"] = str(tmp_path / "cards.h")
+    with pytest.raises(bridge.OperationFailure) as exc:
+        instance._op_types_declare(bv, op)
+    assert exc.value.status == "invalid_request"
+    assert "declaration does not declare anything" in exc.value.message
+    assert bv.get_type_by_name("Card") is original
+
+    # Explicit empty definitions, including ones with comments, remain legal.
+    instance._op_types_declare(bv, {**op, "declaration": "struct Card { /* empty */ };"})
+    assert bv.get_type_by_name("Card").members == []
+
+
 def test_types_declare_refuses_a_partially_dropped_declaration_760(monkeypatch):
     """#760: the platform parser discards a declaration whose name collides with a
     built-in type WITHOUT raising, so a multi-declaration string defined one type,
@@ -878,7 +922,7 @@ def test_function_pointer_parameter_tags_are_references_not_void_types(monkeypat
     forward_stub = _FakeType("struct", width=0, members=[])
     parses = []
 
-    def parse_types_from_string(text):
+    def parse_types_from_string(text, **kwargs):
         parses.append(text)
         return types.SimpleNamespace(types={"Leaf": forward_stub}, variables={}, functions={})
 
@@ -1652,7 +1696,7 @@ def test_preview_parse_imports_nothing_and_names_what_bn_refused_1012(monkeypatc
     bv.type_libraries = [_Library()]
     calls = []
 
-    def parse_types_from_string(text, **kwargs):
+    def parse_types_from_string(text, *, options=None, **kwargs):
         calls.append(kwargs)
         if kwargs.get("import_dependencies") is False:
             raise SyntaxError("warning: <unknown>: Parse succeeded, but parsed types reference "
