@@ -2190,7 +2190,11 @@ def test_session_restart_project_auto_link_outcome(monkeypatch, capsys, link, ex
     assert replay.get("auto_link_failed", False) is bool(expected_rc)
 
 
-@pytest.mark.parametrize("result", [[], {"loaded": True, "link": []}])
+@pytest.mark.parametrize("result", [
+    [], {"loaded": True, "link": []},
+    {"link": {"status": []}}, {"link": {"status": {}}},
+    {"link": {"success": "false"}},
+])
 def test_session_restart_malformed_project_load_is_partial(monkeypatch, capsys, result):
     _restart_project_fixture(monkeypatch, meta=_PROJECT_META, rows=_PROJECT_ROWS)
     inner = bn.cli.send_request

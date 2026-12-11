@@ -1959,7 +1959,14 @@ def _project_load_link_failed(result: Any) -> bool:
         return False
     if not isinstance(link, dict):
         raise BridgeError("malformed project_load result: expected an object for link")
-    return project_auto_link_failed(link.get("status"), link.get("success"))
+    status, success = link.get("status"), link.get("success")
+    if project_auto_link_failed(status, success):
+        return True
+    if status is not None and not isinstance(status, str):
+        raise BridgeError("malformed project_load result: expected a string for link.status")
+    if success is not None and not (isinstance(success, int) and success in (0, 1)):
+        raise BridgeError("malformed project_load result: expected a boolean for link.success")
+    return False
 
 
 def _require_headless_lifecycle(inst: Any) -> None:

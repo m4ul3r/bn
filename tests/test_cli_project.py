@@ -1857,7 +1857,11 @@ def test_project_load_no_link_skipped_and_successful_link_exit_zero(
     assert calls[0]["params"]["link"] is not no_link
 
 
-@pytest.mark.parametrize("result", [[], {"loaded": True, "link": []}])
+@pytest.mark.parametrize("result", [
+    [], {"loaded": True, "link": []},
+    {"link": {"status": []}}, {"link": {"status": {}}},
+    {"link": {"success": "false"}},
+])
 @pytest.mark.parametrize("output_format", ["text", "json"])
 def test_project_load_malformed_reply_exits_two(
         fake_transport, monkeypatch, capsys, result, output_format):
