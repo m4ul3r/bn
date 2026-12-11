@@ -2663,6 +2663,8 @@ def _fanout_call(
     explicit_target = bool(fan_target) and not getattr(
         args, "_sticky_target", False
     )
+    if explicit_target and is_bare_view_id(fan_target):
+        raise BridgeError(VIEW_ID_NOTE)
     if fan_instances:
         instance_ids = [instance_selector(inst) for inst in list_instances()]
         if not instance_ids:
@@ -2760,6 +2762,10 @@ def _fanout_call(
                     sub, require_target=require_target,
                     allow_implicit_target=allow_implicit_target,
                 )
+            elif is_bare_view_id(target):
+                # Legacy listings can supply only a selector, without a
+                # qualified target_id. Never send a bare number back to them.
+                raise BridgeError(VIEW_ID_NOTE)
             response = _request_with_regex_fallback(
                 args, op, request_params,
                 query=regex_fallback_query,

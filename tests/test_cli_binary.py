@@ -416,6 +416,70 @@ def test_target_summary_text_shows_analysis_progress_when_active():
     assert "analysis progress:" not in initial
 
 
+@pytest.mark.parametrize("survey,source,pin", [
+    ("--all-targets", "env", "2"),
+    ("--all-targets", "pin", "alpha"),
+    ("--all-instances", "pin", "2"),
+    ("--all-instances", "env", "alpha"),
+    ("--all-instances", "env", "missing"),
+])
+def test_target_info_survey_reads_each_listed_view(
+        tmp_session, monkeypatch, capsys, survey, source, pin):
+    """Check what the bridge actually read, not just the CLI's row labels."""
+    from _bridge_fakes import _FakeFileBV, _load_bridge, _register_views
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    _register_views(bridge, *(_FakeFileBV(f"/samples/{name}", session_id=str(i))
+                              for i, name in enumerate(("alpha", "beta", "gamma"), 1)))
+    instances = [_fake_bridge_instance("lab"), _fake_bridge_instance("other", pid=222)]
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: instances)
+    if source == "env":
+        monkeypatch.setenv("BN_TARGET", pin)
+    else:
+        bn.session_state.update(target=pin)
+
+    def send(op, *, params, target=None, instance_id=None, **kwargs):
+        reply = instance.dispatch({"op": op, "params": params, "target": target})
+        if not reply["ok"]:
+            raise bn.cli.BridgeError(reply["error"])
+        if op == "list_targets":
+            # Even duplicate or missing display selectors cannot override IDs.
+            first, second, third = reply["result"]
+            second["selector"] = first["selector"]
+            third.pop("selector")
+            if instance_id == "lab":
+                reply["result"] = [first, second]
+            elif instance_id == "other":
+                reply["result"] = [third]
+        return reply
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    argv = ["target", "info", "--verbose", "--format", "json"]
+    assert bn.cli.main([*argv, survey]) == 0
+    rows = json.loads(capsys.readouterr().out)["instances"]
+    assert sorted(row["result"]["basename"] for row in rows) == ["alpha", "beta", "gamma"]
+    assert all(row["target"] == row["result"]["target_id"] for row in rows)
+    if survey == "--all-instances":
+        assert [row["instance"] for row in rows] == ["lab", "lab", "other"]
+
+    # Outside a survey, a chosen selector must still reach the same binder.
+    assert bn.cli.main(["-t", "beta", *argv]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["basename"] == "beta" and "segments" in info
+
+
+def test_target_info_survey_never_replays_a_bare_view_number(fake_transport, capsys):
+    calls = fake_transport({"list_targets": {"ok": True, "result": [{"selector": "2"}]}})
+    argv = ["target", "info", "--all-targets"]
+    assert bn.cli.main([*argv, "-t", "2"]) == 2
+    assert "view_id is process-local" in capsys.readouterr().err
+    assert calls == []
+    assert bn.cli.main(argv) == 2
+    assert "view_id is process-local" in capsys.readouterr().out
+    assert [call["op"] for call in calls] == ["list_targets"]
+
+
 def test_target_info_command_text_carries_the_annotation_block(fake_transport, capsys):
     """#793 through the COMMAND, not the renderer.
 

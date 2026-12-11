@@ -460,7 +460,8 @@ def _target_info(args: argparse.Namespace) -> int:
     return _call(
         args,
         "target_info",
-        {"selector": args.target, "verbose": bool(args.verbose)},
+        # The envelope carries the resolved target, which changes per survey row.
+        {"verbose": bool(args.verbose)},
         require_target=True,
         # #793: the text view carries the annotation counts/provenance block too.
         text_renderer=_render_target_info_text_with_annotations,
