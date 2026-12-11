@@ -33,6 +33,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
+from . import target_hint
 from .paths import (
     bridge_registry_path, bridge_socket_path, cache_home, default_cache_home,
     ensure_private_dir, instances_dir, project_root,
@@ -40,7 +41,7 @@ from .paths import (
 )
 from .proc_identity import PinUnavailable, identity_verdict, pin_process
 from .socket_evidence import path_has_bound_socket
-from .target_hint import instance_id_option, instance_option, is_bare_view_id, positional_selector
+from .target_hint import instance_id_option, instance_option, positional_selector
 
 
 class BridgeError(RuntimeError):
@@ -1857,7 +1858,7 @@ def _normalize_target(row: Any) -> None:
     # An older bridge can advertise `2` for a file named `2`. The new CLI
     # rejects that spelling even while the old bridge is still running. Use
     # the bridge's own qualified fallback, never another filename guess.
-    if isinstance(row, dict) and row.get("target_id") and is_bare_view_id(row.get("selector")):
+    if isinstance(row, dict) and row.get("target_id") and target_hint.is_bare_view_id(row.get("selector")):
         row["selector"] = row["target_id"]
 
 
