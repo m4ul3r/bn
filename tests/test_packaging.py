@@ -108,7 +108,7 @@ def test_wheel_excludes_python_bytecode_from_bridge_package(tmp_path):
     assert any(name == "bn_agent_bridge/plugin.json" for name in names)
     expected_data = {
         "bn/SKILL.md",
-        "bn/reference/reading.md",
+        "bn/reference/install.md",
         "bn-projects/SKILL.md",
     }
     shipped_data = {

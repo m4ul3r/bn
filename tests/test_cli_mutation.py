@@ -310,9 +310,8 @@ def test_mutation_summary_transforms_are_idempotent():
 
 
 def test_a_generic_mutation_whose_revert_failed_reports_changed_unknown(monkeypatch):
-    """#693 round 2: "a revert that failed makes `changed_count` unknown" is
-    stated of the ONE compact-status schema in
-    `skills/bn/reference/mutating.md`, so the rule lives in the shared builder
+    """#693 round 2: "a revert that failed makes `changed_count` unknown" holds
+    for the ONE compact-status schema, so the rule lives in the shared builder
     beside the `dirty_after` clause that reads the same two fields.
 
     Driven from the GENERIC producer (`mutation_engine._mutation` with its
@@ -1367,8 +1366,8 @@ _OUTPUT_COMBINATIONS = {
 @pytest.mark.parametrize("expected", sorted(_CLASSIFICATIONS))
 def test_no_output_flag_can_turn_a_nonzero_classification_into_zero(
         monkeypatch, tmp_path, capsys, expected):
-    """The sentence `skills/bn/reference/mutating.md` states about output flags,
-    measured rather than asserted in prose.
+    """The output-flag exit-code contract, measured rather than asserted in
+    prose.
 
     Round 15 measured the old sentence -- "No combination changes the exit code"
     -- FALSE: the same reply exits 0 under the default status line and 2 under

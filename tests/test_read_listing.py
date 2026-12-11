@@ -707,8 +707,8 @@ def test_duplicate_start_counts_follow_the_named_filter_757(monkeypatch):
     `--min-size` (an unreadable extent reads as 0, so the floor drops the
     unsized twin of every unresolved pair) and under `--named` (the two records
     land in different partitions), leaving a row whose extent was never
-    comparable rendered exactly like a resolved one -- which
-    `reading.md` tells the reader means the larger extent won.
+    comparable rendered exactly like a resolved one -- which a reader takes
+    to mean the larger extent won.
     """
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
@@ -1120,41 +1120,6 @@ def test_duplicate_start_counts_are_scoped_to_the_total_not_the_page_757(monkeyp
     assert searched["duplicate_starts_unresolved"] == 1
 
 
-def _entry_region(lines: list[str], index: int) -> str:
-    """The markdown list item beginning at *index*: that line and everything
-    printed before the next one opens.
-
-    Three narrower rules have already been defeated -- the first line only
-    (round 6), stopping at the first blank or `#`-prefixed line (round 7), and
-    stopping at a real ATX heading, which let `###### note: <lie>` sit
-    directly under the entry and outside the compared region (round 8). A
-    reader sees whatever is printed between the two bullets, so whatever is
-    printed between the two bullets IS the entry. Split out of the reader
-    below so the rule itself can be pinned on input the reference does not
-    have to contain (round 9: reverting it left the guard green).
-    """
-    region = [lines[index]]
-    for nxt in lines[index + 1:]:
-        if nxt.startswith("- "):
-            break
-        region.append(nxt)
-    return "\n".join(region)
-
-
-def _duplicate_starts_bullet() -> str:
-    """The duplicate-start-disclosure entry of `skills/bn/reference/reading.md`."""
-    reference = (Path(__file__).resolve().parent.parent
-                 / "skills" / "bn" / "reference" / "reading.md")
-    lines = reference.read_text(encoding="utf-8").splitlines()
-    starts = [i for i, line in enumerate(lines)
-              if "duplicate_starts_unresolved" in line]
-    assert starts, "reading.md carries no duplicate-start bullet"
-    assert len(starts) == 1, (
-        "more than one line of reading.md names the disclosure key, so the "
-        f"entry is no longer identifiable: lines {[i + 1 for i in starts]}")
-    return _entry_region(lines, starts[0])
-
-
 def _publishes_duplicate_starts(payload) -> bool:
     """Does this payload disclose a duplicated start ANYWHERE in JSON?
 
@@ -1255,12 +1220,7 @@ def _measure_duplicate_start_disclosure(bridge, instance, monkeypatch) -> dict:
     review has found this entry wrong about.
 
     Two things, because they are the two a reader has to get right: what a
-    duplicated start does to the ROWS, and what it does to the COUNTS. The
-    BEHAVIOUR is pinned here in full; the reference entry rendered from this
-    dict by `_render_duplicate_starts_bullet` states only the envelope
-    contract, because nine rounds proved every per-shape sentence false on
-    some shape. Reducing the PROSE is not reducing the pin: everything below
-    is still measured off the bridge and still asserted.
+    duplicated start does to the ROWS, and what it does to the COUNTS.
 
     The populations below are the measurement's whole claim surface. Every
     one of them satisfies the same two invariants -- a group whose extents
@@ -1429,119 +1389,14 @@ def _measure_duplicate_start_disclosure(bridge, instance, monkeypatch) -> dict:
     }
 
 
-#: Identifier-shaped words anywhere in the render, quoted or not:
-#: snake_case, kebab-case and camelCase alike. Round 8 shipped an invented
-#: `duplicate_starts_phantom` past a backtick-only check by not quoting it,
-#: and round 9 shipped `duplicateStartsPhantom` and
-#: `duplicate-starts-phantom` past a snake_case-only one. The render is also
-#: required to be ASCII, which is what closes the homoglyph spelling.
-_IDENTIFIER_TOKEN = re.compile(
-    r"\b[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)+\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b")
-
-
-def _render_duplicate_starts_bullet(m: dict) -> str:
-    """The reference entry, RENDERED from the measured envelope.
-
-    Nine review rounds pinned this bullet, and each repair that ADDED a
-    clause became the next round's blocker: a substring list, a paired claim
-    inventory, sentence completeness, a residue rule, byte equality against a
-    hand-written constant, then two reductions. The defect never moved -- a
-    clause generalised from the fixture behind it. "Naming a dropped record
-    returns nothing" was true only of records with distinct names; "under a
-    size floor an unranked address keeps the record that passes" was true
-    only of one threshold. The behaviour has more shapes than a sentence can
-    carry (ranked, unranked, shared name, tied extent, row filtered, paged,
-    and their combinations), so every per-shape claim is a liability.
-
-    The operator's terminal ruling, applied here: the entry states the
-    ENVELOPE CONTRACT and nothing else. That a start address can carry more
-    than one Function record, and that the answer discloses it through the
-    two counts named exactly, in JSON and in text alike. Which record an
-    answer keeps, whether a dropped one is reachable by name, what a row
-    filter or a page does to the counts, what a tie does, any per-shape
-    quantity: deleted, not reworded. A reader who needs one of those reads
-    the answer, which is measured. "The entry does not explain X" is that
-    ruling, not a defect.
-
-    What this guard catches, exactly:
-
-    * a reference edited without this template, or this template edited
-      without the reference: the shipped list item must EQUAL this render,
-      byte for byte, over the WHOLE item (`_entry_region`: its continuation
-      lines, indented paragraphs and lazy headings included, up to the next
-      list item);
-    * an identifier-shaped or backticked token the measurement did not
-      produce, in any spelling -- snake_case, kebab-case, camelCase
-      (`_IDENTIFIER_TOKEN`) or a non-ASCII homoglyph (the ASCII assertion) --
-      with no hand-written vocabulary left to exempt one;
-    * any digit but the issue's;
-    * a renamed count key, or an inverted parity clause: both are read off
-      the measurement, so the render moves with the bridge and the reference
-      must follow.
-
-    What it does NOT catch, and nothing here does:
-
-    * this template and the reference edited TOGETHER -- a hedge, a
-      contradicting parenthetical, a false sentence built from measured
-      vocabulary, or the consistent DELETION of a true clause. The reduction
-      is what shrinks this: two sentences of envelope contract are a much
-      smaller surface to write a falsehood onto than the six clauses of
-      per-shape behaviour they replaced;
-    * prose OUTSIDE this list item -- a sibling bullet immediately above or
-      below it renders adjacent to the entry and is not this entry;
-    * a shape the measurement below does not cover. That is the residual the
-      reduction is an answer to, not a gap it closes.
-    """
-    keys = " / ".join(f"`{k}`" for k in m["count_keys"])
-    parity = ("and every text face that answer reaches discloses it too"
-              if all(discloses is publishes for _, publishes, discloses in m["parity"])
-              else "and a text face can stay silent about it")
-    return (
-        "- **Duplicate function start addresses are disclosed (#757).** Binary "
-        "Ninja can hold more than one Function record for one start address. "
-        f"Where an answer holds such an address it publishes {keys}, {parity}. "
-        "This entry states no more than that on purpose: every summary of what "
-        "the collapse does to a given answer has been false on some shape of "
-        "it, so the answer carries that truth and this page does not restate "
-        "it."
-    )
-
-
-def test_reading_reference_states_the_duplicate_start_rule_the_bridge_applies_757(monkeypatch):
-    """The reference entry has to be what the bridge does -- so it is rendered
-    from a measurement of the bridge, and the file must match.
-
-    Rounds 3-6 each removed one false claim from this entry and shipped its
-    mirror image, because the guard was always derived from the prose: a
-    substring list, then paired claims, then sentence completeness, then a
-    token-residue rule, then byte equality against a hand-written pin. Round 7
-    reproduced the end state of that arms race -- a plainly false, token-free
-    clause shipped GREEN when the entry and its pin were edited consistently.
-
-    The answer is not a sixth rule, and after nine rounds it is not a smaller
-    behavioural claim either: the entry now states the ENVELOPE CONTRACT
-    only -- that a start address can carry more than one record, and that the
-    answer discloses it through the two counts, in JSON and in text alike.
-    Every per-shape clause (which record wins, naming, filters, paging, ties)
-    is deleted, because each of rounds 7, 8 and 9 filed a blocker on the
-    clause the round before had ADDED. The BEHAVIOUR those clauses described
-    is not unpinned by that: it is measured and asserted in full below. The
-    `_entry_region` rule, the publication predicate and the command-composed
-    summary face are each pinned here too, because reverting them was
-    invisible.
-    """
+def test_duplicate_start_rows_counts_and_disclosure_agree_757(monkeypatch):
+    """What a duplicated start address does to an answer, measured off the
+    bridge over every shape review found: which rows survive, what the two
+    counts say, and that every text face discloses exactly when its payload
+    publishes."""
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     m = _measure_duplicate_start_disclosure(bridge, instance, monkeypatch)
-
-    # --- THE REGION RULE ------------------------------------------------
-    # Everything printed between this list item and the next one, whatever it
-    # looks like: a heading, a lazy `#` line, a blank line, an indented
-    # paragraph. Pinned on synthetic input because the reference contains
-    # none of them, which is why reverting the rule was invisible (round 9).
-    sample = ["- entry duplicate_starts_unresolved", "###### note: lie",
-              "#757 lazy continuation", "", "  indented paragraph", "- next"]
-    assert _entry_region(sample, 0) == "\n".join(sample[:5])
 
     # --- THE ROWS, ON EVERY MEASURED SHAPE -------------------------------
     # Ranked (every extent readable AND one strictly largest): that row
@@ -1596,44 +1451,6 @@ def test_reading_reference_states_the_duplicate_start_rule_the_bridge_applies_75
     assert {p for _, p, _ in m["parity"]} == {True, False}, (
         "parity was measured in only one direction", m["parity"])
 
-    # --- THE REFERENCE IS THAT MEASUREMENT, RENDERED --------------------
-    expected = _render_duplicate_starts_bullet(m)
-    # ASCII only: a homoglyph spelling of a measured token would otherwise
-    # walk past every check below (round 9).
-    assert expected.isascii(), expected
-    # Identifiers: every identifier-shaped token in the render -- snake_case,
-    # kebab-case or camelCase, quoted or not -- has to be a key an envelope
-    # carries or a marker a row carries.
-    measured_names = m["envelope_keys"] | set(m["row_keys"]) | set(m["markers"])
-    invented = set(_IDENTIFIER_TOKEN.findall(expected)) - measured_names
-    assert not invented, (
-        f"the rendered entry names identifiers nothing produced: {sorted(invented)}"
-        f"\n{expected}")
-    # ...and every backticked token is one of those. The terminal reduction
-    # left the entry naming no command and no flag, so the hand-written
-    # vocabulary that used to be exempted here is gone with them: a backtick
-    # the measurement cannot supply is now simply wrong (#757 round 10).
-    backticked = set(re.findall(r"`([^`]+)`", expected))
-    unexplained = backticked - measured_names
-    assert not unexplained, (
-        f"the rendered entry backticks tokens nothing produced: {sorted(unexplained)}"
-        f"\n{expected}")
-    # Numbers: the issue's, and nothing else. Every per-shape quantity this
-    # entry used to state became the next round's blocker.
-    assert set(re.findall(r"\d+", expected)) == {"757"}, expected
-    # Both of the two things the entry is permitted to say are read off the
-    # measurement, so inverting either is RED: the counts by their measured
-    # names, and the parity clause by the parity actually observed.
-    for key in m["count_keys"]:
-        assert f"`{key}`" in expected, (key, expected)
-    assert ("discloses it too" in expected) is all(
-        discloses is publishes for _, publishes, discloses in m["parity"]), expected
-
-    assert _duplicate_starts_bullet() == expected, (
-        "skills/bn/reference/reading.md's duplicate-start entry is not what the "
-        "bridge measures. This entry is GENERATED from the measurement above -- "
-        "do not hand-edit it and do not add a sentence to it; replace the line "
-        "with:\n\n" + expected)
 
 # --- #792: a callsite whose HLIL statement cannot be localized ---------------
 #

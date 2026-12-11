@@ -604,6 +604,14 @@ def mangled_arg(
     return arg("--mangled", action="store_true", default=False, help=help)
 
 
+def query_args(help: str) -> list[tuple[tuple[str, ...], dict[str, Any]]]:
+    """A search pattern given positionally or as ``--query`` (#410): agents write
+    both, so every searchable list command accepts both. Resolve with
+    ``_pick(args.query, args.query_flag, ...)``."""
+    return [arg("query", nargs="?", help=help),
+            arg("--query", dest="query_flag", default=None, help="Same as the positional query")]
+
+
 def demangle_compat_arg() -> tuple[tuple[str, ...], dict[str, Any]]:
     """The retired ``--demangle`` opt-in (#196), still ACCEPTED and hidden: text
     is demangled by default since #978, so the flag changes nothing, but a script

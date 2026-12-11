@@ -13,6 +13,7 @@ cannot observe each other's cache state.
 """
 from __future__ import annotations
 
+import ast
 import contextlib
 import hashlib
 import importlib
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import types
 from pathlib import Path
 
 import bn.cli
@@ -1006,3 +1008,125 @@ def test_a_leaked_bridge_fails_the_run(tmp_path):
         with contextlib.suppress(OSError):
             proc.kill()
         proc.wait(timeout=5)
+
+
+TESTS = Path(__file__).resolve().parent
+
+# Writing to `sys.modules` without restoring it. Both write shapes AND every
+# route to the mapping, because each narrower cut was escaped by the next one:
+# first only `setdefault`, then only `sys.modules` spelled literally, while
+# `m = sys.modules; m[name] = stub`, `from sys import modules`,
+# `vars(sys)["modules"]` and `getattr(sys, "modules")` all reach the same dict.
+# Round 7 escaped it twice more: `sys.__dict__["modules"][k] = v` was a route
+# the scan did not know, and `sys.modules |= {...}` writes the mapping WHOLE
+# rather than a subscript of it, which the write side did not look for.
+#
+# So the route test accepts any `[...]["modules"]` lookup (a namespace dict by
+# any spelling), and the write test accepts the mapping itself as a target, not
+# only a subscript of it.
+#
+# `monkeypatch.setitem(sys.modules, ...)` and `MonkeyPatch.context()` pass the
+# mapping as an ARGUMENT and put it back, so they are not writes ON it and are
+# correctly invisible here.
+_SYS_MODULES_MUTATORS = frozenset({
+    "setdefault", "update", "pop", "popitem", "clear", "__setitem__", "__delitem__",
+})
+
+
+def _modules_mapping_aliases(tree: ast.Module) -> set[str]:
+    """Local names bound to the module table anywhere in *tree*."""
+    aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "sys":
+            aliases |= {alias.asname or alias.name
+                        for alias in node.names if alias.name == "modules"}
+    for _ in range(4):                       # `a = sys.modules; b = a; c = b`
+        grew = False
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign) or not _is_modules_mapping(node.value, aliases):
+                continue
+            for target in node.targets:
+                for name in ast.walk(target):
+                    if isinstance(name, ast.Name) and name.id not in aliases:
+                        aliases.add(name.id)
+                        grew = True
+        if not grew:
+            break
+    return aliases
+
+
+def _is_modules_mapping(node: ast.expr, aliases: frozenset[str] | set[str] = frozenset()) -> bool:
+    """Every expression that evaluates to the interpreter's module table."""
+    if isinstance(node, ast.Attribute) and node.attr == "modules":
+        return True                                   # sys.modules, s.modules
+    if isinstance(node, ast.Name) and node.id in aliases:
+        return True                                   # m = sys.modules
+    if (isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant) and node.slice.value == "modules"):
+        # vars(sys)["modules"], sys.__dict__["modules"], globals-style lookups:
+        # a namespace dict by any spelling. Naming the spellings one at a time
+        # is what let `sys.__dict__` through, and nothing under tests/ indexes
+        # anything else by "modules".
+        return True
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr" and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and node.args[1].value == "modules")       # getattr(sys, "modules")
+
+
+def _unrestored_sys_modules_writes(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    aliases = _modules_mapping_aliases(tree)
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _SYS_MODULES_MUTATORS
+                and _is_modules_mapping(node.func.value, aliases)):
+            yield f"{path.name}:{node.lineno} the module table .{node.func.attr}()"
+        targets: list[ast.expr] = []
+        if isinstance(node, (ast.Assign, ast.Delete)):
+            targets = list(node.targets)
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets = [node.target]
+        for target in targets:
+            if _is_modules_mapping(target, aliases):
+                # The mapping itself rather than a key of it: `sys.modules |=
+                # {...}`, `sys.modules = {...}`, `del sys.modules`. `m =
+                # sys.modules` BINDS the alias and writes nothing, so a plain
+                # name target is only a write when it is augmented in place.
+                if isinstance(node, ast.AugAssign) or not isinstance(target, ast.Name):
+                    yield f"{path.name}:{node.lineno} the module table written whole"
+            elif isinstance(target, ast.Subscript) and _is_modules_mapping(target.value, aliases):
+                yield f"{path.name}:{node.lineno} the module table written by subscript"
+
+
+def test_an_engine_stub_is_installed_only_in_a_form_that_restores():
+    """A module stub that outlives the module that installed it shadows the real
+    engine for everything collected afterwards -- four unrelated modules in this
+    suite went down that way, deterministically, as a collection error.
+
+    Two halves, because either alone is satisfiable without the other: the
+    mechanism really does restore, and no test module anywhere still writes
+    `sys.modules` in a form that does not.
+
+    The population is EVERY module under `tests/`, and every write shape. The
+    previous cut named the two modules this change happened to touch and the one
+    call shape it happened to use, so a third module's stub and a plain
+    `sys.modules[name] = ...` inside one of those two both stayed green while
+    reproducing the original defect exactly.
+    """
+    probe = "bn_absent_engine_probe"
+    assert probe not in sys.modules, "pick a name nothing has imported"
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, probe, types.ModuleType(probe))
+        assert sys.modules[probe] is not None
+    assert probe not in sys.modules, "the patched stub outlived its context"
+
+    modules = sorted(TESTS.rglob("*.py"))
+    assert len(modules) > 20, f"only {len(modules)} test modules found; check the glob"
+    leaking = sorted(write for path in modules
+                     for write in _unrestored_sys_modules_writes(path))
+    assert not leaking, (
+        "these write sys.modules with no teardown, so the entry outlives the "
+        f"module that asked for it and can break one collected later: {leaking}"
+    )

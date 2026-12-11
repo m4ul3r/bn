@@ -8352,8 +8352,8 @@ def test_a_reload_failure_names_the_database_it_tried_857(capsys):
 def test_the_degraded_rehomed_save_also_discloses_a_collision_857(monkeypatch, tmp_path):
     """#857 r6 minor: the degraded `rehomed` return got its collision probe in the
     round-5 pass but was pinned only by a throwaway probe. It writes a real file
-    and can land on another open target exactly like the clean path, and
-    runtime.md states the disclosure unconditionally, so it is asserted here.
+    and can land on another open target exactly like the clean path, and the
+    disclosure is unconditional, so it is asserted here.
 
     `_RestoreFailSaveBV` is the repo's fake for this shape: `create_database`
     succeeds and re-homes, and the restore afterwards raises."""

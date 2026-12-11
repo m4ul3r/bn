@@ -701,8 +701,8 @@ _COLOR_FORCING_VARS = ("FORCE_COLOR", "CLICOLOR_FORCE", "PYTHON_COLORS")
 #: the per-test and per-session gates cannot scrub different sets:
 #:
 #: - the color-forcing trio above;
-#: - `BN_INSTANCE`, which is "the same effect as always passing -i"
-#:   (runtime.md) and silently redirects instance resolution for any test that
+#: - `BN_INSTANCE`, which has "the same effect as always passing -i" and
+#:   silently redirects instance resolution for any test that
 #:   does not pin one -- most visibly `session stop`'s no-sticky-fallback
 #:   guard (#588), which an ambient value bypasses exactly like an explicit -i.
 #: - `BN_SPILL_TOKENS`, the opt-in spill threshold (#409): an ambient value
