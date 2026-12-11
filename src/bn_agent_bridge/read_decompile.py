@@ -2448,6 +2448,9 @@ def _cfg_window(value: str) -> tuple[int, int]:
         lo, hi = _parse_address(start), _parse_address(end)
         if 0 <= lo < hi:
             return lo, hi
+    except OperationFailure as exc:
+        raise OperationFailure(exc.status, f"--address-window: {exc.message}",
+                               requested=exc.requested, observed=exc.observed) from exc
     except ValueError:
         pass
     raise OperationFailure("invalid_request", "--address-window must be A:B with 0 <= A < B "

@@ -3684,6 +3684,23 @@ def test_cfg_rejects_invalid_windows_before_resolving_the_function(monkeypatch, 
         instance._cfg(None, "dispatch", address_window=window)
 
 
+@pytest.mark.parametrize("window", ["-1:10", "10:-1"])
+def test_cfg_window_preserves_structured_address_errors(monkeypatch, window):
+    bridge = _load_bridge(monkeypatch)
+
+    def parse(value: str) -> int:
+        if value == "-1":
+            raise bridge.OperationFailure("invalid_request", "negative address",
+                                          requested={"address": value})
+        return int(value)
+
+    monkeypatch.setattr(bridge.read_decompile, "_parse_address", parse)
+    with pytest.raises(bridge.OperationFailure, match="--address-window: negative address") as err:
+        bridge.BinaryNinjaBridge()._cfg(None, "dispatch", address_window=window)
+    assert err.value.status == "invalid_request"
+    assert err.value.requested == {"address": "-1"}
+
+
 def _cfg_asm_bv():
     fn = _FakeFunction(0x401000, "process_packet", "int32_t process_packet(char* buf)")
     b2 = _FakeCFGBlock(0x401010, lines=[_FakeCFGLine(0x401010, "ret")])
