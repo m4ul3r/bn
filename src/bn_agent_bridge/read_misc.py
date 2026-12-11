@@ -12,10 +12,8 @@ Outbound calls resolve through:
   * ``ctx`` -- resolution helpers relocated to the seam (``_resolve_view``);
   * ``read_xrefs`` -- ``_import_symbol_name`` (the preferred display name for an
     import symbol, used by the imports op);
-  * ``bridge_state`` -- ``analysis_unavailable``, which reads the shared
-    ``_quick_loaded_views`` / ``_refreshing_views`` state (the strings op
-    refuses with a directive when analysis hasn't run, or says "retry" while a
-    ``bn refresh`` is running, #996);
+  * ``bridge_state`` -- ``analysis_unavailable`` and ``require_analysis`` gate
+    strings and import caller lookup on quick-loaded views;
   * ``_shared`` -- module-free helpers (``_parse_address``, ``_validate_count``,
     ``OperationFailure``).
 
@@ -36,7 +34,7 @@ except ModuleNotFoundError:  # importable without the Binary Ninja runtime (test
 
 from . import il_format
 from . import read_xrefs
-from .bridge_state import analysis_unavailable
+from .bridge_state import analysis_unavailable, require_analysis
 from ._shared import OperationFailure, _validate_count
 from .elf_dynamic import ElfDynamicInfo, parse_elf_dynamic
 
@@ -793,6 +791,8 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
     offset = _validate_count(offset, label="offset", minimum=0)
     limit = _validate_count(limit, label="limit", minimum=1, allow_none=True)
     bv = ctx._resolve_view(selector)
+    if with_callers and not (count_only or summary):
+        require_analysis(bv, "Import caller lookup")
     elf_info = _elf_dynamic_info(bv)
     needed_libraries = _needed_libraries(bv, elf_info)
     versioned = elf_info.import_libraries if elf_info is not None else {}
