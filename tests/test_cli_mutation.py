@@ -1266,7 +1266,11 @@ def test_symbol_rename_verification_failure_returns_nonzero(monkeypatch, capsys)
 
     assert rc == 3
     output = capsys.readouterr().out
-    assert "rolled back" in output
+    # A legacy reply has a message but no structured rollback outcome.
+    # Preserve its explanation without inventing a successful revert.
+    assert output.splitlines()[:2] == [
+        "mutation failed", "Rolled back because live-session verification failed.",
+    ]
     assert "failed: rename_symbol" in output
     assert "[verification_failed]" in output
     assert 'requested: {"identifier": "sub_401000"' in output
