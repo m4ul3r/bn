@@ -3724,6 +3724,9 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
     this run did`) otherwise hides every other counter's rendering behind it.
     """
     sites = _count_helper_sites()
+    # A disappearing read silently takes a case out of the differential.
+    # Review the skipped pairs below when adding or removing a counter.
+    assert len(sites) == 48, sorted(sites)
     keys_by_renderer = collections.defaultdict(set)
     for name, key in sites:
         keys_by_renderer[name].add(key)
@@ -3738,19 +3741,42 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
         # Everything the renderer said BEFORE the boundary's disclosure note.
         return out.split("\n! malformed")[0]
 
+    def payload(name, key, probe, ctx):
+        # The generic merged context misses nested counts, gated lines and
+        # the imports notes after an unrelated malformed-page disclosure.
+        if name == "_render_target_info_annotations_text":
+            return {"existing_annotations": {"analyst_symbols": 3, key: probe}}
+        if name == "_render_project_files_text":
+            if key in ("files", "folders"):
+                return {"below": {"files": 3, "folders": 3, key: probe}}
+            if key == "offset":
+                return {"items": [{}], "total": 10, "returned": 1, "has_more": True, key: probe}
+        if name == "_render_spill_gc_text":
+            if key in ("bytes", "files"):
+                return {"candidates": [{key: probe}]}
+            if key in ("removed_count", "reclaimed_bytes"):
+                return {"dry_run": False, key: probe}
+        if name == "_render_project_init_text" and key == "candidate_libraries":
+            return {"dry_run": True, key: probe}
+        if name == "_render_name_address_list_text":
+            return {"items": [], key: probe}
+        return {**copy.deepcopy(ctx), key: probe}
+
     fabricated, checked = [], 0
+    fragments, not_stated = set(), set()
     for name, key in sorted(sites):
         render = renderers.get(name)
         if render is None:
+            fragments.add(f"{name}.{key}")
             continue
         ctx = {**merged.get(name, {}), **{k: 3 for k in keys_by_renderer[name]}}
         rendered = {}
         for probe in (0, 7, "many"):
-            out = _render_or_exception(render, {**copy.deepcopy(ctx), key: probe})
-            rendered[probe] = None if isinstance(out, Exception) else body(out)
-        if any(out is None for out in rendered.values()):
-            continue
+            out = _render_or_exception(render, payload(name, key, probe, ctx))
+            assert not isinstance(out, Exception), (name, key, probe, out)
+            rendered[probe] = body(out)
         if rendered[0] == rendered[7]:
+            not_stated.add(f"{name}.{key}")
             continue
         checked += 1
         impersonated = [str(probe) for probe in (0, 7)
@@ -3763,6 +3789,25 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
     assert not fabricated, (
         "these render an unreadable counter byte-identically to a real number, "
         f"so the disclosure arrives after the decision: {fabricated}")
+    # These are helpers, not standalone payload renderers. Pin their names
+    # so a renderer disappearing from the probe cannot hide in this set.
+    assert fragments == {
+        "_blast_radius_line.referenced", "_blast_radius_line.reflowed",
+        "_duplicate_starts_note.duplicate_starts_collapsed",
+        "_duplicate_starts_note.duplicate_starts_unresolved",
+        "_exact_first_note.exact_matches_first", "_finding_heading.revision",
+        "_import_callers_suffix.caller_count", "_mangled_only_note.mangled_only_matches",
+        "_operation_row_text.count", "_paging_footer.offset",
+        "_paging_footer.returned", "_paging_footer.total",
+        "_string_xref_suffix.data_ref_count", "_string_xref_suffix.xref_function_count",
+        "_strings_listing_text.filtered", "_strings_listing_text.noise_dropped",
+        "_strings_listing_text.noise_strings",
+    }
+    # These validate an append receipt; the summary doesn't print them.
+    assert not_stated == {
+        "_project_finding_summary.claim_revision", "_project_finding_summary.revision",
+        "_project_finding_summary.schema_version",
+    }
 
 
 def test_the_function_count_line_never_states_a_count_it_could_not_read():
@@ -4059,6 +4104,7 @@ def test_a_present_container_is_never_absorbed_into_the_empty_rendering():
 
     echoes = formatters._render_fallback_text              # the raw-payload dump
     absorbed = []
+    visible = set()
     for fn_name, render, key, kind, ctx in _runtime_population():
         if kind is None:
             continue
@@ -4080,7 +4126,12 @@ def test_a_present_container_is_never_absorbed_into_the_empty_rendering():
                     f"{fn_name}({key}={bogus!r}) renders byte-identically to that "
                     f"field being {'absent' if out == absent else 'empty'}, with no "
                     f"disclosure -- an unusable payload reading as a confident result")
+            else:
+                visible.add(f"{fn_name}.{key}")
     assert not absorbed, absorbed[:8]
+    # The last two scalar-or-envelope size fields left with class display.
+    # Any new visible-but-undisclosed field needs its own shape review.
+    assert not visible, sorted(visible)
 
 
 def test_no_renderer_raises_on_a_field_the_absent_payload_survived():
@@ -7529,9 +7580,9 @@ def test_project_files_text_for_scopes_that_list_nothing_1080():
 
     # A truly empty project keeps the empty marker ...
     assert _render_project_files_text(page()) == "(no project files)"
-    # ... the flat root of a populated one states its scope instead ...
+    # ... a bridge returning a flat root without folder rows still states its scope ...
     flat_root = _render_project_files_text(page(below={"files": 431, "folders": 14}))
-    assert flat_root == "0 files, 0 folders; 431 files in 14 folders below (not listed: --flat)"
+    assert flat_root == "0 files, 0 folders; 431 files, 14 folders below (not listed: --flat)"
     # ... and a page past the end says so in the listings' shared sentence,
     # with no blank first line and no "impossible page" footer.
     past = _render_project_files_text(page(total=2, offset=5))

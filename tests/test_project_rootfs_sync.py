@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
@@ -31,6 +32,95 @@ def _sources(w, monkeypatch):
 
     monkeypatch.setattr(w.project, "bulk_operation", bulk)
     return root
+
+
+def test_sync_adopts_matching_explicit_import_without_copying_1096(world, monkeypatch):
+    w = world
+    root = _sources(w, monkeypatch)
+    source = root / "lib/liba.so"
+    (root / "lib/libalias.so").symlink_to(source.name)
+    with w.project.bulk_operation():
+        row = w.bridge.project_ops.project_import(w.instance, str(source), folder="lib")
+    writes = list(w.project.writes)
+    plan = w.ops.project_sync_libs(w.instance, root=str(root), dry_run=True)
+    assert [r["name"] for r in plan["imported"]] == ["libb.so"]
+    assert any("would adopt" in note and row["id"] in note for note in plan["notes"])
+    assert w.project.writes == writes and not w.instance.projects.get_rootfs()["libs"]
+
+    result = w.ops.project_sync_libs(w.instance, root=str(root))
+    assert [r["name"] for r in result["imported"]] == ["libb.so"]
+    assert result["skipped_existing"] == 1
+    assert any("adopted" in note and row["id"] in note for note in result["notes"])
+    assert [pf.id for pf in w.project.files if pf.name == source.name] == [row["id"]]
+    entry = w.instance.projects.get_rootfs()["libs"][row["id"]]
+    assert entry["names"] == ["liba.so", "libalias.so"]
+    assert entry["paths"] == ["/lib/liba.so", "/lib/libalias.so"]
+    again = w.ops.project_sync_libs(w.instance)
+    assert again["skipped_existing"] == 2 and not again["imported"]
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("different", "different content"), ("missing", "cannot read"),
+    ("ambiguous", "multiple project files"),
+])
+def test_sync_skips_an_occupied_path_it_cannot_adopt_1096(world, monkeypatch, case, reason):
+    w = world
+    root = _sources(w, monkeypatch)
+    folder = w.project.add_folder("lib")
+    pf = w.project.add_file("liba.so", folder)
+    if case == "different":
+        # Same ELF header and length, different content: only a digest
+        # check distinguishes these two blobs.
+        source = root / "lib/liba.so"
+        source.write_bytes(b"\x7fELF1")
+        Path(pf.path_on_disk).write_bytes(b"\x7fELF2")
+    elif case == "missing":
+        Path(pf.path_on_disk).unlink()
+    else:
+        w.project.add_file("liba.so", folder)
+    original = list(w.project.files)
+    result = w.ops.project_sync_libs(w.instance, root=str(root))
+    assert [row for row in w.project.files if row.name == pf.name] == original
+    assert any("/lib/liba.so" in note and reason in note for note in result["notes"])
+    libs = w.instance.projects.get_rootfs()["libs"]
+    assert [entry["rel_realpath"] for entry in libs.values()] == ["/lib/libb.so"]
+
+
+def test_sync_rechecks_matching_project_file_before_adoption_1096(world, monkeypatch):
+    w = world
+    root = _sources(w, monkeypatch)
+    pf = w.project.add_file("liba.so", w.project.add_folder("lib"))
+    parse = w.ops.parse_elf_file
+
+    def change_blob(path, *, check):
+        if path.endswith("libb.so"):
+            Path(pf.path_on_disk).write_bytes(b"changed")
+        return parse(path, check=check)
+
+    monkeypatch.setattr(w.ops, "parse_elf_file", change_blob)
+    with pytest.raises(RuntimeError, match="changed during discovery"):
+        w.ops.project_sync_libs(w.instance, root=str(root))
+    assert w.project.files == [pf]
+    assert not w.instance.projects.get_rootfs()["libs"]
+
+
+def test_sync_failed_adoption_commit_preserves_explicit_import_1096(world, monkeypatch):
+    w = world
+    root = _sources(w, monkeypatch)
+    pf = w.project.add_file("liba.so", w.project.add_folder("lib"))
+    old = w.instance.projects.get_rootfs()
+    store = w.instance.projects.set_rootfs
+
+    def reject_adoption(meta):
+        if pf.id in meta["libs"]:
+            raise RuntimeError("inventory not written")
+        store(meta)
+
+    monkeypatch.setattr(w.instance.projects, "set_rootfs", reject_adoption)
+    with pytest.raises(RuntimeError, match="inventory not written"):
+        w.ops.project_sync_libs(w.instance, root=str(root))
+    assert w.project.files == [pf]
+    assert w.instance.projects.get_rootfs() == old
 
 
 def test_failed_copy_rolls_back_imports_and_retry_does_not_duplicate(world, monkeypatch):

@@ -263,8 +263,14 @@ _ANDROID_DEFAULTS = (
 _ELF_MAGIC = b"\x7fELF"
 
 
-def _resolve_in_root(root: str, rel: str) -> str:
-    """Resolve an existing firmware path without letting the host follow links."""
+def _resolve_in_root(
+    root: str, rel: str, *, on_link: Callable[[str, bool], None] | None = None,
+) -> str:
+    """Resolve an existing firmware path without letting the host follow links.
+
+    An importer can check each link's location before following it. The
+    second argument is true for a leaf link, false for a directory prefix.
+    """
     if _invalid_path(rel):
         raise OSError(errno.EINVAL, "embedded NUL in firmware path")
     pending = deque(rel.split("/"))
@@ -286,6 +292,8 @@ def _resolve_in_root(root: str, rel: str) -> str:
             links += 1
             if links > 40:
                 raise OSError(errno.ELOOP, "too many firmware symlinks", rel)
+            if on_link is not None:
+                on_link(path, not pending)
             target = os.readlink(path)
             if target.startswith("/"):
                 parts.clear()

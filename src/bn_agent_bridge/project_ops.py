@@ -25,6 +25,7 @@ from typing import Any
 from .bridge_state import _project_links, view_session_key
 from .paths import bridge_registry_path, instances_dir
 from .proc_identity import identity_verdict
+from .rootfs_layout import _resolve_in_root
 
 # A project database blob has no extension; its kind is read off the bytes.
 _SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -47,9 +48,8 @@ ROOTFS_METADATA_KEY = "bn.rootfs"
 # version can write, so it is untrusted input: `validate_rootfs_metadata` is
 # the one gate every reader goes through (#1071).
 ROOTFS_METADATA_VERSION = 1
-# A document this bn cannot read cannot be rebuilt in place either: the `libs`
-# map is what says which project files are the inventory, so a sync over a
-# fresh document would import every library again beside the old copies.
+# A path and hash can identify a matching blob but cannot recover the
+# inventory's ownership, aliases, or the meaning of a newer schema.
 _ROOTFS_REINIT = ("this bn cannot rebuild an inventory it cannot read: upgrade bn, or move "
                   "the project aside and re-run `bn project init <root>`")
 # What `_rootfs_raw` returns for an ABSENT key, so no stored value -- not even
@@ -205,6 +205,11 @@ os.register_at_fork(
 )
 
 
+def _storage_ancestor(candidate: Path) -> Path | None:
+    return next((ancestor for ancestor in candidate.parents
+                 if (ancestor / "project.bnpm").is_file()), None)
+
+
 def project_storage_hit(path: str | os.PathLike[str]) -> tuple[Path, Path] | None:
     """``(spelling, project)`` when *path* lies inside a `.bnpr` -- any
     ancestor holding `project.bnpm` -- judged on the spelling as given AND on
@@ -212,9 +217,8 @@ def project_storage_hit(path: str | os.PathLike[str]) -> tuple[Path, Path] | Non
     symlink onto it, and a link inside the project all count. None otherwise."""
     requested = Path(path).expanduser().absolute()
     for candidate in (requested, requested.resolve()):
-        for ancestor in candidate.parents:
-            if (ancestor / "project.bnpm").is_file():
-                return candidate, ancestor
+        if (ancestor := _storage_ancestor(candidate)) is not None:
+            return candidate, ancestor
     return None
 
 
@@ -1130,9 +1134,9 @@ def project_files(
 ) -> dict[str, Any]:
     """The files under *folder* (the root when None) as a paged `items` list,
     plus the UNPAGED `folders` side list covering the same scope: the
-    requested folder and, when *recursive*, every folder below it; at the root,
-    every folder, or none when flat. Each folder row counts its direct files
-    (`files`) and, when recursive, its whole subtree (`files_recursive`).
+    requested folder and its immediate children, or all descendants when
+    recursive. The root has no row of its own. Each folder row counts its
+    direct files (`files`) and, when recursive, its subtree (`files_recursive`).
     A flat listing also carries `below` -- how many files and folders lie
     under the scope and were not listed -- so the flat root of a populated
     project is not mistaken for an empty one. A *folder* that names no folder
@@ -1198,8 +1202,8 @@ def project_files(
     for path, f in project_folders:
         if not path:
             continue
-        if not in_scope(path):
-            below_folders += (not wanted) or path.startswith(wanted + "/")
+        if not in_scope(path) and path.rpartition("/")[0] != wanted:
+            below_folders += path.startswith(wanted + "/")
             continue
         row: dict[str, Any] = {"id": str(f.id), "path": path, "files": direct.get(path, 0)}
         if recursive:
@@ -1268,6 +1272,57 @@ def _refuse_nul(label: str, value: str) -> None:
         raise RuntimeError(f"project_import: {label} must not contain a NUL byte")
 
 
+def _import_source(requested: Path, root: str | None) -> tuple[Path, bool]:
+    """Switch to firmware path semantics on entering the recorded root.
+
+    Resolve host prefixes only up to that boundary: the root itself can be
+    named through a directory alias, and collapsing `..` before following
+    the preceding link would change the source.
+    """
+    if root:
+        if not os.path.isabs(root) or "\0" in root:
+            raise RuntimeError("project_import: invalid recorded rootfs directory")
+        base = Path(root)
+        absolute = requested.absolute()
+        if absolute.is_relative_to(base):
+            relative = absolute.relative_to(base)
+        else:
+            relative = None
+            for parent in reversed(absolute.parents):
+                resolved = parent.resolve()
+                if resolved.is_relative_to(base):
+                    refuse_raw_project_path(parent, "import")
+                    relative = resolved.relative_to(base) / absolute.relative_to(parent)
+                    break
+        if relative is not None:
+            # The writer records a canonical root. If that directory has
+            # since become a link, even the first lookup could leave it.
+            if base.resolve() != base:
+                raise RuntimeError(f"project_import: recorded rootfs {root} now resolves elsewhere")
+            followed_link = False
+
+            def check_storage(candidate: Path) -> None:
+                if (ancestor := _storage_ancestor(candidate)) is not None:
+                    raise RuntimeError(_STORAGE_REFUSALS["import"].format(
+                        path=requested, project=ancestor))
+
+            def check_link(path: str, leaf: bool) -> None:
+                nonlocal followed_link
+                check_storage(Path(path))
+                followed_link |= leaf
+
+            try:
+                source = Path(_resolve_in_root(root, str(relative), on_link=check_link))
+            except OSError as exc:
+                raise RuntimeError(
+                    f"project_import: cannot resolve {requested} inside rootfs {root}: "
+                    f"{exc.strerror}") from exc
+            check_storage(source)
+            return source, followed_link
+    refuse_raw_project_path(requested, "import")
+    return requested.resolve(), requested.is_symlink()
+
+
 def project_import(
     bridge: Any,
     path: Any,
@@ -1279,12 +1334,8 @@ def project_import(
     state = manager.require()
     if not isinstance(path, str) or not path.strip():
         raise RuntimeError("project_import: path must be the file to import")
-    # #1072: a source inside a `.bnpr` -- this project's or another's -- is a
-    # blob, reached by the project API, never copied in by path. Checked on
-    # the requested spelling (symlink aliases) AND the resolved path, before
-    # anything else -- #1079's requested-basename naming included -- runs,
-    # exactly like the duplicate-path refusal below.
-    refuse_raw_project_path(path, "import")
+    requested = Path(path).expanduser()
+    source, followed_link = _import_source(requested, (manager.get_rootfs() or {}).get("root"))
     if name is not None and (not isinstance(name, str) or not name.strip()):
         raise RuntimeError("project_import: name must be a non-empty string when given")
     if isinstance(name, str):
@@ -1302,8 +1353,6 @@ def project_import(
     # `usr/bin/record -> play` stored a second `play` at `/usr/bin/play` when
     # it came from the resolved path (#1079). The bytes still come through
     # the resolved path.
-    requested = Path(path).expanduser()
-    source = requested.resolve()
     if not source.is_file():
         raise RuntimeError(f"project_import: not a file: {source}")
     final_name = (name or requested.name or source.name).strip()
@@ -1337,7 +1386,7 @@ def project_import(
         raise RuntimeError(f"Binary Ninja could not import {source}: {exc}") from exc
     bridge._write_registry()
     row = manager.file_row(pf)
-    if requested.is_symlink():
+    if followed_link:
         row["source_symlink"] = f"{requested} -> {source}"
     return row
 

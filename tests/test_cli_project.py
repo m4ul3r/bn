@@ -332,8 +332,9 @@ def test_project_files_unknown_folder_is_exit_2_and_help_says_folders_are_unpage
     assert "(no project files)" not in captured.out
 
     assert bn.cli.main(["project", "files", "--flat"]) == 0
-    assert capsys.readouterr().out.strip() == (
-        "0 files, 0 folders; 5 files in 4 folders below (not listed: --flat)")
+    out = capsys.readouterr().out.strip().splitlines()
+    assert "- /opt  (0 files)" in out and "- /usr  (1 file)" in out
+    assert out[-1] == "0 files, 2 folders; 5 files, 2 folders below (not listed: --flat)"
 
     with pytest.raises(SystemExit):
         bn.cli.main(["project", "files", "--help"])
