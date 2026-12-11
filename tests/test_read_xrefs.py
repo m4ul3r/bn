@@ -1479,8 +1479,31 @@ def test_xrefs_any_marks_ambiguous_symbol_present(monkeypatch):
     assert res["kind"] == "symbol_presence" and "symbols" not in res
     syms = {s["symbol"]: s for s in res["items"]}
     assert syms["dup"]["present"] is True and syms["dup"].get("ambiguous") is True
+    assert "Ambiguous" in syms["dup"]["note"]
+    assert "code_ref_count" not in syms["dup"] and "caller_function_count" not in syms["dup"]
     assert syms["nope"]["present"] is False
     assert res["present"] == 1
+
+
+@pytest.mark.parametrize("budget", [0, 1, 2])
+def test_xrefs_any_preserves_import_scan_coverage(monkeypatch, budget: int):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _import_scan_bv("plt_target", 0x20000, [0x1000, 0x2000])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    monkeypatch.setattr(bridge.read_xrefs, "SCAN_CALLS_MAX_FUNCS", budget)
+
+    result = instance._xrefs_any(None, ["plt_target", "caller_0", "missing"])
+    scanned, unused, missing = result["items"]
+    assert result["present"] == 2 and missing["present"] is False
+    assert unused["present"] and unused["code_ref_count"] == unused["caller_function_count"] == 0
+    assert "truncated" not in unused and "scan_note" not in unused
+    assert scanned["present"] and scanned["code_refs_scanned"]
+    assert scanned["code_ref_count"] == scanned["caller_function_count"] == budget
+    if budget < 2:
+        assert scanned["truncated"] and "budget" in scanned["scan_note"]
+    else:
+        assert "truncated" not in scanned and "scan_note" not in scanned
 
 
 def test_xrefs_any_marks_a_probed_string_address(monkeypatch):
@@ -1542,6 +1565,10 @@ def test_xrefs_thunk_real_collision_surfaces_ambiguity_and_picks_hot(monkeypatch
     assert {m["address"] for m in amb["members"]} == {"0x440030", "0x4d2e70"}
     assert result["address"] == "0x440030"
     assert result["code_ref_count"] == 2
+
+    row = instance._xrefs_any(None, ["util_free"])["items"][0]
+    assert row["ambiguous_symbol"] == amb
+    assert row["address"] == amb["resolved_to"] and row["code_ref_count"] == 2
 
 
 def test_xrefs_demangled_collision_prefers_definition_over_import_veneer(monkeypatch):

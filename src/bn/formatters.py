@@ -3469,12 +3469,30 @@ def _render_xrefs_any_text(value: Any) -> str:
         if not isinstance(s, dict):
             continue
         if s.get("present"):
-            lines.append(
-                f"  {s.get('symbol')}: {s.get('code_ref_count', 0)} code refs across "
-                f"{s.get('caller_function_count', 0)} fn(s)  @ {s.get('address', '?')}"
-                + (" [string]" if s.get("target_kind") == "string" else ""))
+            if _flag_field(s, "ambiguous"):
+                note = _text_value(s, "note")
+                lines.append(f"  {s.get('symbol')}: present, ambiguous (counts unknown)"
+                             + (f" -- {note}" if note else ""))
+                continue
+            refs = s.get("code_ref_count")
+            callers = s.get("caller_function_count")
+            partial = _flag_field(s, "truncated")
+            if refs is None or callers is None or (partial and not refs):
+                counts = "counts unknown"
+            else:
+                counts = f"{refs} code refs across {callers} fn(s)"
+            if partial:
+                counts = f"TRUNCATED scan (partial): {counts}"
+            line = f"  {s.get('symbol')}: {counts}  @ {s.get('address', '?')}"
             if s.get("target_kind") == "string":
                 string_targets += 1
+                line += " [string]"
+            ambiguity = _field_dict(s, "ambiguous_symbol")
+            if ambiguity:
+                line += f" -- ambiguous: {ambiguity.get('note')}"
+            if partial and (note := _text_value(s, "scan_note")):
+                line += f" -- {note}"
+            lines.append(line)
         else:
             lines.append(f"  {s.get('symbol')}: absent")
     if string_targets:
