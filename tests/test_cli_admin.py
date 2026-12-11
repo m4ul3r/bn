@@ -2805,6 +2805,15 @@ def test_session_status_polls_detached_load_job(monkeypatch, capsys):
     assert payload["items"][0]["state"] == "running"
 
 
+def test_detached_status_on_legacy_numeric_filename_uses_qualified_selector(fake_transport, capsys):
+    row = {"filename": "/samples/2", "selector": "2", "view_id": "1", "target_id": "500:1:11"}
+    job = {"state": "complete", "job_id": "job1", "path": row["filename"],
+           "result": {"target": row, "targets": [row.copy()]}}
+    fake_transport({"load_status": {"ok": True, "result": {"items": [job], "terminal": True}}})
+    assert bn.cli.main(["session", "status", "job1", "-i", "lab"]) == 0
+    assert "pass -t 500:1:11" in capsys.readouterr().out
+
+
 def test_session_status_job_passes_through_machine_fields(monkeypatch, capsys):
     # The CLI must not re-derive or flatten the bridge's job verdict; whatever
     # top-level state/terminal/succeeded contract the bridge publishes is what
@@ -6230,6 +6239,18 @@ def test_session_lifecycle_refuses_to_discard_unsaved_targets(monkeypatch, capsy
     # Nothing was torn down: the listing is the only request made.
     assert [op for op, _ in calls] == ["list_targets"]
     assert not _FakeSignaller.instances or not _FakeSignaller.instances[0].sent
+
+
+def test_restart_unsaved_on_legacy_numeric_filename_suggests_a_usable_save(monkeypatch, capsys):
+    calls = _unsaved_guard_fixture(monkeypatch, [
+        {"filename": "/samples/2", "selector": "2", "view_id": "1",
+         "target_id": "500:1:11", "unsaved": True},
+    ])
+    assert bn.cli.main(["session", "restart", "fix-1"]) == 2
+    message = capsys.readouterr().err
+    assert "bn -i fix-1 -t 500:1:11 save" in message
+    assert "-t 2" not in message
+    assert [op for op, _ in calls] == ["list_targets"]
 
 
 def test_session_restart_discard_unsaved_proceeds_and_discloses(monkeypatch, capsys):

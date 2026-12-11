@@ -130,6 +130,14 @@ def test_target_list_text_format_renders_summary(fake_transport, capsys):
     assert '"selector"' not in output
 
 
+def test_legacy_numeric_filename_advertises_a_usable_target_in_text(fake_transport, capsys):
+    fake_transport({"list_targets": {"ok": True, "result": [
+        {"selector": "2", "target_id": "500:1:11", "view_id": "1", "filename": "/samples/2"},
+    ]}})
+    assert bn.cli.main(["target", "list"]) == 0
+    assert "[1] 500:1:11" in capsys.readouterr().out
+
+
 def test_refresh_defers_implicit_target_resolution_until_bridge_reservation(monkeypatch, capsys):
     import bn.transport
 
@@ -1090,10 +1098,12 @@ def test_legacy_numeric_pin_does_not_mark_an_unrelated_target(tmp_session, fake_
         {"target_id": "99:2:22", "selector": "helper", "filename": "/samples/helper", "view_id": "2"},
     ]}})
     assert bn.cli.main(["target", "list", "--format", "json"]) == 0
-    assert not any(row.get("sticky") for row in json.loads(capsys.readouterr().out)["items"])
+    rows = json.loads(capsys.readouterr().out)["items"]
+    assert not any(row.get("sticky") for row in rows)
     # Even if a legacy bridge advertised the reserved number, the qualified
     # target ID remains usable to replace that stale pin.
     replacement = "99:1:11" if listed == "2" else listed
+    assert rows[0]["selector"] == replacement
     assert bn.cli.main(["target", "use", replacement]) == 0
     assert bn.session_state.read()["target"] == replacement
 

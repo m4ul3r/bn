@@ -40,7 +40,7 @@ from .paths import (
 )
 from .proc_identity import PinUnavailable, identity_verdict, pin_process
 from .socket_evidence import path_has_bound_socket
-from .target_hint import instance_id_option, instance_option, positional_selector
+from .target_hint import instance_id_option, instance_option, is_bare_view_id, positional_selector
 
 
 class BridgeError(RuntimeError):
@@ -1853,6 +1853,26 @@ def _send_request_to_instance(
     )
 
 
+def _normalize_target(row: Any) -> None:
+    # An older bridge can advertise `2` for a file named `2`. The new CLI
+    # rejects that spelling even while the old bridge is still running. Use
+    # the bridge's own qualified fallback, never another filename guess.
+    if isinstance(row, dict) and row.get("target_id") and is_bare_view_id(row.get("selector")):
+        row["selector"] = row["target_id"]
+
+
+def _normalize_target_list(rows: Any) -> None:
+    if isinstance(rows, list):
+        for row in rows:
+            _normalize_target(row)
+
+
+def _normalize_load_targets(result: Any) -> None:
+    if isinstance(result, dict):
+        _normalize_target(result.get("target"))
+        _normalize_target_list(result.get("targets"))
+
+
 def unwrap_result(response: Any, op: str) -> Any:
     """The `result` an ok reply must carry.
 
@@ -1882,7 +1902,27 @@ def unwrap_result(response: Any, op: str) -> Any:
             f"malformed or newer than this CLI, so the outcome could not be "
             f"determined. Compare the bridge and CLI builds with `bn doctor`."
         )
-    return response["result"]
+    result = response["result"]
+    # Normalize only known target slots, before rendering text, JSON or
+    # recovery commands (#1115). Never rewrite arbitrary data from py exec.
+    if op == "list_targets":
+        _normalize_target_list(result)
+    elif op == "target_info":
+        _normalize_target(result)
+    elif op in {"load_binary", "project_load", "refresh", "doctor"}:
+        _normalize_load_targets(result)
+    elif op in {"project_info", "project_open"} and isinstance(result, dict):
+        _normalize_target_list(result.get("open_targets"))
+    elif op == "load_status" and isinstance(result, dict):
+        job = result.get("job")
+        if isinstance(job, dict):
+            _normalize_load_targets(job.get("result"))
+        items = result.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    _normalize_load_targets(item.get("result"))
+    return result
 
 
 def implicit_target_selector(response: Any) -> str:

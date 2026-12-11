@@ -154,6 +154,13 @@ def _parse_row(text: str) -> tuple[bool, str, str] | None:
     metadata = rest[lexer.instream.tell():].strip()
     if not metadata.startswith("view_id="):
         return None
+    if is_bare_view_id(selector):
+        # Legacy error replies carry an already-rendered listing rather
+        # than JSON target rows. Use only the ID field, not filename text.
+        identity = re.match(r"view_id=\S+  target_id=([0-9]+:[0-9]+:\S+)(?:  |$)", metadata)
+        if identity is None:
+            return None
+        selector = identity.group(1)
     active = metadata.endswith(ACTIVE_SUFFIX)
     return active, selector, metadata.removesuffix(ACTIVE_SUFFIX) if active else metadata
 
