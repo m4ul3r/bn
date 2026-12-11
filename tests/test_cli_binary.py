@@ -161,6 +161,21 @@ def test_pending_load_is_visible_without_becoming_a_target(fake_transport, capsy
     assert wait in json.loads(capsys.readouterr().out)["instances"][0]["error"]
 
 
+@pytest.mark.parametrize("pending", [{}, 0, False, "", "unreadable", [None, {
+    "state": "queued", "path": "/sample/app", "job_id": "j2",
+    "status_command": "bn -i worker session status j2",
+}]])
+def test_target_list_discloses_unreadable_pending_loads(fake_transport, capsys, pending):
+    fake_transport({"list_targets": {"ok": True, "result": [], "pending_loads": pending}})
+    assert bn.cli.main(["target", "list"]) == 0
+    text = capsys.readouterr().out
+    assert "malformed pending_loads field" in text
+    if isinstance(pending, list):
+        assert "bn -i worker session status j2 --wait" in text
+    assert bn.cli.main(["target", "list", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["pending_loads"] == pending
+
+
 def test_target_list_text_format_renders_summary(fake_transport, capsys):
     fake_transport({
         "list_targets": {

@@ -2611,8 +2611,8 @@ def _render_target_list_text(value: Any) -> str:
     # #996: the answering instance, once, above the rows it owns -- an empty
     # listing included, since "which bridge has nothing open" is the question.
     instance = _text_value(value, "instance") if isinstance(value, dict) else None
-    if isinstance(value, dict):
-        body += pending_load_hint(value.get("pending_loads"))
+    if _field_present(value, "pending_loads"):
+        body += pending_load_hint(_row_list(value, "pending_loads"))
     return f"instance: {instance}\n{body}" if instance else body
 
 

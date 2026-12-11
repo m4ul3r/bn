@@ -2516,7 +2516,7 @@ def _target_list(args: argparse.Namespace) -> int:
     # #996: name the bridge that answered -- a lone instance is used from any cwd.
     if isinstance(response, dict) and isinstance(response.get("instance"), str):
         envelope["instance"] = response["instance"]
-    if response.get("pending_loads"):
+    if "pending_loads" in response:
         envelope["pending_loads"] = response["pending_loads"]
     cli._emit_result(args, envelope, text_renderer=_render_target_list_text, stem="targets",
                      instance=cli._answering_instance(response, getattr(args, "instance", None)))
