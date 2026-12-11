@@ -368,19 +368,18 @@ def _preview_import_refusal(bv, text: str, exc: BaseException, *,
 
 
 def _parse_declaration_source(ctx, bv, declaration: str, *, source_path: str | None = None):
-    parse_result = None
     platform = getattr(bv, "platform", None)
     # `struct S { int; };` parses as an empty structure and can silently
     # replace a populated S. Promote only Clang's missing-declaration warning:
     # empty bodies, forward declarations and method-only classes are valid.
-    # Platform.parse_types_from_source has no options parameter; its type
-    # container does. Keep the same diagnostic on the view fallback (#1136).
+    # Platform.parse_types_from_source accepts no options. If this SDK has
+    # no platform container parser, go straight to the option-aware view.
     options = ["-Werror=missing-declarations"]
-    container = getattr(platform, "type_container", None)
-    if container is not None:
-        parsed, _ = container.parse_types_from_source(
-            declaration, source_path or "sources.hpp", options=options,
-            include_dirs=[_declaration_include_root(source_path)] if source_path else None,
+    include_dirs = [_declaration_include_root(source_path)] if source_path else None
+    parse_source = getattr(getattr(platform, "type_container", None), "parse_types_from_source", None)
+    if parse_source is not None:
+        parsed, _ = parse_source(
+            declaration, source_path or "sources.hpp", options=options, include_dirs=include_dirs,
             import_dependencies=False,
         )
         if parsed is not None:
@@ -388,38 +387,20 @@ def _parse_declaration_source(ctx, bv, declaration: str, *, source_path: str | N
                 key: [(str(entry.name), entry.type) for entry in getattr(parsed, key)]
                 for key in ("types", "variables", "functions")
             }
-    elif platform is not None and hasattr(platform, "parse_types_from_source"):
-        kwargs: dict[str, Any] = {}
-        if source_path:
-            kwargs["filename"] = source_path
-            kwargs["include_dirs"] = [_declaration_include_root(source_path)]
-        try:
-            parse_result = platform.parse_types_from_source(declaration, **kwargs)
-        except Exception:
-            # The platform parser has no view type-library context. Its error
-            # may call a valid library type unknown; the view fallback below
-            # supplies the authoritative result, including any parse failure.
-            pass
 
-    if parse_result is None:
-        try:
-            if source_path:
-                # BinaryView's library-aware parser accepts include_dirs but no
-                # filename argument. A line directive retains the main filename
-                # (and its original line numbers) in diagnostics from that parser.
-                source = f"#line 1 {json.dumps(source_path)}\n{declaration}"
-                parse_result = bv.parse_types_from_string(
-                    source, options=options, include_dirs=[_declaration_include_root(source_path)],
-                    **_parse_import_kwargs(),
-                )
-            else:
-                parse_result = bv.parse_types_from_string(
-                    declaration, options=options, **_parse_import_kwargs())
-        except Exception as exc:
-            refusal = _preview_import_refusal(bv, declaration, exc)
-            if refusal is not None:
-                raise refusal from exc
-            raise
+    # Only the view parser knows the view's type libraries. Its error is
+    # authoritative if the platform couldn't resolve an imported name.
+    # BinaryView accepts include_dirs but no filename, so preserve source
+    # locations in diagnostics with a line directive.
+    source = f"#line 1 {json.dumps(source_path)}\n{declaration}" if source_path else declaration
+    try:
+        parse_result = bv.parse_types_from_string(
+            source, options=options, include_dirs=include_dirs, **_parse_import_kwargs())
+    except Exception as exc:
+        refusal = _preview_import_refusal(bv, declaration, exc)
+        if refusal is not None:
+            raise refusal from exc
+        raise
 
     return {
         "types": [(str(name), type_obj) for name, type_obj in list(getattr(parse_result, "types", {}).items())],
