@@ -171,9 +171,9 @@ def _resolve_output_format(args: argparse.Namespace) -> str:
             file=sys.stderr,
         )
         return fmt
-    # Even when the suffix matches a legacy parser default, the caller
-    # chose a file format. Don't let _mutate replace it with its text default.
-    args._format_inferred = True
+    # After argument replay is captured, choosing a machine suffix is
+    # equivalent to passing --format, including for mutation defaults.
+    args._format_explicit = True
     print(
         f"note: inferring --format {inferred} from the {suffix} --out path; "
         f"pass an explicit --format to override.",
@@ -2136,10 +2136,11 @@ def _mutate(
             and str(getattr(args, "format", "text")) in ("json", "ndjson"))
     )
     compact = summary or not detail
-    if not getattr(args, "_format_explicit", False) and not getattr(args, "_format_inferred", False):
+    if not getattr(args, "_format_explicit", False):
         # These commands declare fmt="json" for back-compat of the parser default;
         # mutations now render as TEXT by default, mirroring the read commands.
-        # --format or an inferred suffix controls the medium, not the detail.
+        # --format controls the MEDIUM, --verbose/--summary the DETAIL. An explicit
+        # --format still wins, and an --out extension is still inferred downstream.
         setattr(args, "format", "text")
     summary_text = functools.partial(
         _render_mutation_summary_text, save_command=lambda: _save_command(args))
