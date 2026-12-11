@@ -286,11 +286,17 @@ class BnArgumentParser(argparse.ArgumentParser):
     ) -> argparse.Namespace:
         argv = list(sys.argv[1:] if args is None else args)
         parsed, extras = self.parse_known_args(argv, namespace)
+        selected_parser = getattr(parsed, "_parser", self)
+        # A survey command can also be a group. argparse retains flags given
+        # before the child (e.g. `types --all-targets declare`), but only the
+        # final command's own fanout registration authorizes them (#1143).
+        for dest, flag in (("all_instances", "--all-instances"), ("all_targets", "--all-targets")):
+            if getattr(parsed, dest, False) and flag not in selected_parser._option_string_actions:
+                extras.append(flag)
         if extras:
             # Route unrecognized arguments to the most-specific subcommand parser
             # so the usage/error text reflects the command the user actually ran,
             # not the bare root parser. Each subparser records itself as `_parser`.
-            selected_parser = getattr(parsed, "_parser", self)
             message = f"unrecognized arguments: {' '.join(extras)}"
             hint = _unrecognized_arguments_hint(self, selected_parser, parsed, argv, extras)
             selected_parser.error(f"{message}\n{hint}" if hint else message)
