@@ -696,7 +696,9 @@ def write_output_result(
             value.data, out_path=out_path, fmt=fmt, summary=value.summary,
             stem=stem, spill_token_limit=spill_token_limit,
             provenance=provenance, rerun_hint=rerun_hint)
-    if isinstance(value, dict) and isinstance(value.get("ok"), bool):
+    # The operation classifier can know more than the detail payload (e.g.
+    # unreadable project link counters on an otherwise successful reply).
+    if result_ok is None and isinstance(value, dict) and isinstance(value.get("ok"), bool):
         result_ok = value["ok"]
     rendered = render_value(value, fmt)
     return _write_encoded_result(

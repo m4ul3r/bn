@@ -861,6 +861,7 @@ def _render_result(
     spill_context: Any = None,
     paged: bool = False,
     spill_status: tuple[Any, Callable[[Any], str] | None] | None = None,
+    result_ok: bool | None = None,
     provenance: dict[str, Any] | None = None,
     slice_hint: str | None = None,
     estimate_only: bool = False,
@@ -900,7 +901,6 @@ def _render_result(
         return bool(artifact.get("spilled"))
 
     status_value, status_renderer = spill_status or (None, None)
-    result_ok = status_value.get("ok") if isinstance(status_value, dict) else None
     try:
         result = _apply_result_transform(
             lambda payload: write_output_result(payload, fmt=fmt, out_path=out_path,
@@ -2575,6 +2575,9 @@ def _call(
         stem=stem,
         spill_label=page_label or op.replace("_", " "),
         spill_context=spill_context,
+        # Classify independently of both the rendered detail and any compact
+        # spill status: a project load can succeed but its auto-link fail.
+        result_ok=(exit_code == 0 if result_exit_code is not None else None),
         # #645: a mutation supplies a compact status to print INSTEAD of a spill
         # envelope, so an atomic write's outcome is always parseable on stdout.
         spill_status=(
