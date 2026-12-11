@@ -36,9 +36,8 @@ from ..formatters import (
     _render_project_finding_check_text,
     _render_project_finding_types_text,
 )
-from ..mutation_statuses import FAILED_MUTATION_STATUSES
 from ..transport import BridgeError, REFRESH_REQUEST_TIMEOUT, _format_instance_choices
-from .admin import _associate_project_roots
+from .admin import _associate_project_roots, _project_load_link_failed
 
 
 def _canonical_project_path(raw: str) -> str:
@@ -470,10 +469,7 @@ def _project_files(args: argparse.Namespace) -> int:
 
 
 def _project_load_exit_code(result: Any) -> int:
-    link = result.get("link")
-    if link is None:
-        return 0
-    return 3 if link.get("status") in FAILED_MUTATION_STATUSES or link.get("success") is False else 0
+    return 3 if _project_load_link_failed(result) else 0
 
 
 @command("project", "load", help="Open a project file as a target",

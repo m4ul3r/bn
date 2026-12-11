@@ -46,6 +46,7 @@ from ..formatters import (
     _render_target_list_text,
     _render_target_use_text,
 )
+from ..mutation_statuses import project_auto_link_failed
 from ..paths import project_root
 from ..target_hint import instance_option, target_option
 from ..transport import BridgeError, BridgeUnreachableError, _resolve_timeout, unwrap_result
@@ -1909,7 +1910,11 @@ def _session_restart(args: argparse.Namespace) -> int:
                 },
                 instance_id=instance.instance_id,
             )
-            reloaded.append(unwrap_result(r, "project_load"))
+            loaded = unwrap_result(r, "project_load")
+            # The target is open even if its import bindings could not be restored.
+            if _project_load_link_failed(loaded):
+                loaded["auto_link_failed"] = True
+            reloaded.append(loaded)
         except BridgeError as exc:
             reloaded.append({
                 "path": t["project_path"] or t["project_file_id"],
@@ -1921,7 +1926,10 @@ def _session_restart(args: argparse.Namespace) -> int:
         instance.instance_id, inherited_roots
     )
 
-    failures = [x for x in reloaded if isinstance(x, dict) and x.get("error")]
+    reload_failed = any(
+        isinstance(x, dict) and (x.get("error") or x.get("auto_link_failed"))
+        for x in reloaded
+    )
     result: dict[str, Any] = {
         "instance_id": instance.instance_id,
         "pid": instance.pid,
@@ -1944,7 +1952,25 @@ def _session_restart(args: argparse.Namespace) -> int:
     result["env"] = env_report
     cli._emit_result(args, result, text_renderer=_render_session_start_text, stem="session-restart")
     project_reopen_failed = project_result is not None and not project_result["opened"]
-    return 1 if failures or project_reopen_failed or association_error or reload_capture_failed else 0
+    return 1 if reload_failed or project_reopen_failed or association_error or reload_capture_failed else 0
+
+
+def _project_load_link_failed(result: Any) -> bool:
+    if not isinstance(result, dict):
+        raise BridgeError("malformed project_load result: expected an object")
+    link = result.get("link")
+    if link is None:
+        return False
+    if not isinstance(link, dict):
+        raise BridgeError("malformed project_load result: expected an object for link")
+    status, success = link.get("status"), link.get("success")
+    if project_auto_link_failed(status, success):
+        return True
+    if status is not None and not isinstance(status, str):
+        raise BridgeError("malformed project_load result: expected a string for link.status")
+    if success is not None and not (isinstance(success, int) and success in (0, 1)):
+        raise BridgeError("malformed project_load result: expected a boolean for link.success")
+    return False
 
 
 def _require_headless_lifecycle(inst: Any) -> None:

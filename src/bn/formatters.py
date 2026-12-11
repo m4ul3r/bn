@@ -19,7 +19,7 @@ from .transport import BridgeError
 # anything outside that copy would silently skip the revert-on-failure path.
 # Re-exported under this name because CLAUDE.md documents it here and tests pin
 # `bn.formatters.FAILED_MUTATION_STATUSES`.
-from .mutation_statuses import FAILED_MUTATION_STATUSES  # noqa: E402,F401
+from .mutation_statuses import FAILED_MUTATION_STATUSES, project_auto_link_failed  # noqa: E402,F401
 
 # Text cells must not inject terminal controls, rows, or invisible direction
 # changes. Keep printable Unicode intact; JSON output never uses this helper.
@@ -1584,6 +1584,15 @@ def _render_project_files_text(value: Any) -> str:
     return "\n".join(lines)
 
 
+def _project_auto_link_failure(link: Any) -> str | None:
+    """Failure status for a loaded view, or None for successful/skipped linking."""
+    status = _text_value(link, "status")
+    success = _flag_field(link, "success")
+    if project_auto_link_failed(status, success):
+        return status or "<unknown>"
+    return None
+
+
 @_discloses
 def _render_project_load_text(value: Any) -> str:
     if not isinstance(value, dict):
@@ -1597,9 +1606,7 @@ def _render_project_load_text(value: Any) -> str:
     # `notes` (which `_render_load_text` prints); no second line for it.
     if _field_present(value, "link"):
         link = _field_dict(value, "link")
-        status = _text_value(link, "status")
-        success = _flag_field(link, "success")
-        failed = status in FAILED_MUTATION_STATUSES or success is False
+        failed = _project_auto_link_failure(link)
         counted = _field_present(link, "linked") or _field_present(link, "unresolved")
         if failed and not counted:
             # A link that failed by exception carries no counters; `?` would
@@ -1612,7 +1619,7 @@ def _render_project_load_text(value: Any) -> str:
             text += (f"\nlinked: {_project_count_text(link, 'linked')} "
                      f"({_project_rows_count(link, 'unresolved')} unresolved)")
         if failed:
-            text += f"\nauto-link FAILED: {_escape_control_chars(status or '<unknown>')}"
+            text += f"\nauto-link FAILED: {_escape_control_chars(failed)}"
         message = _project_link_message(link)
         if message:
             text += f"\nauto-link note: {_escape_control_chars(message)}"
@@ -2116,6 +2123,7 @@ def _render_session_start_text(value: Any) -> str:
         for item in loaded:
             if isinstance(item, dict):
                 error = item.get("error")
+                notes = _field_list(item, "notes")
                 if error:
                     # #857 r4 minor: name the path actually TRIED. A restart
                     # reloads a saved target from its backing database, so
@@ -2150,9 +2158,16 @@ def _render_session_start_text(value: Any) -> str:
                     # count buried in `link` is not disclosure.
                     if _field_present(item, "link"):
                         link = _field_dict(item, "link")
+                        failure = _project_auto_link_failure(link)
+                        if failure:
+                            lines.append(f"  auto-link FAILED: {_escape_control_chars(failure)}")
+                            if not notes:
+                                reason = _text_value(link, "error") or _project_link_message(link)
+                                if reason:
+                                    lines.append(f"  auto-link note: {_escape_control_chars(reason)}")
                         lines.extend(_rebind_lines(link, changed_only=True))
                         lines.extend(_refused_library_lines(link))
-                for note in _field_list(item, "notes"):
+                for note in notes:
                     lines.append(f"  note: {note}")
             else:
                 lines.append(f"- {_render_fallback_text(item)}")
