@@ -1541,7 +1541,9 @@ def test_gated_reads_say_retry_while_a_refresh_is_running_996(monkeypatch):
     # package copy), reached through the globals of a name it imports from there.
     bridge_state = types.SimpleNamespace(**bridge.view_session_key.__globals__)
     instance = bridge.BinaryNinjaBridge()
-    bv = _FakeBV(strings=[])
+    fake_bn = sys.modules["binaryninja"]
+    sym = fake_bn.Symbol(fake_bn.SymbolType.ImportedFunctionSymbol, 0x1000, "decode")
+    bv = _FakeBV(strings=[], symbols=[sym])
     monkeypatch.setattr(instance, "_resolve_view", lambda selector: bv)
     monkeypatch.setattr(instance.targets, "resolve", lambda selector: bv)
     monkeypatch.setattr(instance.targets, "resolve_with_snapshot",
@@ -1550,8 +1552,18 @@ def test_gated_reads_say_retry_while_a_refresh_is_running_996(monkeypatch):
                         lambda strict=False: [{"target_id": "sole-target"}])
     bridge._quick_loaded_views.add(bv)
 
-    with pytest.raises(RuntimeError, match=r"Run `bn refresh`"):
-        bridge_state.require_analysis(bv, "Callsites")
+    # #1149: imports are available immediately; caller counts and field
+    # references need analysis, even when the final answer really is zero.
+    gated_reads = (
+        lambda: bridge_state.require_analysis(bv, "Callsites"),
+        lambda: instance._strings(None, query=None, offset=0, limit=10),
+        lambda: instance._imports(None, with_callers=True),
+        lambda: instance._field_xrefs(None, "Record.length"),
+    )
+    assert [row["name"] for row in instance._imports(None)["items"]] == ["decode"]
+    for call in gated_reads:
+        with pytest.raises(RuntimeError, match=r"Run `bn refresh`"):
+            call()
 
     seen: list[tuple[str, int, int]] = []
 
@@ -1559,13 +1571,14 @@ def test_gated_reads_say_retry_while_a_refresh_is_running_996(monkeypatch):
         # BN can grow the total and reset the count during one refresh (#1020).
         for count, total in ((1879, 2117), (238, 2607), (20440, 20471)):
             bv.analysis_progress = types.SimpleNamespace(count=count, total=total)
-            for call in (
-                lambda: bridge_state.require_analysis(bv, "Callsites"),
-                lambda: instance._strings(None, query=None, offset=0, limit=10),
-            ):
+            assert [row["name"] for row in instance._imports(None)["items"]] == ["decode"]
+            for call in gated_reads:
                 with pytest.raises(RuntimeError) as exc:
                     call()
                 seen.append((str(exc.value), count, total))
+        bv.types["Record"] = _FakeType("struct Record", members=[_FakeMember(0, "length", "int")])
+        bv.get_code_refs_for_type_field = lambda name, offset: []
+        bv.get_data_refs_for_type_field = lambda name, offset: []
 
     bv.update_analysis_and_wait = analyse
     instance._refresh(None)
@@ -1582,6 +1595,10 @@ def test_gated_reads_say_retry_while_a_refresh_is_running_996(monkeypatch):
     assert bv not in bridge._quick_loaded_views
     assert bv not in bridge_state._refreshing_views
     bridge_state.require_analysis(bv, "Callsites")  # analysed: no refusal
+    row = instance._imports(None, with_callers=True)["items"][0]
+    assert (row["code_ref_count"], row["caller_count"], row["callers"]) == (0, 0, [])
+    refs = instance._field_xrefs(None, "Record.length")
+    assert refs["total"] == 0 and refs["items"] == []
 
 
 @pytest.mark.parametrize("progress", [

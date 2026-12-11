@@ -1101,6 +1101,7 @@ def _field_xrefs(ctx, selector: str | None, field_spec: str,
     offset = _validate_count(offset, label="offset", minimum=0)
     limit = _validate_count(limit, label="limit", minimum=1, allow_none=True)
     bv = ctx._resolve_view(selector)
+    require_analysis(bv, "Field cross-reference lookup")
     field = _resolve_type_field(ctx, bv, field_spec)
 
     code_refs = []
