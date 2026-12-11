@@ -1104,29 +1104,38 @@ def _emit_result(
 _REGEX_METACHARS = ".|()[]{}*+?^$\\"
 
 
-def _maybe_regex_hint(args: argparse.Namespace, result: Any, query: str | None) -> None:
-    """When a NON-regex search whose query contains regex metacharacters matched
-    nothing, nudge toward --regex on stderr -- the query was taken literally, so
-    a pattern like `init|fini` silently returns zero results with no clue (#122).
-    Suppressed when --regex/--exact is set or the query is plain text.
+def _regex_notes(
+    args: argparse.Namespace, result: Any, query: str | None,
+) -> tuple[str, ...]:
+    """Disclose a function search's matching mode and suggest --regex for a
+    literal miss with metacharacters (#122). Never suggest a pattern after a
+    retry, or when --regex/--exact is set.
 
     Deliberately NOT suppressed for --word (#694 item 7): the bridge's word-mode
     match is `\\b` + `re.escape(query)` + `\\b` (see
     `read_listing._search_functions`), i.e. still a literal token match, just
     boundary-anchored -- so "was matched literally" remains true and the nudge
     to add --regex is still good advice under --word."""
-    if not query or getattr(args, "regex", False) or getattr(args, "exact", False):
-        return
+    if query is None or not isinstance(result, dict):
+        return ()
+    if result.get("regex_fallback") is True:
+        # "." retries even when the literal pass found a subset of names.
+        reason = "" if query == "." else " matched no function literally;"
+        return (f'note: "{query}"{reason} retried as a regex (it contains '
+                "metacharacters). Add --exact for a literal match.",)
+    notes: tuple[str, ...] = ()
+    if result.get("regex_fallback") is False:
+        mode = "as a regex" if getattr(args, "regex", False) else "literally"
+        notes = (f'note: "{query}" matched no function {mode}; '
+                 "no regex fallback was attempted.",)
+    if getattr(args, "regex", False) or getattr(args, "exact", False):
+        return notes
     # Every collection read is now a {kind, items, total, ...} envelope (#275),
     # so "empty" is just total == 0 -- no bare-list special-case.
-    empty = isinstance(result, dict) and result.get("total") == 0
-    if not empty or not any(ch in query for ch in _REGEX_METACHARS):
-        return
-    print(
-        f'note: 0 matches; "{query}" was matched literally. It contains regex '
-        "metacharacters -- add --regex to match it as a pattern.",
-        file=sys.stderr,
-    )
+    if result.get("total") == 0 and any(ch in query for ch in _REGEX_METACHARS):
+        notes += (f'note: 0 matches; "{query}" was matched literally. It contains regex '
+                  "metacharacters -- add --regex to match it as a pattern.",)
+    return notes
 
 
 def _should_retry_as_regex(args: argparse.Namespace, result: Any, query: str) -> bool:
@@ -2293,6 +2302,55 @@ def _contextualize_diagnostic_hints(
     return value
 
 
+def _request_with_regex_fallback(
+    args: argparse.Namespace,
+    op: str,
+    params: dict[str, Any],
+    *,
+    query: str | None,
+    timeout_kwargs: dict[str, Any],
+    **routing: Any,
+) -> dict[str, Any]:
+    """Return the final bridge reply, including the answering instance.
+
+    Each search (one survey row or one ordinary call) owns one budget. The
+    first send resolves its own timeout; only the retry gets the remainder
+    (#694). Keep the original routing and never mutate shared survey params.
+    """
+    budget = None
+    if query is not None:
+        budget = _resolve_timeout(
+            None, default=timeout_kwargs.get("default_timeout", DEFAULT_REQUEST_TIMEOUT))
+    deadline = time.monotonic() + budget if budget is not None else None
+    response = send_request(op, params=params, **routing, **timeout_kwargs)
+    if query is None:
+        return response
+
+    result = unwrap_result(response, op)
+    if not _should_retry_as_regex(args, result, query):
+        if isinstance(result, dict) and result.get("total") == 0:
+            result["regex_fallback"] = False
+        return response
+
+    retry_timeout = None
+    if deadline is not None:
+        retry_timeout = deadline - time.monotonic()
+        if retry_timeout <= 0:
+            raise BridgeError(
+                f"Timed out before the regex-fallback retry for {op!r}; the "
+                f"{budget:g}s end-to-end request budget was already spent on "
+                "the literal search (raise BN_REQUEST_TIMEOUT to allow both)"
+            )
+    response = send_request(
+        op, params={**params, "regex": True}, **routing,
+        timeout=retry_timeout, resolved=True,
+    )
+    result = unwrap_result(response, op)
+    if isinstance(result, dict):
+        result["regex_fallback"] = True
+    return response
+
+
 def _call(
     args: argparse.Namespace,
     op: str,
@@ -2371,6 +2429,7 @@ def _call(
             allow_implicit_target=allow_implicit_target,
             text_renderer=text_renderer,
             timeout_kwargs=timeout_kwargs,
+            regex_fallback_query=regex_fallback_query,
             stem=stem,
             route_rendered_commands=route_rendered_commands,
         )
@@ -2383,27 +2442,14 @@ def _call(
     # The selector this request actually routed with (an implicit sole
     # target resolves to its target_id), for advice printed after it.
     args._resolved_target = target
-    # One end-to-end deadline for this call, resolved exactly once (#694 item
-    # 8). Without it, the literal request below and the regex-fallback retry
-    # further down each re-resolve BN_REQUEST_TIMEOUT from scratch, so a single
-    # command could run for up to double its declared budget. `budget` mirrors
-    # what the literal `send_request` call below resolves for itself (it is not
-    # passed `timeout=`/`resolved=True` -- its own resolution IS where this
-    # deadline's clock starts); only the retry, which runs strictly after,
-    # needs to be handed the shrinking remainder.
-    budget = _resolve_timeout(
-        None,
-        default=op_default_timeout if op_default_timeout is not None else DEFAULT_REQUEST_TIMEOUT,
-    )
-    deadline = time.monotonic() + budget if budget is not None else None
     try:
-        response = send_request(
-            op,
-            params=request_params,
+        response = _request_with_regex_fallback(
+            args, op, request_params,
+            query=regex_fallback_query,
+            timeout_kwargs=timeout_kwargs,
             target=target,
             instance_id=getattr(args, "instance", None),
             spawn_missing_named=spawn_missing_named,
-            **timeout_kwargs,
         )
     except BridgeError as exc:
         if contextual_hints:
@@ -2420,62 +2466,14 @@ def _call(
         answering = response.get("instance")
         if isinstance(answering, str) and answering:
             result["instance"] = answering
-    # Auto-regex fallback (#291.3): a metacharacter query that matched nothing
-    # literally is almost always meant as a pattern. Retry it once as a regex and
-    # disclose the switch, instead of returning a confident literal `none`. Only
-    # re-sends when the literal pass came back empty, so a query that DID match is
-    # untouched.
-    if regex_fallback_query is not None and _should_retry_as_regex(args, result, regex_fallback_query):
-        retry_params = dict(request_params)
-        retry_params["regex"] = True
-        retry_timeout = None
-        if deadline is not None:
-            retry_timeout = deadline - time.monotonic()
-            if retry_timeout <= 0:
-                raise BridgeError(
-                    f"Timed out before the regex-fallback retry for {op!r}; the "
-                    f"{budget:g}s end-to-end request budget was already spent on "
-                    "the literal search (raise BN_REQUEST_TIMEOUT to allow both)"
-                )
-        response = send_request(
-            op,
-            params=retry_params,
-            target=target,
-            instance_id=getattr(args, "instance", None),
-            spawn_missing_named=spawn_missing_named,
-            timeout=retry_timeout,
-            resolved=True,
-        )
-        result = unwrap_result(response, op)
-        # An in-band marker so a --format json consumer (which reads stdout, not
-        # the stderr note below) can tell the result set came from a regex
-        # fallback rather than a literal match (#291.3 review).
-        if isinstance(result, dict):
-            result["regex_fallback"] = True
-        print(
-            f'note: "{regex_fallback_query}" matched no function literally; retried as '
-            f"a regex (it contains metacharacters). Add --exact for a literal match.",
-            file=sys.stderr,
-        )
-        regex_hint_query = None  # the retry supersedes the add-`--regex` nudge
-    elif (
-        regex_fallback_query is not None
-        and isinstance(result, dict)
-        and result.get("total") == 0
-    ):
-        result["regex_fallback"] = False
-        print(
-            f'note: "{regex_fallback_query}" matched no function literally; '
-            "no regex fallback was attempted.",
-            file=sys.stderr,
-        )
     # Exit code is computed on the ORIGINAL result (it reads the full results
     # list); a result_transform (e.g. #408 --summary) only changes what is
     # rendered, never the verification-aware exit code.
     exit_code = result_exit_code(result) if result_exit_code is not None else 0
     # No bare-list CLI-side truncation: every paged read returns a {items, total,
     # offset, limit, returned, has_more} envelope and pages bridge-side (#275).
-    _maybe_regex_hint(args, result, regex_hint_query)
+    for note in _regex_notes(args, result, regex_fallback_query or regex_hint_query):
+        print(note, file=sys.stderr)
     _maybe_offset_hint(args, result, offset_hint_identifier)
     # The RAW bridge result, captured BEFORE any transform runs (#693 item 4).
     # `spill_status` and `truncation_note` -- both evaluated further down, and
@@ -2557,6 +2555,7 @@ def _fanout_call(
     text_renderer: Callable[[Any], str] | None,
     timeout_kwargs: dict[str, Any],
     stem: str,
+    regex_fallback_query: str | None = None,
     route_rendered_commands: bool = False,
 ) -> int:
     """Run *op* across every running bridge instance (``--all-instances``) and/or
@@ -2681,15 +2680,12 @@ def _fanout_call(
         for tsel in plan["tsels"]:
             units.append(("work", (iid, tsel)))
 
-    # Default-page notes per executed (instance, target), for stderr (#1037.4).
-    page_notes: dict[tuple[Any, Any], str] = {}
-
     def _run_one(item: tuple[Any, Any]) -> dict[str, Any]:
-        iid, tsel = item
+        iid, target = item
         row: dict[str, Any] = {"instance": iid}
         start = time.monotonic()
         try:
-            if tsel is None:
+            if target is None:
                 sub = argparse.Namespace(**vars(args))
                 sub.instance = iid
                 sub.all_instances = False  # per-(instance,target) call is a normal single call
@@ -2698,23 +2694,18 @@ def _fanout_call(
                     sub, require_target=require_target,
                     allow_implicit_target=allow_implicit_target,
                 )
-            else:
-                target = tsel
-            response = send_request(
-                op, params=request_params, target=target, instance_id=iid, **timeout_kwargs
+            response = _request_with_regex_fallback(
+                args, op, request_params,
+                query=regex_fallback_query,
+                timeout_kwargs=timeout_kwargs,
+                target=target, instance_id=iid,
             )
             row.update({"target": target, "ok": True,
                         _RESULT_ROW_KEY: unwrap_result(response, op)})
-            # #1037 item 4 review: the default-page note for THIS row, decided
-            # from the same reply (the helper is pure), kept beside the rows
-            # rather than in them so the fan-out envelope keeps its shape.
-            note = _default_page_note(args, unwrap_result(response, op))
-            if note:
-                page_notes[(iid, target)] = note
         except BridgeError as exc:
             # The row's error is a refusal for ONE (instance, target) call, so
             # its listing rows are respelled as that call (#1033 item 1).
-            row.update({"target": tsel, "ok": False,
+            row.update({"target": target, "ok": False,
                         "error": _target_hint_message(args, str(exc), fanout=True, instance=iid)})
         # Per-row wall-clock so an agent can see WHERE a broad survey spent its
         # time, not just that it felt slow (#417).
@@ -2772,16 +2763,22 @@ def _fanout_call(
         # dumping every instance's rows.
         estimate_only=bool(getattr(args, "estimate_output", False)),
     )
-    # #1037 item 4 review: a fan-out is the bulk-listing surface, so each
-    # successful row the DEFAULT page cut short gets the same stderr note as a
-    # single-target read, naming the row it describes.
-    if not getattr(args, "estimate_output", False):
-        for row in rows:
-            note = page_notes.get((row.get("instance"), row.get("target")))
-            if note:
-                where = ", ".join(part for part in (
-                    f"instance {row['instance']}" if row.get("instance") else "",
-                    f"target {row.get('target')}") if part)
+    # Emit notes in survey order, not worker completion order. Both the
+    # matching disclosure and the page note describe the final reply.
+    for row in rows:
+        if not row.get("ok"):
+            continue
+        value = unwrap_result(row, op)
+        notes = _regex_notes(args, value, regex_fallback_query)
+        if not getattr(args, "estimate_output", False):
+            page_note = _default_page_note(args, value)
+            if page_note:
+                notes += (page_note,)
+        if notes:
+            where = ", ".join(part for part in (
+                f"instance {row['instance']}" if row.get("instance") else "",
+                f"target {row.get('target')}") if part)
+            for note in notes:
                 print(note.replace("note: ", f"note: {where}: ", 1), file=sys.stderr)
     # Exit non-zero when EVERY instance failed, so a scripted consumer keying on
     # the exit code doesn't read a total failure as success (#169 L1 review). A
