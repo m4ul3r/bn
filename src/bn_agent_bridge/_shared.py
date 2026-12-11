@@ -137,10 +137,11 @@ _OPTIONAL_ROW_FIELDS: dict[str, dict[str, str]] = {
         "xref_functions": "--with-xrefs",
     },
     "imports": {
-        "library_source": "rows whose library is attributed",
-        "library_note": "null-library imports of a target with DT_NEEDED: why "
-                        "library is null",
-        "provenance": "imports recovered from a relocation with no import symbol",
+        "library_source": "attributed rows: namespace, symbol-version, project_link "
+                          "or external-location",
+        "library_note": "why library is null on unattributed rows",
+        "provenance": "relocation for imports recovered only from relocations, "
+                      "otherwise project_link for project-linked libraries",
         "code_ref_count": "--with-callers",
         "caller_count": "--with-callers",
         "callers": "--with-callers",

@@ -771,7 +771,7 @@ class TargetManager:
         # bv.file.modified does NOT flip True after our verified rename/comment/
         # retype writes, so `close` could not tell an agent it was about to
         # discard annotations. We track dirtiness ourselves: set on a committed
-        # change, cleared on save, surfaced by close. (L15)
+        # change, cleared by saving to the backing database (not an export).
         self._dirty_view_ids: set[str] = set()
         # view_id -> (project file id, path in project) of the DATABASE project
         # file this bridge created for a raw project view. BN keeps reporting
@@ -867,7 +867,7 @@ class TargetManager:
         return self._ids_by_object.get(bv)
 
     def mark_dirty(self, bv) -> None:
-        """Record that *bv* has a committed mutation not yet written to a .bndb."""
+        """Record a committed mutation not yet saved to the target's database."""
         with self._lock:
             vid = self._stable_view_id(bv)
             if vid is not None:
@@ -979,12 +979,17 @@ class TargetManager:
                 for recorded in list(paths):
                     if _same_file(recorded, path):
                         paths[recorded] = identity if (other == vid or in_place) else None
-            if vid is not None and not in_place:
-                if export:
-                    self._exports.setdefault(vid, {})[str(path)] = identity
-                else:
+            if vid is not None:
+                if not export and in_place:
+                    # A failed filename restore can leave a previously raw
+                    # target homed at a new database. Never replay an older one.
+                    self._database_paths.pop(vid, None)
+                    self._database_identities.pop(vid, None)
+                elif not export:
                     self._database_paths[vid] = str(path)
                     self._database_identities[vid] = identity
+                elif not in_place:
+                    self._exports.setdefault(vid, {})[str(path)] = identity
             # The file ledger: every save, in place included, replaces what
             # this bridge knew about that file.
             for recorded in [p for p in self._written_files if _same_file(p, path)]:
@@ -4088,7 +4093,9 @@ class BinaryNinjaBridge:
                 filename or out, identity.sha256 if identity else None))
         except Exception:  # noqa: BLE001 - no cache path is not ownership
             cache_path = None
-        own_primary = _is_own_database_destination(out, filename, cache_path)
+        recorded = self.targets.recorded_database(bv)
+        own_primary = (_is_own_database_destination(out, filename, cache_path)
+                       or _same_file(out, recorded))
         # A database view saved over its own file (the default for a target
         # opened from a `.bndb`): neither an export nor a re-home. Decided now
         # for the same reason as above -- the write replaces the inode.
@@ -4231,12 +4238,10 @@ class BinaryNinjaBridge:
             # copy and we could not undo it. Surface a degraded success (rehomed)
             # rather than a clean one so callers know the original identity moved and
             # `bn close <selector>` may no longer resolve it (#256 review).
-            self.targets.clear_dirty(bv)  # the bytes are persisted regardless
-            # No record needed here, and this is not an omission: the restore
-            # FAILED, so the live view is still homed at `saved` and a restart
-            # reloads `filename` -- which IS that database. `note_database`'s
-            # divergence guard would skip it for exactly this reason, so calling
-            # it was dead code that read as if it were doing something (#857 r5).
+            # This database now IS the target's home. Retire any earlier
+            # backing path so restart cannot choose stale work over it.
+            self.targets.note_database(bv, saved)
+            self.targets.clear_dirty(bv)
             degraded = {
                 "ok": True,
                 "saved": True,
@@ -4255,14 +4260,13 @@ class BinaryNinjaBridge:
             _disclose_open_target_collision(self.targets, bv, saved, degraded)
             self._stamp_cache_writer(saved, degraded)
             return degraded
-        self.targets.clear_dirty(bv)  # mutations are now persisted (L15)
         # #753: the live filename was just restored to the ORIGINAL path, so from
         # here on nothing in the view says where its analysis actually lives.
         # Record it, or `session restart` reopens the raw bytes and discards this
         # save silently.
         #
-        # DEFAULT saves only. An explicit `--path` save is a copy -- an EXPORT,
-        # not the target's new home -- so recording it re-pointed the target's
+        # An explicit save elsewhere is a copy -- an EXPORT, not the
+        # target's new home -- so recording it re-pointed the target's
         # restart identity at the copy: restart reopened the export instead of
         # the database the target IS, and a since-deleted scratch export made
         # that target fail to reload and vanish. That is the identity move
@@ -4270,6 +4274,7 @@ class BinaryNinjaBridge:
         # (#857 round-4 regression, introduced by this change).
         result = {"ok": True, "saved": True, "path": saved}
         if own_primary or in_place:
+            self.targets.clear_dirty(bv)
             self.targets.note_database(bv, saved)
         else:
             # An EXPORT (#1036 items 4-5): recorded in its own ledger so a
@@ -4291,9 +4296,14 @@ class BinaryNinjaBridge:
                 result["default_cache_fallback"] = cache_path
                 result["default_cache_fallback_refused"] = self._cache_holds_other_work(
                     bv, cache_path, filename)
-            result["restart_path"] = self.targets.recorded_database(bv) or filename or None
-            result["restart_path_is_database"] = bool(
-                self.targets.recorded_database(bv) or filename.endswith(".bndb"))
+            # #1058: the copy contains every change, but the database that
+            # restart would open did not receive them. Keep the stop/restart
+            # guard exactly as it was, even after repeated exports.
+            backing = recorded or (filename if filename.endswith(".bndb") else None)
+            result["backing_database"] = backing
+            result["restart_path"] = backing or filename or None
+            result["restart_path_is_database"] = backing is not None
+            result["unsaved"] = self.targets.is_dirty(bv)
         self._stamp_cache_writer(saved, result)
         _disclose_open_target_collision(self.targets, bv, saved, result)
         return result
@@ -5992,7 +6002,7 @@ def _is_own_database_destination(saved: str, filename: str,
     sibling existed on disk (#857 round-5 regression). The two destinations that
     ARE the target's own database:
 
-    * its adjacent sibling, ``<filename>.bndb`` -- what a default save writes;
+    * a raw target's sibling, ``<filename>.bndb`` -- what a default save writes;
     * its cache copy, *cache_path* (`_cache_bndb_path`, keyed on the raw
       file's content, so the caller that hashed the file supplies it) -- what
       a default save falls back to when the adjacent path is not writable.
@@ -6006,7 +6016,7 @@ def _is_own_database_destination(saved: str, filename: str,
     # #869: identity, not spelling. `.resolve()` alone sees a symlink and not
     # a HARD link, so a save through a hard link of the sibling looked like
     # an export and recorded nothing.
-    if _same_file(saved, filename + ".bndb"):
+    if not filename.endswith(".bndb") and _same_file(saved, filename + ".bndb"):
         return True
     return bool(cache_path) and _same_file(saved, cache_path)
 

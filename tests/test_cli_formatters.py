@@ -4488,10 +4488,27 @@ def test_save_text_says_an_export_is_complete_but_not_the_targets_database():
     })
     assert out.splitlines()[0] == "saved: /out/demod.bndb"
     assert "note: a complete copy of this analysis with every change so far" in out
-    assert "a plain `bn save` writes /ro/demod.bndb" in out
+    assert "a plain `bn save` tries /ro/demod.bndb" in out
     assert "reopens /ro/demod (the raw file, without this analysis)" in out
     plain = _render_save_text({"ok": True, "saved": True, "path": "/ro/demod.bndb"})
     assert plain == "saved: /ro/demod.bndb"
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_export_text_distinguishes_the_copy_from_target_state_1058(dirty):
+    from bn.formatters import _render_save_text
+
+    out = _render_save_text({
+        "saved": True, "path": "/out/copy.bndb", "export": True,
+        "default_save_path": "/work/app.bndb", "restart_path": "/work/app.bndb",
+        "restart_path_is_database": True, "unsaved": dirty,
+    })
+    assert "complete copy" in out
+    if dirty:
+        assert "restart path is /work/app.bndb" in out
+        assert "\nunsaved: yes (`session restart` refuses" in out
+    else:
+        assert "reopens /work/app.bndb" in out and "\nunsaved: no" in out
 
 
 def test_render_session_start_text_malformed_notes_do_not_hide_link_error():

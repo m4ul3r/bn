@@ -1364,12 +1364,17 @@ def _render_save_text(value: Any) -> str:
         elif fallback:
             plain = f"tries {default}, then the cache {fallback} if that is not writable"
         else:
-            plain = f"writes {default}"
+            plain = f"tries {default}"
+        unsaved = _flag_field(value, "unsaved")
+        reopen = "the restart path is" if unsaved else "`session restart` reopens"
         line += (
             f"\nnote: a complete copy of this analysis with every change so far; the target's "
-            f"own database is separate: a plain `bn save` {plain}, and `session restart` reopens "
+            f"own database is separate: a plain `bn save` {plain}, and {reopen} "
             f"{restart} ({restart_what})"
         )
+        if unsaved is not None:
+            line += ("\nunsaved: yes (`session restart` refuses unsaved changes)"
+                     if unsaved else "\nunsaved: no")
     collision = _field_dict(value, "collides_with_open_target")
     if collision:
         # #857 r4: a save landing on a file another target already has open makes
@@ -2880,6 +2885,8 @@ def _render_name_address_rows(value: Any, *, mangled: bool = False) -> str:
         library = item.get("library")
         if library:
             line += f" [{_escape_control_chars(library)}]"
+            if item.get("library_source") in ("project_link", "external-location"):
+                line += " (BN link)"
         raw_name = item.get("raw_name")
         if raw_name and raw_name != name:
             # Both extra columns carry target-supplied text (an import's library
@@ -4185,13 +4192,17 @@ def _render_imports_summary_text(value: Any) -> str:
         lines.append("needed libraries (DT_NEEDED):")
         for lib in needed:
             lines.append(f"  {lib}")
-    # #969: per-import library attribution (BN namespace or ELF symbol
-    # version), aggregated. Shown only when at least one import IS attributed:
+    # #969: per-import library attribution, aggregated. Shown only when
+    # at least one import IS attributed:
     # a lone "(unattributed)" row restates the total and says nothing.
     by_library = _field_dict(value, "by_library")
     if any(lib != "(unattributed)" for lib in by_library):
         lines.append("")
-        lines.append("by library (BN namespace or symbol version requirement):")
+        sources = _field_dict(value, "by_library_source")
+        if "project_link" in sources or "external-location" in sources:
+            lines.append("by library (BN namespace, symbol version requirement or BN link):")
+        else:
+            lines.append("by library (BN namespace or symbol version requirement):")
         for lib, count in sorted(by_library.items(), key=lambda x: -_int_or_default(x[1])):
             lines.append(f"  {_fmt_count(count):>5}  {_escape_control_chars(lib)}")
     # #1037 item 6: why the rest are null -- stated also when EVERY import is.
