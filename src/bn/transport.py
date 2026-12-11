@@ -1578,6 +1578,18 @@ def _verify_response_identity(
             f"expected {expected!r}, received {actual!r}; "
             "refusing data from a different or stale bridge"
         )
+
+
+def _set_socket_deadline(sock: socket.socket, deadline: float | None) -> None:
+    """Socket timeouts apply per call, not across a whole exchange."""
+    if deadline is None:
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("end-to-end request deadline expired")
+    sock.settimeout(remaining)
+
+
 def _send_cancel_request(instance: BridgeInstance, request_id: str) -> bool:
     """Return whether the cancellation request was sent, not whether it took effect."""
     payload = {
@@ -1587,17 +1599,23 @@ def _send_cancel_request(instance: BridgeInstance, request_id: str) -> bool:
         "_bridge_identity": _instance_identity(instance),
     }
     encoded = (json.dumps(payload) + "\n").encode("utf-8")
+    # Cancellation happens *after* the request deadline. Give the whole
+    # best-effort exchange its own short budget, including draining the reply.
+    deadline = time.monotonic() + CANCEL_REQUEST_TIMEOUT
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(CANCEL_REQUEST_TIMEOUT)
+            _set_socket_deadline(sock, deadline)
             sock.connect(str(instance.socket_path))
             _verify_socket_peer_pid(sock, instance)
+            _set_socket_deadline(sock, deadline)
             sock.sendall(encoded)
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_WR)
             with contextlib.suppress(OSError):
-                while sock.recv(65536):
-                    pass
+                while True:
+                    _set_socket_deadline(sock, deadline)
+                    if not sock.recv(65536):
+                        break
         return True
     except (OSError, BridgeError):
         return False
@@ -1610,13 +1628,20 @@ def _send_request_to_instance(
     params: dict[str, Any] | None = None,
     target: str | None = None,
     timeout: float | None = None,
-    timeout_display: float | None = None,
+    deadline: float | None = None,
     default_timeout: float | None = DEFAULT_REQUEST_TIMEOUT,
     connect_retries: int = 4,
     resolved: bool = False,
     idle_probe: bool = False,
     require_peer_pid: bool = False,
 ) -> dict[str, Any]:
+    # send_request supplies the deadline from before selection, and retains
+    # the original timeout for diagnostics. Direct callers start here.
+    if not resolved:
+        timeout = _resolve_timeout(timeout, default=default_timeout)
+    if deadline is None and timeout is not None:
+        deadline = time.monotonic() + timeout
+
     process_state = _process_state(instance.pid)
     if process_state in {"T", "t"}:
         raise BridgeUnreachableError(
@@ -1677,13 +1702,6 @@ def _send_request_to_instance(
         payload["no_wait"] = True
 
     encoded = (json.dumps(payload) + "\n").encode("utf-8")
-    # BN_REQUEST_TIMEOUT is one end-to-end budget, applied exactly once. A caller
-    # that already resolved it (send_request) hands
-    # down the *remaining* slice; re-resolving here would restore the full env
-    # value and let a multi-page collection run for a multiple of its own budget.
-    if not resolved:
-        timeout = _resolve_timeout(timeout, default=default_timeout)
-    deadline = time.monotonic() + timeout if timeout is not None else None
 
     chunks: list[bytes] = []
     last_error: OSError | None = None
@@ -1694,23 +1712,16 @@ def _send_request_to_instance(
     cancel_sent = False
     send_attempted = False
     for attempt in range(connect_retries):
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                last_error = TimeoutError("end-to-end request deadline expired")
-                break
-        else:
-            remaining = None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                if remaining is not None:
-                    sock.settimeout(remaining)
+                _set_socket_deadline(sock, deadline)
                 sock.connect(str(instance.socket_path))
                 reached = True
                 if require_peer_pid:
                     _verify_socket_peer_pid(sock, instance, required=True)
                 else:
                     _verify_socket_peer_pid(sock, instance)
+                _set_socket_deadline(sock, deadline)
                 # sendall can transmit a complete JSON value and then time out
                 # before its newline. The bridge also accepts JSON at EOF, so
                 # delivery is uncertain from the first transmission attempt.
@@ -1735,6 +1746,7 @@ def _send_request_to_instance(
                     notice.start()
                 try:
                     while True:
+                        _set_socket_deadline(sock, deadline)
                         chunk = sock.recv(65536)
                         if not chunk:
                             break
@@ -1748,7 +1760,11 @@ def _send_request_to_instance(
             last_error = exc
             if isinstance(exc, TimeoutError) and send_attempted:
                 cancel_sent = _send_cancel_request(instance, str(payload["id"]))
-            if exc.errno not in TRANSIENT_SOCKET_ERRNOS or attempt == connect_retries - 1:
+            if (
+                send_attempted
+                or exc.errno not in TRANSIENT_SOCKET_ERRNOS
+                or attempt == connect_retries - 1
+            ):
                 break
             delay = 0.05 * (attempt + 1)
             if deadline is not None:
@@ -1776,7 +1792,7 @@ def _send_request_to_instance(
         # payload -- that misreports the failure as "invalid JSON".
         raise BridgeError(
             f"Connection to Binary Ninja bridge pid {instance.pid} failed mid-response for op '{op}' "
-            f"after {len(b''.join(chunks))} bytes ({type(last_error).__name__}: {last_error})"
+            f"after {sum(map(len, chunks))} bytes ({type(last_error).__name__}: {last_error})"
             + (f". {cancellation}" if isinstance(last_error, TimeoutError) else "")
         ) from last_error
     if last_error is not None:
@@ -1784,12 +1800,7 @@ def _send_request_to_instance(
             # `:g` keeps the real value for a sub-second timeout (0.01 -> "0.01s")
             # instead of rounding to "0.0s" (#370.3), while a whole-second value
             # still reads cleanly (30.0 -> "30s").
-            shown_timeout = timeout if timeout_display is None else timeout_display
-            timeout_suffix = (
-                f" after {shown_timeout:g}s"
-                if shown_timeout is not None
-                else ""
-            )
+            timeout_suffix = f" after {timeout:g}s" if timeout is not None else ""
             raise BridgeError(
                 f"Timed out waiting for Binary Ninja bridge pid {instance.pid} at {instance.socket_path}"
                 f"{timeout_suffix} (op '{op}'). {cancellation}"
@@ -2384,20 +2395,17 @@ def send_request(
     # and the child bridge's cancellation would be scheduled off the wrong number.
     if not resolved:
         timeout = _resolve_timeout(timeout, default=default_timeout)
-    requested_timeout = timeout
     deadline = time.monotonic() + timeout if timeout is not None else None
     instance = choose_instance(
         instance_id,
         spawn_missing_named=spawn_missing_named,
         timeout=timeout,
     )
-    if deadline is not None:
-        timeout = deadline - time.monotonic()
-        if timeout <= 0:
-            raise BridgeError(
-                f"Timed out selecting a bridge instance for op {op!r}; "
-                "the end-to-end request deadline expired before connecting"
-            )
+    if deadline is not None and time.monotonic() >= deadline:
+        raise BridgeError(
+            f"Timed out selecting a bridge instance for op {op!r}; "
+            "the end-to-end request deadline expired before connecting"
+        )
     # Only positive feature evidence permits a bare refresh to skip the legacy
     # CLI count refusal. Use the selected registry, not a separate probe or
     # second choose_instance call: both preflight and act must name this bridge.
@@ -2414,27 +2422,25 @@ def send_request(
             params={},
             target=None,
             timeout=timeout,
-            timeout_display=requested_timeout,
+            deadline=deadline,
             default_timeout=default_timeout,
             connect_retries=connect_retries,
             resolved=True,
             idle_probe=idle_probe,
         )
         target = implicit_target_selector(listed)
-        if deadline is not None:
-            timeout = deadline - time.monotonic()
-            if timeout <= 0:
-                raise BridgeError(
-                    "Timed out resolving a legacy bridge target for refresh; "
-                    "the end-to-end request deadline expired before refresh"
-                )
+        if deadline is not None and time.monotonic() >= deadline:
+            raise BridgeError(
+                "Timed out resolving a legacy bridge target for refresh; "
+                "the end-to-end request deadline expired before refresh"
+            )
     response = _send_request_to_instance(
         instance,
         op,
         params=params,
         target=target,
         timeout=timeout,
-        timeout_display=requested_timeout,
+        deadline=deadline,
         default_timeout=default_timeout,
         connect_retries=connect_retries,
         resolved=True,

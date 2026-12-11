@@ -252,9 +252,9 @@ def test_legacy_refresh_preflight_shares_the_request_deadline(
         clock[0] += 2.0
         return selected
 
-    def send(instance, op, *, timeout=None, resolved=False, **kwargs):
+    def send(instance, op, *, deadline, resolved=False, **kwargs):
         assert instance is selected and resolved is True
-        calls.append((op, timeout))
+        calls.append((op, deadline - clock[0]))
         if op == "list_targets":
             clock[0] += preflight_elapsed
             return {"ok": True, "result": [{"target_id": "legacy:0"}]}
