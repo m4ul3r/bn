@@ -1403,6 +1403,27 @@ def test_project_init_sync_failure_after_open_is_exit_1(
     assert "`bn project libs --sync`" in captured.out
 
 
+def test_project_init_artifact_uses_the_bridge_that_answered_sync(
+    fake_transport, monkeypatch, tmp_path, capsys
+):
+    import bn.commands.project
+
+    root = _rootfs(tmp_path)
+    _patch_layout(monkeypatch, root)
+    _patch_projects_dir(monkeypatch, tmp_path)
+    _one_instance(monkeypatch)
+    fake_transport({
+        "project_create": {"ok": True, "result": _project_info(root + ".bnpr", created=True)},
+        "associate_project_roots": {"ok": True, "result": {"associated": []}},
+        "project_sync_libs": {"ok": True, "result": _sync_result(root), "instance": "lab-full"},
+    })
+    out = tmp_path / "init.json"
+    assert bn.cli.main(["-i", "lab", "project", "init", root, "--format", "json",
+                        "--out", str(out)]) == 0
+    assert json.loads(capsys.readouterr().out)["instance"] == "lab-full"
+    assert json.loads(out.read_text())["instance"] == "lab"
+
+
 def test_project_init_json_summary(fake_transport, monkeypatch, tmp_path, capsys):
     import bn.commands.project
     root = _rootfs(tmp_path)

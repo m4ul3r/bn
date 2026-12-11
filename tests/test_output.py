@@ -447,13 +447,24 @@ def test_spill_envelope_carries_provenance_653(tmp_path, monkeypatch):
     assert res.artifact["instance"] == "a1b2c3"
 
 
-def test_provenance_omits_unknown_values_653():
+def test_provenance_omits_unknown_values_653(tmp_path):
     """A None target/instance must not stamp a misleading null."""
     from bn.output import write_output_result
 
-    res = write_output_result({"kind": "x"}, fmt="json", out_path=None, stem="x",
+    res = write_output_result({"kind": "x"}, fmt="json", out_path=tmp_path / "x", stem="x",
                               provenance={"target": None, "instance": None})
-    assert res.artifact is None      # small output: no artifact envelope at all
+    envelope = json.loads(res.rendered)
+    assert "target" not in envelope and "instance" not in envelope
+
+
+def test_text_artifact_keeps_provenance_on_one_line(tmp_path):
+    from bn.output import write_bytes_result
+
+    res = write_bytes_result(b"data", fmt="text", out_path=tmp_path / "data",
+                             provenance={"target": "demo\npart", "instance": None})
+    envelope = _parse_envelope(res.rendered)
+    assert envelope["target"] == r"demo\npart"
+    assert "instance" not in envelope
 
 
 # --- #591: spill retention -------------------------------------------------

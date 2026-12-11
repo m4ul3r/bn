@@ -139,12 +139,12 @@ _INSTANCE_ID_ARG = arg("--instance-id", dest="instance", default=argparse.SUPPRE
 def _project_open(args: argparse.Namespace) -> int:
     cli._require_nonempty_instance(args)
     path = _canonical_project_path(args.path)
-    result, _pinned, attached = _attach_or_open(args, path, "project_open", {"path": path},
-                                                "project-open")
+    result, pinned, attached = _attach_or_open(args, path, "project_open", {"path": path},
+                                               "project-open")
     cli._emit_result(
         args, result,
         text_renderer=_render_project_attach_text if attached else _render_project_info_text,
-        stem="project-open")
+        stem="project-open", instance=pinned)
     return 0
 
 
@@ -331,6 +331,7 @@ def _project_init(args: argparse.Namespace) -> int:
         "sync_error": None,
     }
     rc = 0
+    answering = pinned
     if not args.no_libs and plan["platform"] != "unknown":
         try:
             response = cli.send_request(
@@ -339,13 +340,15 @@ def _project_init(args: argparse.Namespace) -> int:
                 instance_id=pinned,
             )
             result["sync"] = cli.unwrap_result(response, "project_sync_libs")
+            answering = cli._answering_instance(response, pinned)
         except BridgeError as exc:
             # The project IS open (and pinned); only the import step failed.
             # Partial, like `session start`: the summary so far, then exit 1.
             result["sync_error"] = str(exc)
             print(f"error: project_sync_libs: {exc}", file=sys.stderr)
             rc = 1
-    cli._emit_result(args, result, text_renderer=_render_project_init_text, stem="project-init")
+    cli._emit_result(args, result, text_renderer=_render_project_init_text, stem="project-init",
+                     instance=answering)
     return rc
 
 

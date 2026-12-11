@@ -1471,6 +1471,7 @@ def _session_status(args: argparse.Namespace) -> int:
         result,
         text_renderer=_render_session_status_text,
         stem="session-status",
+        instance=cli._answering_instance(response, instance_id),
     )
     if wait:
         return 0 if result.get("succeeded") is True else 1
@@ -2515,7 +2516,8 @@ def _target_list(args: argparse.Namespace) -> int:
     # #996: name the bridge that answered -- a lone instance is used from any cwd.
     if isinstance(response, dict) and isinstance(response.get("instance"), str):
         envelope["instance"] = response["instance"]
-    cli._emit_result(args, envelope, text_renderer=_render_target_list_text, stem="targets")
+    cli._emit_result(args, envelope, text_renderer=_render_target_list_text, stem="targets",
+                     instance=cli._answering_instance(response, getattr(args, "instance", None)))
     return 0
 
 

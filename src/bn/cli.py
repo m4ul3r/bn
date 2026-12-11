@@ -28,7 +28,7 @@ from .formatters import (
     command_routing,
 )
 from .output import (estimate_output_result, render_envelope, render_error, render_value,
-                     write_output_result)
+                     stamp_artifact_provenance, write_output_result)
 
 # The names below are re-exported through this module on purpose: command
 # handlers in bn.commands access them as `cli.<name>` so tests (and scripts)
@@ -885,9 +885,7 @@ def _render_result(
         artifact = dict(value)
         artifact.setdefault("ok", True)
         artifact.setdefault("spilled", False)
-        for key, val in (provenance or {}).items():   # #653.8
-            if val is not None:
-                artifact.setdefault(key, val)
+        stamp_artifact_provenance(artifact, provenance)
         sys.stdout.write(_apply_result_transform(
             lambda payload: render_envelope(payload, fmt), artifact,
             f"serialize the {stem} artifact envelope as {fmt}"))
@@ -1079,12 +1077,21 @@ def _guarded_transform(transform: Callable[[Any], Any] | None, what: str,
 _RESULT_ROW_KEY = "result"
 
 
+def _answering_instance(response: dict[str, Any], requested: str | None) -> str | None:
+    """Use the final reply's transport stamp, not a discovery peek or a prefix."""
+    instance = response.get("instance") if isinstance(response, dict) else None
+    if isinstance(instance, str) and instance.strip():
+        return instance
+    return requested if isinstance(requested, str) and requested.strip() else None
+
+
 def _emit_result(
     args: argparse.Namespace,
     result: Any,
     *,
     text_renderer: Callable[[Any], str] | None = None,
     stem: str,
+    instance: str | None = None,
 ) -> None:
     """Render a locally-built result for handlers that can't go through :func:`_call`.
 
@@ -1108,6 +1115,7 @@ def _emit_result(
         fmt=fmt,
         out_path=args.out,
         stem=stem,
+        provenance={"instance": instance} if instance else None,
         # These handlers assemble their own result instead of going through
         # `_call`, so the hint has to be derived here too -- otherwise their
         # envelope falls back to the stem guesses while their stderr note uses the
@@ -2525,6 +2533,13 @@ def _call(
                 result = text_renderer(result)
         else:
             result = text_renderer(result)
+    # A bare refresh resolves its target inside the bridge's reservation.
+    # Read the resulting identity from the raw reply even for text artifacts.
+    if op == "refresh" and target is None and isinstance(spill_context, dict):
+        refreshed = spill_context.get("target")
+        target_id = refreshed.get("target_id") if isinstance(refreshed, dict) else None
+        if isinstance(target_id, str) and target_id.strip():
+            target = target_id
     spilled = _render_result(
         result,
         fmt=fmt,
@@ -2542,10 +2557,14 @@ def _call(
             (spill_status(spill_context), spill_status_renderer)
             if spill_status is not None else None
         ),
-        # #653.8: stamp WHICH target/instance produced the artifact, so a stale or
-        # foreign `--out` file is detectable by inspection rather than by
-        # recognising unrelated symbol names.
-        provenance={"target": target, "instance": getattr(args, "instance", None)},
+        # An ambient target can also be present on project-wide commands and
+        # loads. Only stamp a selector the op uses; close, save and refresh
+        # allow the bridge to resolve it, so do not require one here.
+        provenance={
+            "target": target if require_target or op in (
+                "close_binary", "save_database", "refresh") else None,
+            "instance": _answering_instance(response, getattr(args, "instance", None)),
+        },
         slice_hint=slice_hint,
         # paged_spill is the "--limit/--offset to page" spill hint, set by the
         # commands (function list/search) that page bridge-side (#59).
@@ -2725,7 +2744,8 @@ def _fanout_call(
                 timeout_kwargs=timeout_kwargs,
                 target=target, instance_id=iid,
             )
-            row.update({"target": target, "ok": True,
+            iid = _answering_instance(response, iid)
+            row.update({"target": target, "instance": iid, "ok": True,
                         _RESULT_ROW_KEY: unwrap_result(response, op)})
         except BridgeError as exc:
             # The row's error is a refusal for ONE (instance, target) call, so
@@ -2758,6 +2778,11 @@ def _fanout_call(
         rows.append(payload if kind == "error" else next(executed_iter))
 
     ok_count = sum(1 for r in rows if r.get("ok"))
+    # Never attribute a survey to one target. Even a single implicit route can
+    # yield different responders, so require agreement across the rows.
+    survey_instance = rows[0]["instance"] if ok_count and len(instance_ids) == 1 else None
+    if survey_instance and any(row["instance"] != survey_instance for row in rows):
+        survey_instance = None
     result = {"kind": "fanout", "command": op, "count": len(rows),
               "ok_count": ok_count, "instances": rows}
     # Surface the slowest rows so an agent knows where a long survey went (#417).
@@ -2782,6 +2807,7 @@ def _fanout_call(
     _render_result(
         rendered, fmt=fmt, out_path=args.out, stem=stem or "fanout",
         spill_label="fanout", spill_context=result, paged=True,
+        provenance={"instance": survey_instance},
         slice_hint=_slice_hint_for_args(args, fmt),
         # #796: a fan-out is a survey of whole targets, so "how big is this going
         # to be" is exactly the question it should be able to answer without
