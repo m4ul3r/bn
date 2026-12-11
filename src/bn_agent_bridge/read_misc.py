@@ -36,7 +36,8 @@ from . import il_format
 from . import read_xrefs
 from .bridge_state import analysis_unavailable, require_analysis
 from ._shared import OperationFailure, _validate_count
-from .elf_dynamic import ElfDynamicInfo, Reader, elf_load_info, parse_elf_dynamic
+from .elf_dynamic import ElfDynamicInfo, parse_elf_dynamic
+from .elf_dynamic import Reader, elf_load_info
 
 _STRING_TYPE_NAMES: dict[int, str] = {
     0: "ascii",

@@ -57,6 +57,7 @@ _DT_VERNEED = 0x6FFFFFFE
 _DT_VERNEEDNUM = 0x6FFFFFFF
 
 _SHT_DYNSYM = 11
+_SHF_ALLOC = 2
 
 # Sanity bounds on counts read from the file, independent of its size.
 _MAX_PROGRAM_HEADERS = 4096
@@ -279,13 +280,27 @@ def _relocation_region(elf: _Elf, machine: int) -> str | None:
     # SHT_RELA, SHT_REL, SHT_RELR. Skip empty, partial and out-of-file tables.
     word = 8 if elf.is64 else 4
     kinds = {4: ("RELA", 3 * word), 9: ("REL", 2 * word), 19: ("RELR", word)}
+    # A static executable can retain relocations solely for debug data.
+    # Only a runtime table (SHF_ALLOC) or a REL/RELA section targeting an
+    # allocated section via sh_info says anything about in-memory slots.
+    allocated: bytearray | None = None
     for sh in _section_headers(elf):
         if sh[1] not in kinds:
             continue
         kind, stride = kinds[sh[1]]
         offset, size = sh[4], sh[5]
-        if sh[9] == stride and size and not size % stride and offset and offset + size <= elf.file_size:
-            return f"{kind} section at file offset {offset:#x}"
+        if sh[9] != stride or not size or size % stride or not offset or offset + size > elf.file_size:
+            continue
+        if not sh[2] & _SHF_ALLOC:
+            target = sh[7]  # sh_info
+            if not target or kind == "RELR":
+                continue
+            if allocated is None:
+                # One bounded pass, not a lookup per relocation section.
+                allocated = bytearray(header[2] & _SHF_ALLOC for header in _section_headers(elf))
+            if target >= len(allocated) or not allocated[target]:
+                continue
+        return f"{kind} section at file offset {offset:#x}"
 
     # A stripped AArch64 image can instead put an unlabelled RELA table
     # in its own PT_LOAD. Sample only the beginning of separate segments;

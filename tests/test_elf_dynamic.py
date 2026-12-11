@@ -319,6 +319,23 @@ def test_load_discloses_relocation_evidence_not_a_verdict(endian, section):
     assert "may contain zero or link-time values" in note
 
 
+@pytest.mark.parametrize("flags,target,warn", [(0, 2, False), (2, 2, True), (2, 3, False)])
+def test_static_relocations_need_a_runtime_destination(flags, target, warn):
+    image = bytearray(_rela_image(section=True))
+    struct.pack_into("<H", image, 16, 2)  # ET_EXEC
+    struct.pack_into("<H", image, 56, 1)  # relocation bytes are not in a PT_LOAD
+    struct.pack_into("<H", image, 60, 3)
+    # Like .rela.debug_info vs .rela.data: the relocation table itself isn't
+    # allocated, but sh_info can identify a destination in the loaded image.
+    struct.pack_into("<IIQQQQIIQQ", image, 0x130 + 64, 0, 4, 0x40, 0, 256, 48, 0, target, 8, 24)
+    image += struct.pack("<IIQQQQIIQQ", 0, 1, flags, 224 if flags else 0, 224, 16, 0, 0, 8, 0)
+    notes = _load_info(image).get("elf_load_notes", [])
+    if warn:
+        assert len(notes) == 1 and "RELA section" in notes[0]
+    else:
+        assert not notes
+
+
 def test_load_does_not_infer_missing_relocations_from_unrelated_words_or_bad_tables():
     for at, fmt, value in (
         (256 + 24, "Q", 0x4000),     # second destination is unmapped
