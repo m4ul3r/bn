@@ -168,6 +168,22 @@ def test_refresh_defers_implicit_target_resolution_until_bridge_reservation(monk
     assert "SnailMail_unwrapped.exe.bndb" in output
 
 
+@pytest.mark.parametrize("selector", [None, "demo.bin"])
+def test_refresh_artifact_names_the_target_resolved_by_the_bridge(
+    fake_transport, tmp_path, capsys, selector
+):
+    result = {"refreshed": True, "target": {"selector": "demo.bin", "target_id": "1:2:3"}}
+    calls = fake_transport({"refresh": {"ok": True, "instance": "lab-full", "result": result}})
+    out = tmp_path / "result.json"
+    route = ["-t", selector] if selector else []
+    assert bn.cli.main(["refresh", *route, "--format", "json", "--out", str(out)]) == 0
+    assert [(call["op"], call["target"]) for call in calls] == [("refresh", selector)]
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["instance"] == "lab-full"
+    assert envelope["target"] == (selector or "1:2:3")
+    assert json.loads(out.read_text()) == result
+
+
 @pytest.mark.parametrize("capabilities", [
     None,
     {"refresh_target_gate": False},

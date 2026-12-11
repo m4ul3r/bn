@@ -2510,6 +2510,13 @@ def _call(
                 result = text_renderer(result)
         else:
             result = text_renderer(result)
+    # A bare refresh resolves its target inside the bridge's reservation.
+    # Read the resulting identity from the raw reply even for text artifacts.
+    if op == "refresh" and target is None and isinstance(spill_context, dict):
+        refreshed = spill_context.get("target")
+        target_id = refreshed.get("target_id") if isinstance(refreshed, dict) else None
+        if isinstance(target_id, str) and target_id.strip():
+            target = target_id
     spilled = _render_result(
         result,
         fmt=fmt,
@@ -2717,12 +2724,13 @@ def _fanout_call(
             )
             row.update({"target": target, "ok": True,
                         _RESULT_ROW_KEY: unwrap_result(response, op)})
+            row["instance"] = _answering_instance(response, iid)
             # #1037 item 4 review: the default-page note for THIS row, decided
             # from the same reply (the helper is pure), kept beside the rows
             # rather than in them so the fan-out envelope keeps its shape.
             note = _default_page_note(args, unwrap_result(response, op))
             if note:
-                page_notes[(iid, target)] = note
+                page_notes[(row["instance"], target)] = note
         except BridgeError as exc:
             # The row's error is a refusal for ONE (instance, target) call, so
             # its listing rows are respelled as that call (#1033 item 1).
@@ -2754,6 +2762,11 @@ def _fanout_call(
         rows.append(payload if kind == "error" else next(executed_iter))
 
     ok_count = sum(1 for r in rows if r.get("ok"))
+    # Never attribute a survey to one target. Even a single implicit route can
+    # yield different responders, so require agreement across the rows.
+    survey_instance = rows[0]["instance"] if ok_count and len(instance_ids) == 1 else None
+    if survey_instance and any(row["instance"] != survey_instance for row in rows):
+        survey_instance = None
     result = {"kind": "fanout", "command": op, "count": len(rows),
               "ok_count": ok_count, "instances": rows}
     # Surface the slowest rows so an agent knows where a long survey went (#417).
@@ -2778,6 +2791,7 @@ def _fanout_call(
     _render_result(
         rendered, fmt=fmt, out_path=args.out, stem=stem or "fanout",
         spill_label="fanout", spill_context=result, paged=True,
+        provenance={"instance": survey_instance},
         slice_hint=_slice_hint_for_args(args, fmt),
         # #796: a fan-out is a survey of whole targets, so "how big is this going
         # to be" is exactly the question it should be able to answer without
