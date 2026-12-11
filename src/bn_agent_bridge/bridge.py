@@ -1615,12 +1615,12 @@ class TargetManager:
                     vid: binding for vid, binding in self._project_bindings.items()
                     if vid in alive
                 }
-                # The provenance verdicts and open-time annotation records,
+                # Provenance, opening annotations and live project bindings,
                 # keyed on the file session id so a GUI tab's transient wrapper
                 # cannot lose one; pruned here (same complete-snapshot rule)
                 # since nothing else drops a closed view's entry.
                 open_sessions = {record.session_id for record in alive.values()}
-                for verdicts in (_source_verified, _opened_annotations):
+                for verdicts in (_source_verified, _opened_annotations, _project_links):
                     for key in [k for k in verdicts if k not in open_sessions]:
                         del verdicts[key]
             active = focused
@@ -5144,6 +5144,7 @@ from .bridge_state import (  # noqa: E402
     _quick_loaded_views,
     _opened_annotations,
     _progress_fragment,
+    _project_links,
     _refreshing_views,
     _source_verified,
     _unanalyzed_views,

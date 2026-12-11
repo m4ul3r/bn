@@ -20,16 +20,16 @@ fake module) and never imports `bridge`.
 
 from __future__ import annotations
 
-import json
 import os
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import project_ops
+from .bridge_state import _project_links, view_session_key
 from .elf_dynamic import ElfDynamicInfo, parse_elf_dynamic, parse_elf_file
 from .rootfs_layout import (
     DiscoveryBudget, detect_root, discovery_budget, lookup_paths, scan_libraries,
@@ -397,9 +397,9 @@ class _Plan:
     assignments: list[tuple[Any, str, str, bool]] = field(default_factory=list)
     # (library name, backing project file) per rebinding; planning never writes.
     rebinds: list[tuple[str, Any]] = field(default_factory=list)
-    # Final backing files for direct dependencies and libraries actually used
-    # by locations. Publish only after successful apply/readback (#1146).
-    providers: dict[str, Any] = field(default_factory=dict)
+    # Final provider ids for direct dependencies and used transitive libraries.
+    # Publish only after successful apply/readback (#1146).
+    providers: dict[str, str] = field(default_factory=dict)
     # {"name", "from_id", "from_path", "to_id", "to_path"} per rebinding --
     # the provider CHANGE, which a count alone hides (#1078).
     rebind_rows: list[dict[str, Any]] = field(default_factory=list)
@@ -470,30 +470,38 @@ def link_view(
     if is_elf and target_elf is not None:
         needed = list(target_elf.needed)
 
-    # The provider each NEEDED library is bound to NOW. The resolver needs it
-    # to tell a first binding from a rebinding onto a different file (#1078).
-    # The view's own `backing_file` is the first source; it goes None once the
-    # provider is deleted and the database is reopened in a new process
-    # (measured: a replayed database reports no backing for a deleted file),
-    # so the project's `bn.links` record of this target fills the gaps.
-    previous = {
-        name: backing
-        for name in needed
-        if (backing := getattr(_external_library(bv, name, create=False),
-                               "backing_file", None)) is not None
-    }
+    # A backing can disappear on replay after forced deletion. Fall back to
+    # the last verified provider, including names reached only through the
+    # dependency closure (#1078, #1146). Live bindings take precedence.
+    session = view_session_key(bv)
+    database = binding is not None or bool(getattr(bv.file, "has_database", False))
+    live = _project_links.get(session) if database else None
+    previous: dict[str, str] = {}
     # A record that cannot be read is neither consulted nor, below, rewritten.
     links_error: str | None = None
     if pf is not None:
         try:
-            providers = manager.get_links()["targets"].get(str(pf.id), {}).get("providers", {})
+            previous.update(manager.get_links()["targets"].get(str(pf.id), {}).get("providers", {}))
         except Exception as exc:  # noqa: BLE001 - LinkRecordUnreadable, or BN itself
-            providers = {}
             links_error = str(exc)
             plan.notes.append(f"link record not consulted and not updated: {exc}")
-        for name, provider in providers.items():
-            if name in needed and name not in previous and provider:
-                previous[name] = provider
+    if live is not None:
+        previous.update(live)
+    lib_objects = {name: _external_library(bv, name, create=False) for name in needed}
+    # Capture the pre-apply bindings too: a database from before #1146 may
+    # already use a child absent from its record, even on the first relink.
+    backings = {name: getattr(lib, "backing_file", None) for name, lib in lib_objects.items()}
+    locations: list[tuple[Any, str | None]] = []
+    if is_elf:
+        for loc in _external_locations(bv):
+            lib = getattr(loc, "library", None)
+            name = _library_name(lib)
+            locations.append((loc, name))
+            if name and name not in backings:
+                backings[name] = getattr(lib, "backing_file", None)
+    for name, backing in backings.items():
+        if backing is not None:
+            previous[name] = str(backing.id)
     resolver = _Resolver(manager, inventory, meta, target_elf, plan, previous,
                          list(state.project.files))
     direct: dict[str, _Library | None] = {}
@@ -508,28 +516,22 @@ def link_view(
     plan.scope = [lib.needed_as for lib in scope]
 
     # Step 3: bind each NEEDED library's backing project file.
-    lib_objects: dict[str, Any] = {}
     for name in needed:
         entry = direct.get(name)
-        lib = _external_library(bv, name, create=False)
-        lib_objects[name] = lib
         plan.libraries.append(_library_row(name, entry, plan.library_reasons.get(name)))
-        current = getattr(lib, "backing_file", None)
         if entry is None:
-            plan.providers[name] = current
+            if name in previous:
+                plan.providers[name] = previous[name]
             continue
         backing = entry.sibling if entry.sibling is not None else entry.pf
-        plan.providers[name] = backing
-        if not _same_file(current, backing):
+        plan.providers[name] = str(backing.id)
+        if not _same_file(backings[name], backing):
             plan.rebinds.append((name, backing))
-            # Reported FROM what is known: BN's live backing, else the record.
-            plan.rebind_rows.append(
-                _rebind_row(name, current if current is not None else previous.get(name),
-                            backing, resolver))
+            plan.rebind_rows.append(_rebind_row(name, previous.get(name), backing, resolver))
 
     # Step 4: assign a library to every external location lacking one.
     if is_elf:
-        _plan_locations(bv, scope, direct, lib_objects, target_elf, resolver, plan,
+        _plan_locations(bv, locations, scope, direct, lib_objects, target_elf, resolver, plan,
                         relink=relink)
 
     writes = len(plan.assignments) + len(plan.rebinds)
@@ -576,13 +578,15 @@ def link_view(
     if not success:
         plan.notes.append(
             "link counters describe the planned changes, not verified completed writes")
-    if not dry_run and success and links_error is None:
-        # What this target is bound to, in the project's own metadata, so
-        # `project delete` can name the targets a provider serves -- saved
-        # databases included, which nothing else can see into (#1078).
-        # Best-effort: a metadata hiccup must not fail a verified link.
+    if pf is not None and not dry_run and success and links_error is None:
+        if database:
+            _project_links[session] = plan.providers
         try:
-            _record_links(manager, pf, plan.providers)
+            # Even a clean auto-link can change the view without snapshotting
+            # it. Only the initial pre-apply state describes the saved database.
+            if not database or live is None:
+                manager.record_links(str(pf.id), manager.path_in_project(pf),
+                                     previous if database else plan.providers)
         except Exception as exc:  # noqa: BLE001
             plan.notes.append(f"link record not updated in project metadata: {exc}")
     return {
@@ -606,39 +610,7 @@ def link_view(
     }
 
 
-def _record_links(manager: Any, pf: Any, bindings: dict[str, Any]) -> None:
-    """Publish *pf*'s library -> provider file id map under `bn.links`.
-
-    Drop transitive names whose last location moved away. For a library
-    still needed but missing its backing, keep the previous provider so a
-    restart can distinguish a different-content alias from the deleted file."""
-    if pf is None:
-        return
-    record = manager.get_links()
-    before = json.dumps(record, sort_keys=True)
-    # Entries of targets that have left the project describe nothing.
-    live = {str(owned.id) for owned in manager.files()}
-    targets = record["targets"] = {
-        target_id: entry for target_id, entry in record["targets"].items()
-        if target_id in live
-    }
-    previous = targets.get(str(pf.id), {}).get("providers", {})
-    providers = {
-        name: str(backing.id) if backing is not None else previous[name]
-        for name, backing in bindings.items()
-        if backing is not None or name in previous
-    }
-    targets[str(pf.id)] = {
-        "project_path": manager.path_in_project(pf),
-        "providers": providers,
-    }
-    if json.dumps(record, sort_keys=True) == before:
-        return
-    manager.set_links(record)
-
-
-def _rebind_row(name: str, current: Any, backing: Any, resolver: "_Resolver") -> dict[str, Any]:
-    from_id = str(getattr(current, "id", current)) if current is not None else None
+def _rebind_row(name: str, from_id: str | None, backing: Any, resolver: "_Resolver") -> dict[str, Any]:
     return {
         "name": name,
         "from_id": from_id,
@@ -680,7 +652,7 @@ class _Resolver:
 
     def __init__(self, manager: Any, inventory: list[_Library], meta: dict[str, Any],
                  target_elf: ElfDynamicInfo | None, plan: _Plan,
-                 previous: dict[str, Any] | None = None,
+                 previous: dict[str, str] | None = None,
                  project_files: list[Any] | None = None) -> None:
         self._manager = manager
         self._inventory = inventory
@@ -690,8 +662,8 @@ class _Resolver:
         self._meta = meta
         self._target_elf = target_elf
         self._cache: dict[tuple[Any, ...], _Library | None] = {}
-        # NEEDED name -> the project file it is bound to now (#1078).
-        self._previous = previous or {}
+        # Library name -> current provider id, including used children.
+        self.previous = previous or {}
         self._paths = {
             str(pf.id): manager.path_in_project(pf) for pf in (project_files or [])
         }
@@ -715,12 +687,11 @@ class _Resolver:
         With no previous provider the inventory answers instead
         (`_first_binding_refusal`).
         """
-        current = self._previous.get(name)
-        if current is None:
+        prev_id = self.previous.get(name)
+        if prev_id is None:
             return self._first_binding_refusal(name, wanted, chosen)
-        if _same_file(current, chosen.pf) or _same_file(current, chosen.sibling):
+        if _same_file(prev_id, chosen.pf) or _same_file(prev_id, chosen.sibling):
             return None
-        prev_id = str(getattr(current, "id", current))
         prev_entry = (self._meta.get("libs") or {}).get(prev_id) or {}
         prev_sha = prev_entry.get("sha256")
         if prev_sha and chosen.sha256 and str(prev_sha) == chosen.sha256:
@@ -970,7 +941,8 @@ def _split_search_path(value: str | None) -> list[str]:
 
 
 def _plan_locations(
-    bv: Any, scope: list[_Library], direct: dict[str, _Library | None],
+    bv: Any, locations: list[tuple[Any, str | None]], scope: list[_Library],
+    direct: dict[str, _Library | None],
     lib_objects: dict[str, Any], target_elf: ElfDynamicInfo | None,
     resolver: _Resolver, plan: _Plan, *, relink: bool,
 ) -> None:
@@ -980,19 +952,17 @@ def _plan_locations(
         info = resolver.info(lib)
         exports.append((lib, info.exports if info is not None else {}))
 
-    def keep_binding(lib: Any) -> str | None:
+    def keep_binding(name: str | None) -> None:
         # An untouched location may point at a different file than a fresh
         # lookup would select. Never override a planned library-wide rebind.
-        name = _library_name(lib)
-        if name and name not in plan.providers:
-            plan.providers[name] = getattr(lib, "backing_file", None)
-        return name
+        if name is not None and name in resolver.previous:
+            plan.providers.setdefault(name, resolver.previous[name])
 
-    for loc in _external_locations(bv):
-        current = getattr(loc, "library", None)
+    for loc, current in locations:
         if current is not None and not relink:
             plan.already_linked += 1
-            plan.locations.append(_location_row(loc, keep_binding(current), "already_linked"))
+            keep_binding(current)
+            plan.locations.append(_location_row(loc, current, "already_linked"))
             continue
         target_symbol = getattr(loc, "target_symbol", None)
         source = getattr(loc, "source_symbol", None)
@@ -1030,13 +1000,14 @@ def _plan_locations(
             lib_objects[chosen.needed_as] = lib_obj
             plan.libraries.append(_library_row(chosen.needed_as, chosen))
             backing = chosen.sibling if chosen.sibling is not None else chosen.pf
-            plan.providers[chosen.needed_as] = backing
+            plan.providers[chosen.needed_as] = str(backing.id)
             current_backing = getattr(lib_obj, "backing_file", None)
             if not _same_file(current_backing, backing):
                 plan.rebinds.append((chosen.needed_as, backing))
                 plan.rebind_rows.append(
-                    _rebind_row(chosen.needed_as, current_backing, backing, resolver))
-        if current is not None and _library_name(current) == chosen.needed_as:
+                    _rebind_row(chosen.needed_as, getattr(current_backing, "id", None)
+                                or resolver.previous.get(chosen.needed_as), backing, resolver))
+        if current == chosen.needed_as:
             plan.already_linked += 1
             plan.locations.append(_location_row(loc, chosen.needed_as, "already_linked"))
             continue
@@ -1090,11 +1061,9 @@ def _location_key(loc: Any) -> Any:
     return (address, str(name) if name is not None else None)
 
 
-def _external_locations(bv: Any) -> list[Any]:
+def _external_locations(bv: Any) -> Iterable[Any]:
     getter = getattr(bv, "get_external_locations", None)
-    if not callable(getter):
-        return []
-    return list(getter() or [])
+    return (getter() or ()) if callable(getter) else ()
 
 
 def _external_library(bv: Any, name: str, *, create: bool) -> Any:

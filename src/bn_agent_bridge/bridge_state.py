@@ -47,6 +47,10 @@ _unanalyzed_views: "weakref.WeakSet[Any]" = weakref.WeakSet()
 # `target list`. A plain dict that `TargetManager.refresh()` prunes to the open
 # set (on a complete snapshot) outlives any wrapper and drops closed views.
 _source_verified: dict[str, bool] = {}
+# File session id -> verified providers in the live project database view.
+# Separate from bn.links until a snapshot succeeds: dropping the view also
+# drops its unsaved bindings without touching the database's deletion guard.
+_project_links: dict[str, dict[str, str]] = {}
 # File session id -> what the view carried when THIS bridge opened it (#973):
 # None for a view opened from raw bytes, which cannot have inherited an
 # annotation; for a view opened from a database, the annotation counts it held
