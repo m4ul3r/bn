@@ -31,9 +31,9 @@ It NEVER imports ``bridge`` or ``seam`` -- those import THIS module one-way.
 """
 from __future__ import annotations
 
+import functools
 import re
 import shlex
-from functools import cached_property
 from typing import Any
 
 try:
@@ -1003,11 +1003,11 @@ class _EntryRefs:
         self.bv = bv
         self.start = start
 
-    @cached_property
+    @functools.cached_property
     def data(self) -> list[int]:
         return list(self.bv.get_data_refs(self.start) or [])
 
-    @cached_property
+    @functools.cached_property
     def code(self) -> list[tuple[Any, str]]:
         return [(r.function, _llil_op_at(r.function, int(r.address)))
                 for r in self.bv.get_code_refs(self.start) or ()]
