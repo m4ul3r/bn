@@ -421,6 +421,21 @@ def test_symbol_rename_summary_emits_compact_status(fake_transport, capsys):
     assert out["kind"] == "mutation_summary"
     assert out["changed_count"] == 1 and out["committed"] is True
     assert "affected_functions" not in out and "results" not in out   # compacted
+    assert "target_id" not in out  # Older bridge: no identity to report.
+
+
+def test_mutation_target_id_is_additive_for_a_committed_noop(fake_transport, capsys):
+    from bn.formatters import _mutation_summary
+
+    result = {"success": True, "committed": True, "preview": False, "rolled_back": False,
+              "results": [{"op": "rename_symbol", "status": "noop"}]}
+    calls = fake_transport({"rename_symbol": {"ok": True, "result": {
+        **result, "target_id": "123:2:7"}}})
+    assert bn.cli.main(["rename", "-t", "app", "handle_request", "handle_request",
+                        "--format", "json", "--summary"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        **_mutation_summary(result), "target_id": "123:2:7"}
+    assert [call["op"] for call in calls] == ["rename_symbol"]
 
 
 def test_symbol_rename_summary_preserves_failure_exit_code(fake_transport, capsys):
@@ -459,6 +474,7 @@ def test_mutation_defaults_to_compact_status_line_645(fake_transport, capsys):
     costs 225 bytes). The compact status is now the default."""
     fake_transport({"set_comment": {"ok": True, "result": {
         "success": True, "committed": True, "preview": False,
+        "target_id": "123:2:7",
         "results": [{"op": "set_comment", "status": "verified", "address": "0x401120",
                      "requested": {"comment": "x" * 500},
                      "observed": {"comment": "x" * 500},
@@ -470,6 +486,7 @@ def test_mutation_defaults_to_compact_status_line_645(fake_transport, capsys):
     out = capsys.readouterr().out
     assert out.startswith("mutation: committed")
     assert "verified=1" in out and "failed=0" in out
+    assert "123:2:7" not in out
     # None of the bulky audit fields reach stdout.
     assert "requested" not in out and "before_comment" not in out and "diff" not in out
     assert len(out) < 400

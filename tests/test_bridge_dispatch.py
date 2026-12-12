@@ -3606,16 +3606,21 @@ def test_committed_mutation_marks_view_dirty_until_saved(monkeypatch):
     previewed = {"committed": False, "preview": True, "results": [{"status": "verified"}]}
 
     # the facade marks dirty only on a committed write that actually changed state
-    monkeypatch.setattr(me, "_mutation", lambda ctx, *a, **k: verified)
+    def mutate(ctx, selector, *a, **k):
+        ctx._resolve_view(selector)
+        return outcome
+
+    monkeypatch.setattr(me, "_mutation", mutate)
+    outcome = verified
     instance._mutation("active", False, [{"op": "rename_symbol"}])
     assert tm.is_dirty(bv) is True
 
     tm.clear_dirty(bv)
-    monkeypatch.setattr(me, "_mutation", lambda ctx, *a, **k: previewed)
+    outcome = previewed
     instance._mutation("active", True, [{"op": "rename_symbol"}])
     assert tm.is_dirty(bv) is False  # preview never dirties
 
-    monkeypatch.setattr(me, "_mutation", lambda ctx, *a, **k: noop)
+    outcome = noop
     instance._mutation("active", False, [{"op": "rename_symbol"}])
     assert tm.is_dirty(bv) is False  # a pure no-op changed nothing
 

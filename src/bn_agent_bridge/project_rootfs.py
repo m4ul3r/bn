@@ -498,7 +498,11 @@ def project_link(
     bridge: Any, target: Any, dry_run: bool = False, relink: bool = False,
 ) -> dict[str, Any]:
     bv = bridge.targets.resolve(target)
-    return link_view(bridge, bv, dry_run=bool(dry_run), relink=bool(relink))
+    target_id = bridge.targets.target_id_for_view(bv)
+    result = link_view(bridge, bv, dry_run=bool(dry_run), relink=bool(relink))
+    if target_id is not None:
+        result["target_id"] = target_id
+    return result
 
 
 def link_view(

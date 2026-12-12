@@ -1760,12 +1760,13 @@ def test_project_link_artifact_does_not_confirm_unmeasured_detail(
 
 def test_project_link_json_summary_and_verbose_detail(fake_transport, monkeypatch, capsys):
     _one_instance(monkeypatch)
-    fake_transport({"project_link": {"ok": True, "result": _link_result()}})
+    fake_transport({"project_link": {"ok": True, "result": _link_result(target_id="123:2:7")}})
 
     assert bn.cli.main(["project", "link", "-t", "usr/bin/app", "--summary",
                         "--format", "json"]) == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["kind"] == "mutation_summary"
+    assert summary["target_id"] == "123:2:7"
     assert summary["ok"] is True and summary["measured"] is True
     assert summary["changed_count"] == 3 and summary["noop_count"] == 1
     assert summary["op_count"] == 4  # Three writes and one noop; unresolved imports are findings.
@@ -1776,6 +1777,7 @@ def test_project_link_json_summary_and_verbose_detail(fake_transport, monkeypatc
 
     assert bn.cli.main(["project", "link", "-t", "usr/bin/app", "--verbose"]) == 0
     out = capsys.readouterr().out
+    assert "123:2:7" not in out
     assert "project link: verified" in out
     assert "scope: libgreet.so.1, libc.so" in out
     assert "linked 3  relinked 0  rebound 0  unresolved 2" in out

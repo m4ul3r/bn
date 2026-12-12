@@ -525,7 +525,9 @@ def test_dry_run_no_writes_then_noop_and_cache(world):
     w = world
     pf = library(w, "/lib/liba.so", info=elf(w, exports=exports("call")))
     bv = target(w, ["liba.so"], ["call"])
+    target_id = w.instance.targets.refresh()[0]["target_id"]
     result = link(w, dry_run=True)
+    assert result["target_id"] == target_id
     assert result["linked"] == 1 and result["preview"] and not result["committed"]
     assert not bv.writes and not w.instance.targets.is_dirty(bv)
     link(w)
@@ -533,6 +535,7 @@ def test_dry_run_no_writes_then_noop_and_cache(world):
     assert count == 1
     writes = list(bv.writes)
     result = link(w)
+    assert result["target_id"] == target_id
     assert result["status"] == "noop" and result["already_linked"] == 1
     assert bv.writes == writes and w.parsed.count(pf.path_on_disk) == count
     Path(pf.path_on_disk).write_bytes(b"\x7fELF new")
