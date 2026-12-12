@@ -3630,7 +3630,12 @@ def _dirty_probe(monkeypatch, bridge, instance, return_value):
     marked = []
     monkeypatch.setattr(instance.targets, "resolve", lambda selector: "BV")
     monkeypatch.setattr(instance.targets, "mark_dirty", lambda bv: marked.append(bv))
-    monkeypatch.setattr(bridge.mutation_engine, "_mutation", lambda ctx, *a, **k: return_value)
+
+    def mutate(ctx, selector, *a, **k):
+        ctx._resolve_view(selector)
+        return return_value
+
+    monkeypatch.setattr(bridge.mutation_engine, "_mutation", mutate)
     instance._mutation("active", return_value.get("preview", False), [{"op": "rename_symbol"}])
     return marked
 
@@ -5530,9 +5535,75 @@ def test_preview_set_comment_revert_clears_the_view_624(monkeypatch):
     assert result["preview"] is True and result["committed"] is False
     assert result["rolled_back"] is True
     assert result["results"][0]["status"] == "verified"   # it DID land, then reverted
+    assert "target_id" not in result  # No registered view; never echo "active".
     # readback, not a claim: the view really carries no comment now
     assert bv.get_comment_at(0x1000) == ""
     assert 0x1000 not in bv.address_comments
+
+
+def test_preview_keeps_resolved_identity_when_the_view_is_replaced(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeCommentMutationBV(memory={0x1000: b"\x00"})
+    bv.file = _FakeFileBV("/work/app", "7").file
+    _register_views(bridge, bv)
+    original = instance.targets.refresh()[0]["target_id"]
+
+    def replace_during_analysis():
+        _register_views(bridge, _FakeFileBV("/work/app", "8"))
+        instance.targets.refresh()
+
+    monkeypatch.setattr(bv, "update_analysis_and_wait", replace_during_analysis)
+    result = instance._mutation("app", True, [
+        {"op": "set_comment", "address": "0x1000", "comment": "preview"}])
+    assert result["rolled_back"] and result["target_id"] == original
+    assert instance.targets.refresh()[0]["target_id"] != original
+
+
+def test_committed_comment_and_dirty_state_stay_on_the_written_view(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    first = _FakeCommentMutationBV(memory={0x1000: b"\x00"})
+    first.file = _FakeFileBV("/work/first", "7").file
+    second = _FakeFileBV("/work/second", "8")
+    _register_views(bridge, first, second)
+    monkeypatch.setattr(bridge, "_active_binary_view", lambda: first)
+    original = next(row for row in instance.targets.refresh() if row["active"])
+
+    def switch_focus():
+        monkeypatch.setattr(bridge, "_active_binary_view", lambda: second)
+
+    monkeypatch.setattr(first, "update_analysis_and_wait", switch_focus)
+    result = instance._mutation("active", False, [
+        {"op": "set_comment", "address": "0x1000", "comment": "reviewed"}])
+    assert result["target_id"] == original["target_id"] and result["committed"]
+    assert first.get_comment_at(0x1000) == "reviewed"
+    assert instance.targets.is_dirty(first) and not instance.targets.is_dirty(second)
+    assert instance.targets.session_annotations(first) == {("address", 0x1000): "reviewed"}
+    assert not instance.targets.session_annotations(second)
+
+
+def test_standalone_create_noop_and_delete_identify_the_resolved_view(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeFunctionCreateBV(functions=[_FakeFunction(0x1000, "handle_request")])
+    bv.file = _FakeFileBV("/work/app", "7").file
+    other = _FakeFunctionCreateBV(functions=[_FakeFunction(0x1000, "other_request")])
+    other.file = _FakeFileBV("/work/other", "8").file
+    _register_views(bridge, bv, other)
+    target_id = next(row["target_id"] for row in instance.targets.refresh()
+                     if row["basename"] == "app")
+    # A second sample after the import baseline would select another tab.
+    focused = iter((bv, other))
+    monkeypatch.setattr(bridge, "_active_binary_view", lambda: next(focused, other))
+
+    created = instance._function_create("active", "0x1000", False)
+    assert created["results"][0]["function"] == "handle_request"
+    assert created["results"][0]["status"] == "noop"
+    assert created["target_id"] == target_id
+    deleted = instance._mutation("app", False, [{"op": "function_delete", "address": "0x1000"}])
+    assert deleted["results"][0]["status"] == "verified"
+    assert deleted["target_id"] == target_id
 
 
 def test_batch_invalid_op_rolls_back_prior_applied_op(monkeypatch):
@@ -6544,7 +6615,9 @@ def test_an_exception_path_rollback_that_leaves_a_host_renamed_is_a_structured_f
     )
     marked = []
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-    monkeypatch.setattr(instance.targets, "resolve", lambda selector: bv)
+    # The original tab was resolved above. Focus now points elsewhere.
+    replacement = _FakeFileBV("/work/other", "8")
+    monkeypatch.setattr(instance.targets, "resolve", lambda selector: replacement)
     monkeypatch.setattr(instance.targets, "mark_dirty", lambda view: marked.append(view))
     real_capture = me._capture_function_snapshots
     calls = []

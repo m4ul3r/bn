@@ -679,8 +679,11 @@ def _collect_open_views(*, strict: bool = False) -> list[Any]:
 
 
 class _PinnedViewContext:
-    """A ``BridgeContext`` whose ``_resolve_view`` answers with a view the caller
-    ALREADY resolved (#775).
+    """A ``BridgeContext`` pinned to one view, supplied or resolved on first use.
+
+    Mutations resolve lazily so preflight stays before resolution and the
+    engine still takes the target lock first. Keep that view through analysis,
+    rollback and the final dirty/annotation bookkeeping.
 
     A handler that has resolved its view and then calls a read helper taking a
     *selector* makes that helper resolve again -- and `resolve()` rebuilds the
@@ -692,14 +695,16 @@ class _PinnedViewContext:
     normal context.
     """
 
-    __slots__ = ("_ctx", "_bv")
+    __slots__ = ("_ctx", "view")
 
-    def __init__(self, ctx: Any, bv: Any):
+    def __init__(self, ctx: Any, bv: Any = None):
         self._ctx = ctx
-        self._bv = bv
+        self.view = bv
 
-    def _resolve_view(self, selector: str | None):
-        return self._bv
+    def _resolve_view(self, selector: str | None) -> Any:
+        if self.view is None:
+            self.view = self._ctx._resolve_view(selector)
+        return self.view
 
     def __getattr__(self, name: str):
         return getattr(self._ctx, name)
@@ -852,6 +857,13 @@ class TargetManager:
 
     def _stable_view_id(self, bv) -> str | None:
         return self._ids_by_object.get(bv)
+
+    def target_id_for_view(self, bv: Any) -> str | None:
+        """Read the resolved view's current record without rediscovering targets."""
+        with self._lock:
+            vid = self._stable_view_id(bv)
+            record = self._records.get(vid) if vid is not None else None
+            return record.target_id() if record is not None else None
 
     def mark_dirty(self, bv) -> None:
         """Record a committed mutation not yet saved to the target's database."""
@@ -4884,11 +4896,12 @@ class BinaryNinjaBridge:
         # call while create_comments._function_create holds the exclusive target
         # lock only around the create/readback/revert phases, NOT around the
         # post-create update_analysis_and_wait(). See _mutation.
+        ctx = _PinnedViewContext(self.ctx)
         with self._write_gate, mutation_engine._import_outcome(
-            self.ctx, selector, preview, exclusive=self._target_lock.write, direct=True
+            ctx, selector, preview, exclusive=self._target_lock.write, direct=True
         ) as finish:
             return finish(create_comments._function_create(
-                self.ctx, selector, address, preview, allow_overlap=allow_overlap,
+                ctx, selector, address, preview, allow_overlap=allow_overlap,
                 exclusive=self._target_lock.write,
             ))
 
@@ -5034,9 +5047,10 @@ class BinaryNinjaBridge:
         # Revert/settle stays exclusive on purpose: a reader must never observe a
         # half-reverted view. The #479 quick-load refusal is unchanged.
         with self._write_gate:
+            ctx = _PinnedViewContext(self.ctx)
             try:
                 result = mutation_engine._mutation(
-                    self.ctx, *a, exclusive=self._target_lock.write, **k
+                    ctx, *a, exclusive=self._target_lock.write, **k
                 )
             except Exception as exc:
                 # #630 round 2: a post-apply exception path restores the prototype
@@ -5052,10 +5066,11 @@ class BinaryNinjaBridge:
                 rollback_failed = (
                     isinstance(exc, OperationFailure) and exc.status == "rollback_failed"
                 )
-                if rollback_failed or getattr(exc, "prototype_user_type_residue", False):
+                if ctx.view is not None and (
+                    rollback_failed or getattr(exc, "prototype_user_type_residue", False)
+                ):
                     try:
-                        selector = a[0] if a else k.get("selector")
-                        self.targets.mark_dirty(self.targets.resolve(selector))
+                        self.targets.mark_dirty(ctx.view)
                     except Exception:
                         pass
                 raise
@@ -5103,16 +5118,14 @@ class BinaryNinjaBridge:
             residue_left_state = isinstance(result, dict) and bool(
                 result.get("prototype_user_type_residue")
             )
-            if committed_change or rollback_left_state or residue_left_state:
+            if ctx.view is not None and (committed_change or rollback_left_state or residue_left_state):
                 try:
-                    selector = a[0] if a else k.get("selector")
-                    view = self.targets.resolve(selector)
-                    self.targets.mark_dirty(view)
+                    self.targets.mark_dirty(ctx.view)
                     # #977: only a COMMITTED write is the analyst's annotation; a
                     # failed rollback's leftovers are stamped `rollback_failed`,
                     # never `verified`, so they cannot enter the ledger here.
                     if committed_change:
-                        self.targets.note_session_annotations(view, result.get("results"))
+                        self.targets.note_session_annotations(ctx.view, result.get("results"))
                 except Exception:
                     pass
             return result

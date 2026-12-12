@@ -2675,7 +2675,7 @@ def _import_outcome(ctx, selector, preview: bool, *, exclusive=None, direct: boo
     try:
         if direct:
             with exclusive_scope():
-                bv = ctx._resolve_view(selector)
+                bv = _resolve_mutation_view(ctx, selector)
                 baseline = _declare_batch_type_names(bv, [])
                 trace.update(bv=bv, baseline=baseline, operations=[])
                 _start_import_observer(bv, trace)
@@ -2699,6 +2699,19 @@ def _import_outcome(ctx, selector, preview: bool, *, exclusive=None, direct: boo
         finally:
             _IMPORT_TRACE.reset(trace_token)
             _PREVIEW_PARSE.reset(token)
+
+
+def _resolve_mutation_view(ctx: Any, selector: str | None) -> Any:
+    """Capture the actual write target while resolution still holds the lock.
+
+    A later refresh during analysis can replace the record. Standalone create
+    pins this same view for the import baseline and the write.
+    """
+    bv = ctx._resolve_view(selector)
+    trace = _IMPORT_TRACE.get()
+    if trace is not None:
+        trace["target_id"] = ctx.targets.target_id_for_view(bv)
+    return bv
 
 
 def _mutation(ctx, selector: str | None, preview: bool, operations: list[dict[str, Any]], *,
@@ -2751,6 +2764,8 @@ def _apply_mutation(ctx, selector, preview: bool, operations, *, exclusive=None)
 
 
 def _finalize_import_outcome(ctx, trace, result, preview: bool, exclusive_scope):
+    if (target_id := trace.get("target_id")) is not None:
+        result["target_id"] = target_id
     # Irreversible deletion returns before initializing this guard. Its own
     # result/dirty ledger must survive even when no further lock can be taken.
     if trace.get("baseline") is None:
@@ -2809,8 +2824,7 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
     revert/settle paths stay exclusive on purpose: a reader
     must never observe a half-reverted view. The #479 quick-load refusal is
     unchanged. ``exclusive=None`` means "no exclusive scope" (a no-op), so direct
-    engine calls and tests keep working. Every return path produces exactly the
-    same result dict as before -- no schema, status, message or ordering change.
+    engine calls and tests keep working.
     """
     from . import create_comments  # one-way import direction, see _op_function_create
 
@@ -2830,7 +2844,7 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
                  if isinstance(op, dict) and op.get("op") == "function_delete"]
     if deletions:
         with exclusive_scope():
-            bv = ctx._resolve_view(selector)
+            bv = _resolve_mutation_view(ctx, selector)
             refuse_quick_view(bv, requested={"op": "function_delete"})
             if preview or len(operations) != 1:
                 raise OperationFailure(
@@ -2848,7 +2862,7 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
 
 
     with exclusive_scope():
-        bv = ctx._resolve_view(selector)
+        bv = _resolve_mutation_view(ctx, selector)
         # #479: every write op except the standalone function_create routes through
         # here, and both the success path (bv.update_analysis_and_wait() below) and the
         # revert paths reanalyze. On a --quick view that runs the full deferred analysis

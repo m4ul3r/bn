@@ -3122,6 +3122,25 @@ class TestFunctionCreateSplitRestore:
             (hex(base), True), (hex(base + 4), True)]
 
 
+def test_identical_previews_identify_their_own_target(shared_bn, tmp_path):
+    for name in ("twin_a", "twin_b"):
+        path = tmp_path / name
+        shutil.copy2(HELLO_BINARY, path)
+        shared_bn.load(path, copy=False)
+    rows = shared_bn.json("target", "list")["items"]
+    assert len({row["target_id"] for row in rows}) == 2
+    for row in rows:
+        args = ("comment", "set", "--function", "greet", "same note", "--preview",
+                "-t", row["selector"])
+        summary = shared_bn.json(*args, "--summary")
+        assert summary["target_id"] == row["target_id"]
+        assert summary["verified_count"] == 1 and summary["rolled_back"]
+        assert not summary["dirty_after"] and not summary["committed"]
+        full = shared_bn.json(*args)
+        assert full["target_id"] == row["target_id"]
+        assert full["results"][0]["status"] == "verified" and full["rolled_back"]
+
+
 class TestFunctionDocRoundtrip:
     """Real-BN round trip for the function-doc surface: `comment --function`
     now targets `fn.comment` (the function's documentation comment shown atop

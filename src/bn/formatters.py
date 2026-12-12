@@ -5458,6 +5458,7 @@ def _build_mutation_summary(
     preview: bool,
     rolled_back: Any,
     message: Any,
+    target_id: str | None = None,
     proto_residue: bool = False,
     default_error: str = "mutation failed",
     unmeasured_cause: str = "this op reported no results[] rows",
@@ -5591,6 +5592,8 @@ def _build_mutation_summary(
             or proto_residue
         )),
     }
+    if target_id:
+        summary["target_id"] = target_id
     if reverted:
         summary["reverted_count"] = None if unmeasured else reverted
     if proto_residue:
@@ -5784,6 +5787,7 @@ def _mutation_summary(value: Any) -> Any:
     # #685 exists to close, one key over from `ok` (#619/#685).
     unmeasured = not results or bool(unreadable)
     return _build_mutation_summary(
+        target_id=_text_value(value, "target_id"),
         measured=not unmeasured,
         # The rows this summary could READ, which is why it stays an int while
         # the four derived counts go unknown: it is a literal count of what
@@ -5952,6 +5956,7 @@ def _project_link_summary(value: Any) -> Any:
                 and unresolved_readable)
     failure_rows = ([{"status": status, "message": message}] if failed_status else [])
     summary = _build_mutation_summary(
+        target_id=_text_value(value, "target_id"),
         measured=measured,
         unusable=bool(unreadable) or not status_known,
         unmeasured_cause=(
