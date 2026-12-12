@@ -945,6 +945,16 @@ def _load_within_identifiers(path: Path) -> list[str]:
     return identifiers
 
 
+def _normalize_callsite_returns(result: Any) -> Any:
+    # Older bridges report the next instruction even for a tail jump (#1203).
+    rows = result.get("items") if isinstance(result, dict) else result
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and row.get("call_kind") == "tailcall":
+                row["caller_static"] = None
+    return result
+
+
 @command("callsites", help="Find direct native calls and tail calls (all callers by default)",
          target=True, paged=True,
          prefer_when="exact caller->callsite address mapping; "
@@ -1001,6 +1011,7 @@ def _callsites(args: argparse.Namespace) -> int:
         require_target=True,
         # #1033 item 6: the variadic note's commands carry this call's -i/-t.
         contextual_hints=True,
+        result_transform=_normalize_callsite_returns if args.format != "text" else None,
         text_renderer=lambda value: _render_callsites_text(
             value,
             prefer_caller_static=bool(args.caller_static),
