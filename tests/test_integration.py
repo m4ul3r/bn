@@ -1144,6 +1144,10 @@ class TestTypeStringsAndInheritance:
         assert again["results"][0]["status"] == "noop", again
         shared_bn.json("struct", "field", "rename", "svc::Widget", "b", "count")
         assert "this->count" in shared_bn.json("decompile", method)["text"]
+        refs = shared_bn.json("xrefs", "--field", "svc::Widget.count")
+        assert refs["field"]["type_name"] == "svc::Widget", refs
+        assert any(row["kind"] == "code" and row["function_display_name"] == method
+                   for row in refs["items"]), refs
 
     def test_template_with_only_a_scoped_argument_remains_one_component_1100(self, shared_bn):
         shared_bn.load(HELLO_BINARY)
