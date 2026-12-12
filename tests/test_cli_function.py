@@ -960,6 +960,37 @@ def test_callsites_compact_is_one_line_per_site_without_changing_json(fake_trans
             assert [record for record in records if not record.get("_meta")] == rows
 
 
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+def test_callsites_legacy_tail_returns(fake_transport, capsys, tmp_path, fmt):
+    rows = [
+        {"call_addr": "0x2204", "call_kind": "call", "caller_static": "0x2208"},
+        {"call_addr": "0x2210", "call_kind": "tailcall", "caller_static": "0x2214"},
+        {"call_addr": "0x2220", "call_kind": "tailcall", "caller_static": 0x2224},
+    ]
+    fake_transport({"callsites": {"ok": True, "result": {"items": rows, "total": 3}}})
+    argv = ["callsites", "paint", "-t", "active", "--format", fmt]
+    path = tmp_path / "sites.ndjson"
+    if fmt == "ndjson":
+        argv.extend(["--out", str(path)])
+    assert bn.cli.main(argv) == 0
+    output = capsys.readouterr().out
+    if fmt == "text":
+        assert "call_addr 0x2204 | caller_static 0x2208" in output
+        assert "call_addr 0x2210 | caller_static null  [tailcall]" in output
+        assert "call_addr 0x2220 | caller_static null  [tailcall]" in output
+    else:
+        if fmt == "json":
+            page = json.loads(output)
+            sites = page["items"]
+            assert page["total"] == 3
+        else:
+            records = map(json.loads, path.read_text().splitlines())
+            sites = [record for record in records if not record.get("_meta")]
+        assert [(site["call_addr"], site["caller_static"]) for site in sites] == [
+            ("0x2204", "0x2208"), ("0x2210", None), ("0x2220", None),
+        ]
+
+
 def test_callsites_routes_empty_code_reference_hint(fake_transport, capsys):
     fake_transport({"callsites": {"ok": True, "result": {
         "items": [], "total": 0, "note": "Inspect `bn xrefs 0x2200`."}}})
