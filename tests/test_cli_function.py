@@ -979,7 +979,8 @@ _WIDGET = {"name": "_ZN4demo6Widget6handleEi", "display_name": "demo::Widget::ha
     (["function", "list"], "list_functions",
      {"kind": "functions", "items": [dict(_WIDGET, raw_name=_WIDGET["name"])], "total": 1}),
     (["exports"], "list_exports",
-     {"kind": "exports", "items": [dict(_WIDGET, raw_name=_WIDGET["name"])], "total": 1}),
+     {"kind": "exports", "items": [dict(_WIDGET, raw_name=_WIDGET["name"])],
+      "total": 1, "duplicates_collapsed": 0}),
     (["function", "info", "0x402a4c"], "function_info", {"function": _WIDGET}),
     (["xrefs", "copy_tail"], "xrefs",
      {"address": "0x402b00", "items": [
