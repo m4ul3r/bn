@@ -6,6 +6,7 @@ forwarded op/params and the text rendering of representative bridge results.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import bn.cli
 import pytest
@@ -95,6 +96,32 @@ def test_render_callgraph_unresolved_or_import():
         {"kind": "import", "address": "0x405020", "name": "_Z5readyv", "display_name": "ready"}]
     assert "resolved: ready (import) @0x405020" in _render_callgraph_text(value)
     assert "resolved: _Z5readyv (import)" in _render_callgraph_text(value, mangled=True)
+
+
+def test_callgraph_indirect_import_preserves_linker_name(monkeypatch, capsys):
+    from bn_agent_bridge.read_decompile import _pvs_targets
+
+    symbol = SimpleNamespace(type=SimpleNamespace(name="ImportAddressSymbol"),
+                             raw_name="_Z5readyv", name="ready", short_name="ready")
+    bv = SimpleNamespace(get_symbol_at=lambda addr: symbol if addr == 0x405020 else None)
+    pvs = SimpleNamespace(type=SimpleNamespace(name="ImportedAddressValue"), value=0x405020)
+    result = {
+        "kind": "callgraph",
+        "function": {"name": "dispatch", "address": "0x401000"},
+        "callees": [{"call_addr": "0x401020", "kind": "indirect", "dest_expr": "rdx#1",
+                     "resolved": _pvs_targets(None, bv, pvs)}],
+    }
+    fake, _ = _fake({"resolved_calls": result})
+    monkeypatch.setattr(bn.cli, "send_request", fake)
+    args = ["dataflow", "callgraph", "dispatch", "--target", "active"]
+    assert bn.cli.main(args) == 0
+    assert "resolved: ready (import)" in capsys.readouterr().out
+    assert bn.cli.main([*args, "--mangled"]) == 0
+    assert "resolved: _Z5readyv (import)" in capsys.readouterr().out
+    assert bn.cli.main([*args, "--format", "json"]) == 0
+    target = json.loads(capsys.readouterr().out)["callees"][0]["resolved"][0]
+    assert target["name"] == "_Z5readyv"
+    assert target["display_name"] == "ready"
 
 
 def test_render_callgraph_groups_direct_callees_and_callers_by_target_1037():

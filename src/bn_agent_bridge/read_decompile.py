@@ -3289,8 +3289,10 @@ def _callgraph_names(fn, sym) -> dict[str, Any]:
     if fn is not None:
         return {"name": str(getattr(fn, "name", None)), "display_name": il_format._display_name(fn)}
     if sym is not None:
-        name = str(getattr(sym, "name", None))
-        return {"name": name, "display_name": str(getattr(sym, "short_name", "") or name)}
+        name = getattr(sym, "name", None)
+        raw = getattr(sym, "raw_name", None) or name
+        display = getattr(sym, "short_name", None) or name or raw
+        return {"name": str(raw) if raw else None, "display_name": str(display) if display else None}
     return {"name": None, "display_name": None}
 
 
