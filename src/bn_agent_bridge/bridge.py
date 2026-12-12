@@ -5566,13 +5566,14 @@ def _bind_get_prototype(bridge, params, target):
 @op("list_locals", lock="read")
 def _bind_list_locals(bridge, params, target):
     return bridge._list_locals_for_function(
-        target, params["identifier"], offset=params.get("offset", 0), limit=params.get("limit"))
+        target, params["identifier"], query=params.get("query"),
+        offset=params.get("offset", 0), limit=params.get("limit"))
 
 
 @op("list_frame", lock="read")
 def _bind_list_frame(bridge, params, target):
     return bridge._list_locals_for_function(
-        target, params["identifier"], frame=True,
+        target, params["identifier"], frame=True, query=params.get("query"),
         offset=params.get("offset", 0), limit=params.get("limit"))
 
 

@@ -136,6 +136,28 @@ def test_render_local_list_header_escapes_function_name():
     assert out.splitlines()[0].startswith("fn\\nname @ 0x1000"), out
 
 
+@pytest.mark.parametrize("frame", [False, True])
+def test_local_query_distinguishes_matches_from_whole_function(frame):
+    from bn.formatters import _render_local_frame_text, _render_local_list_text
+
+    render = _render_local_frame_text if frame else _render_local_list_text
+    page = {"query": "\nunsafe\x1b", "offset": 0, "limit": 1, "slot_count": 21, "variable_count": 25,
+            "function": {"name": "compute", "address": "0x1000"}}
+    empty = render({**page, "items": [], "total": 0, "returned": 0, "has_more": False})
+    assert ("no matching stack slots" if frame else "no matching variables") in empty
+    assert "0 params, 0 locals" not in empty and "unsafe" not in empty
+    row = {"name": "score", "names": ["score"], "storage": -8, "types": ["int"], "type": "int"}
+    for total in (1, 3):
+        out = render({**page, "items": [row], "total": total, "returned": 1, "has_more": total > 1})
+        assert "score" in out and "unsafe" not in out
+        if frame:
+            assert f"matching slots: {total}; whole frame: 21 stack slots, 25 variables" in out
+        else:
+            assert f"name matches: {total}" in out
+        if total > 1:
+            assert "--offset 1" in out
+
+
 @pytest.mark.parametrize("key", ["total", "offset"])
 @pytest.mark.parametrize("frame", [False, True])
 def test_empty_local_page_does_not_state_an_unreadable_count(key, frame):

@@ -1036,7 +1036,13 @@ def _render_local_list_text(value: Any) -> str:
     header = (f"{_escape_control_chars(function.get('name', '<unknown>'))} @ "
               f"{function.get('address', '<unknown>')}")
     scope = " on this page" if footer else ""
-    header += f" ({len(params)} params, {len(locals_only)} locals{scope})"
+    if value.get("query"):
+        header += f" (name matches: {_fmt_count(value.get('total'))}"
+        if all_items:
+            header += f"; {len(params)} params, {len(locals_only)} locals{scope}"
+        header += ")"
+    else:
+        header += f" ({len(params)} params, {len(locals_only)} locals{scope})"
     lines = [header]
 
     if params:
@@ -1054,7 +1060,7 @@ def _render_local_list_text(value: Any) -> str:
     if footer:
         lines.extend(["", footer])
     elif not all_items:
-        lines.extend(["", _empty_result("locals")])
+        lines.extend(["", _empty_result("matching variables" if value.get("query") else "locals")])
     return _resolution_note(value) + "\n".join(lines)
 
 
@@ -1090,9 +1096,11 @@ def _render_local_frame_text(value: Any) -> str:
     canary = value.get("canary_storage")
     canary_note = (f"canary at {_fmt_frame_storage(canary)}" if canary is not None
                    else "canary slot not found")
+    scope = (f"matching slots: {_fmt_count(value.get('total'))}; whole frame: "
+             if value.get("query") else "")
     header = (f"{_escape_control_chars(function.get('name', '<unknown>'))} @ "
               f"{function.get('address', '<unknown>')} "
-              f"({_fmt_count(value.get('slot_count'))} stack slots, "
+              f"({scope}{_fmt_count(value.get('slot_count'))} stack slots, "
               f"{_fmt_count(value.get('variable_count'))} variables; {canary_note})")
     lines = [header]
     if rows:
@@ -1125,7 +1133,7 @@ def _render_local_frame_text(value: Any) -> str:
     if footer:
         lines.extend(["", footer])
     elif not slots:
-        lines.extend(["", _empty_result("stack slots")])
+        lines.extend(["", _empty_result("matching stack slots" if value.get("query") else "stack slots")])
     return _resolution_note(value) + "\n".join(lines)
 
 
