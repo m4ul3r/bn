@@ -32,7 +32,8 @@ from . import project_ops
 from .bridge_state import _project_links, view_session_key
 from .elf_dynamic import ElfDynamicInfo, parse_elf_dynamic, parse_elf_file
 from .rootfs_layout import (
-    DiscoveryBudget, detect_root, discovery_budget, lookup_paths, scan_libraries,
+    DiscoveryBudget, LibraryCandidate, _library_digest, detect_root, discovery_budget,
+    lookup_paths, scan_libraries,
 )
 from .target_hint import positional_selector
 
@@ -100,6 +101,28 @@ def _empty_metadata(root: str, platform: str) -> dict[str, Any]:
 # -- project_sync_libs -------------------------------------------------------
 
 
+def _file_snapshot(manager: Any, state: Any) -> dict[str, tuple[str, str]]:
+    """Keep only strings across unlocked discovery, not native project handles."""
+    return {str(pf.id): (manager.path_in_project(pf), str(pf.path_on_disk))
+            for pf in state.project.files}
+
+
+def _blob_identity(st: os.stat_result) -> tuple[int, ...]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _library_entry(cand: LibraryCandidate, info: ElfDynamicInfo) -> dict[str, Any]:
+    return {
+        "rel_realpath": cand.rel_realpath,
+        "soname": info.soname,
+        "names": _library_names(cand.names, info.soname),
+        "paths": list(cand.paths),
+        "sha256": cand.sha256,
+        "e_machine": info.e_machine,
+        "elf_class": info.elf_class,
+    }
+
+
 def project_sync_libs(
     bridge: Any, root: Any = None, platform: Any = None, dry_run: bool = False, *,
     cancelled: Callable[[], bool] | None = None,
@@ -109,7 +132,7 @@ def project_sync_libs(
     with bridge._target_lock.read():
         state = manager.require()
         meta = manager.get_rootfs() or {}
-        live_ids = {str(pf.id) for pf in state.project.files}
+        files = _file_snapshot(manager, state)
     restart_command = _restart_command(bridge)
     budget = DiscoveryBudget(
         cancelled=cancelled, restart=restart_command,
@@ -143,10 +166,17 @@ def project_sync_libs(
             notes.append(f"no library lookup paths for platform {chosen_platform!r} under {chosen_root}")
         candidates, scan_notes = scan_libraries(chosen_root, paths)
         notes.extend(scan_notes)
+        inventory = meta.get("libs") or {}
         existing = {
             str(entry.get("rel_realpath"))
-            for file_id, entry in (meta.get("libs") or {}).items() if file_id in live_ids
+            for file_id, entry in inventory.items() if file_id in files
         }
+        # An explicit import can own the exact path before the first sync.
+        # Never choose a winner among duplicate native rows.
+        occupied: dict[str, str | None] = {}
+        for file_id, (path, _) in files.items():
+            occupied[path] = None if path in occupied else file_id
+        adopt: dict[str, tuple[int, ...]] = {}
         parsed: dict[str, ElfDynamicInfo | None] = {}
         # Validate every candidate and parse new blobs before entering bulk mode.
         for cand in candidates:
@@ -159,16 +189,45 @@ def project_sync_libs(
                 # (called per symbol name read), not a per-symbol charge (#1075).
                 budget.charge(files=1)
                 parsed[cand.rel_realpath] = parse_elf_file(cand.realpath, check=budget.check)
+                path = cand.rel_realpath
+                if parsed[path] is None or path not in occupied:
+                    continue
+                file_id = occupied[path]
+                if file_id is None:
+                    notes.append(f"{path}: multiple project files at this path; skipped")
+                    continue
+                if file_id in inventory:
+                    notes.append(f"{path}: file {file_id} already belongs to another library; skipped")
+                    continue
+                try:
+                    # The same budgeted, cancellable hash as the rootfs scan.
+                    blob = files[file_id][1]
+                    digest = _library_digest(blob) if os.lstat(blob).st_size == cand.size else None
+                except OSError as exc:
+                    notes.append(f"{path}: cannot read project file {file_id}: {exc.strerror}; skipped")
+                    continue
+                if digest is None or digest[1] != cand.sha256:
+                    notes.append(f"{path}: project file {file_id} has different content; skipped")
+                    continue
+                adopt[file_id] = _blob_identity(digest[0])
         notes.extend(budget.notes)
         with bridge._write_operation_lock():
             budget.check()
             if manager.current is not state or (manager.get_rootfs() or {}) != meta or (
-                {str(pf.id) for pf in state.project.files} != live_ids
+                _file_snapshot(manager, state) != files
             ):
                 raise RuntimeError("project_sync_libs: project changed during discovery; retry the sync")
+            for file_id, identity in adopt.items():
+                try:
+                    current = os.lstat(files[file_id][1])
+                except OSError as exc:
+                    raise RuntimeError(f"project file {file_id} unavailable; retry the sync") from exc
+                if _blob_identity(current) != identity:
+                    raise RuntimeError(f"project file {file_id} changed during discovery; retry the sync")
             return _apply_sync(
                 manager, state, meta, chosen_root, str(chosen_platform),
                 paths, candidates, parsed, notes, bool(dry_run), budget,
+                files, occupied, adopt,
             )
 
 
@@ -190,10 +249,11 @@ def _apply_sync(
     manager: Any, state: Any, meta: dict[str, Any], chosen_root: str, chosen_platform: str,
     paths: list[Any], candidates: list[Any], parsed: dict[str, ElfDynamicInfo | None],
     notes: list[str], dry_run: bool, budget: DiscoveryBudget,
+    files: dict[str, tuple[str, str]], occupied: dict[str, str | None],
+    adopt: dict[str, tuple[int, ...]],
 ) -> dict[str, Any]:
-    live_ids = {str(pf.id) for pf in state.project.files}
     libs = {file_id: dict(entry) for file_id, entry in (meta.get("libs") or {}).items()
-            if file_id in live_ids}
+            if file_id in files}
     by_rel = {str(entry.get("rel_realpath")): (file_id, entry) for file_id, entry in libs.items()}
     imported_files: list[tuple[Any, dict[str, Any]]] = []
     planned: list[dict[str, Any]] = []
@@ -219,6 +279,14 @@ def _apply_sync(
             notes.append(f"{cand.rel_realpath}: not a dynamic ELF object; skipped")
             continue
         notes.extend(f"{cand.rel_realpath}: {note}" for note in info.notes)
+        if cand.rel_realpath in occupied:
+            skipped_existing += 1
+            file_id = occupied[cand.rel_realpath]
+            if file_id is not None and file_id in adopt:
+                libs[file_id] = _library_entry(cand, info)
+                action = "would adopt" if dry_run else "adopted"
+                notes.append(f"{cand.rel_realpath}: {action} matching project file {file_id}")
+            continue
         to_import.append((cand, info))
     lookup_rows = [{"path": lp.path_in_root, "source": lp.source} for lp in paths]
 
@@ -248,21 +316,12 @@ def _apply_sync(
                     try:
                         for cand, info in to_import:
                             budget.check()
-                            names = _library_names(cand.names, info.soname)
+                            entry = _library_entry(cand, info)
                             folder = manager.ensure_folder(cand.dir_in_root)
                             pf = project.create_file_from_path(
                                 cand.realpath, folder, cand.names[0],
-                                "rootfs library; names: " + ", ".join(names),
+                                "rootfs library; names: " + ", ".join(entry["names"]),
                             )
-                            entry = {
-                                "rel_realpath": cand.rel_realpath,
-                                "soname": info.soname,
-                                "names": names,
-                                "paths": list(cand.paths),
-                                "sha256": cand.sha256,
-                                "e_machine": info.e_machine,
-                                "elf_class": info.elf_class,
-                            }
                             imported_files.append((pf, entry))
                             libs[str(pf.id)] = entry
                     except BaseException as exc:

@@ -1245,6 +1245,123 @@ def test_project_import_of_a_symlink_keeps_the_requested_name_1079(po, populated
     assert Path(manager.resolve_file("/usr/bin/record").path_on_disk).read_bytes() == play.read_bytes()
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_project_import_rebases_absolute_links_under_the_recorded_root_1096(
+    po, populated, tmp_path, alias,
+):
+    manager, project, _ = populated
+    root = tmp_path / "image"
+    (root / "bin").mkdir(parents=True)
+    host = tmp_path / "host" / "player"
+    host.parent.mkdir()
+    host.write_bytes(b"host")
+    firmware = root / host.relative_to("/")
+    firmware.parent.mkdir(parents=True)
+    firmware.write_bytes(b"firmware")
+    (root / "bin/record").symlink_to(host)
+    (root / "sbin").symlink_to("/bin")
+    project.query_metadata = lambda key: {"version": 1, "root": str(root), "libs": {}}
+    source = root
+    if alias:
+        source = tmp_path / "alias"
+        source.symlink_to(root)
+    requested = source / "sbin/record"
+    row = po.project_import(_bridge_with_rows(manager, []), str(requested))
+    assert row["path"] == "/record" and row["source_symlink"] == f"{requested} -> {firmware}"
+    assert Path(manager.resolve_file("/record").path_on_disk).read_bytes() == b"firmware"
+
+
+@pytest.mark.parametrize("leaf_alias", [False, True])
+def test_project_import_switches_roots_during_host_link_expansion_1096(
+    po, populated, tmp_path, leaf_alias,
+):
+    manager, project, _ = populated
+    root = tmp_path / "image"
+    host = tmp_path / "host"
+    host.mkdir()
+    (host / "player").write_bytes(b"host")
+    firmware = root / host.relative_to("/") / "player"
+    firmware.parent.mkdir(parents=True)
+    firmware.write_bytes(b"firmware")
+    (root / "sbin").symlink_to(host)
+    project.query_metadata = lambda key: {"version": 1, "root": str(root), "libs": {}}
+    # Expanding either host alias reaches image before sbin. Resolving the
+    # alias wholesale would follow sbin's absolute link on the host.
+    tools = tmp_path / "tools"
+    if leaf_alias:
+        tools.symlink_to("image/sbin/player")
+        source = tools
+    else:
+        tools.symlink_to(root / "sbin")
+        source = tools / "player"
+    row = po.project_import(_bridge_with_rows(manager, []), str(source))
+    assert ("source_symlink" in row) is leaf_alias
+    assert Path(manager.resolve_file(row["id"]).path_on_disk).read_bytes() == b"firmware"
+
+
+def test_project_import_shares_link_limit_across_root_boundary_1096(po, populated, tmp_path):
+    manager, project, _ = populated
+    root = tmp_path / "image"
+    root.mkdir()
+    project.query_metadata = lambda key: {"version": 1, "root": str(root), "libs": {}}
+    bridge = _bridge_with_rows(manager, [])
+    (root / "player").write_bytes(b"firmware")
+    (tmp_path / "tools").symlink_to(root / "link0")
+    for i in range(39):
+        (root / f"link{i}").symlink_to(f"link{i + 1}" if i < 38 else "player")
+    row = po.project_import(bridge, str(tmp_path / "tools"))
+    assert Path(manager.resolve_file(row["id"]).path_on_disk).read_bytes() == b"firmware"
+    (tmp_path / "extra").symlink_to("tools")
+    with pytest.raises(RuntimeError, match="too many .*symlinks"):
+        po.project_import(bridge, str(tmp_path / "extra"))
+
+
+@pytest.mark.parametrize("target", ["absolute", "escape", "loop", "project"])
+def test_project_import_never_falls_back_to_host_bytes_1096(po, populated, tmp_path, target):
+    manager, project, _ = populated
+    root = tmp_path / "image"
+    root.mkdir()
+    project.query_metadata = lambda key: {"version": 1, "root": str(root), "libs": {}}
+    host = tmp_path / "outside"
+    host.write_bytes(b"host")
+    (root / "other.bnpr").mkdir()
+    (root / "other.bnpr/project.bnpm").touch()
+    (root / "other.bnpr/blob").write_bytes(b"project")
+    source = root / "record"
+    source.symlink_to({"absolute": host, "escape": "../outside", "loop": "record",
+                       "project": "/other.bnpr/blob"}[target])
+    before = list(project.files)
+    message = "Cannot import project storage" if target == "project" else "inside rootfs"
+    with pytest.raises(RuntimeError, match=message):
+        po.project_import(_bridge_with_rows(manager, []), str(source))
+    assert project.files == before
+
+
+def test_project_import_refuses_retargeted_root_and_raw_project_alias_1096(po, populated, tmp_path):
+    manager, project, _ = populated
+    root = tmp_path / "image"
+    root.mkdir()
+    (root / "tool").write_bytes(b"firmware")
+    # The final file is ordinary, but a link inside project storage was
+    # used to spell the path to it.
+    storage = root / "other.bnpr"
+    storage.mkdir()
+    (storage / "project.bnpm").touch()
+    (storage / "outside").symlink_to("/")
+    project.query_metadata = lambda key: {"version": 1, "root": str(root), "libs": {}}
+    bridge = _bridge_with_rows(manager, [])
+    alias = project.root / "alias"
+    alias.symlink_to(root)
+    with pytest.raises(RuntimeError, match="Cannot import project storage"):
+        po.project_import(bridge, str(storage / "outside/tool"))
+    with pytest.raises(RuntimeError, match="Cannot import project storage"):
+        po.project_import(bridge, str(alias / "tool"))
+    root.rename(tmp_path / "other")
+    root.symlink_to(tmp_path / "other")
+    with pytest.raises(RuntimeError, match="now resolves elsewhere"):
+        po.project_import(bridge, str(root / "tool"))
+
+
 def test_project_import_of_a_regular_file_reports_no_symlink_1079(po, populated, tmp_path):
     manager, _, _ = populated
     _record, play = _applet_pair(tmp_path)
@@ -1372,10 +1489,11 @@ def test_project_files_folders_follow_the_folder_filter_1080(po, opened):
     assert [r["path"] for r in subtree["items"]] == [
         "/usr/README", "/usr/bin/play", "/usr/bin/record", "/usr/bin/sh", "/usr/lib/libc.so"]
 
-    # The root: every folder, or -- flat -- none, exactly as for a folder.
+    # The flat root lists only top-level folders, including empty ones.
     assert [r["path"] for r in po.project_files(bridge)["folders"]] == [
         "/opt", "/usr", "/usr/bin", "/usr/lib"]
-    assert po.project_files(bridge, None, recursive=False)["folders"] == []
+    assert [(r["path"], r["files"]) for r in po.project_files(
+        bridge, None, recursive=False)["folders"]] == [("/opt", 0), ("/usr", 1)]
 
 
 def test_project_files_folder_rows_carry_direct_and_recursive_counts_1080(po, opened):
@@ -1442,10 +1560,12 @@ def test_project_files_flat_scope_states_what_lies_below_1080(po, opened):
     bridge = _bridge_with_rows(manager, [])
 
     root = po.project_files(bridge, None, recursive=False)
-    assert (root["items"], root["total"], root["folders"]) == ([], 0, [])
-    assert root["below"] == {"files": 5, "folders": 4}
+    assert (root["items"], root["total"]) == ([], 0)
+    assert root["below"] == {"files": 5, "folders": 2}
     usr = po.project_files(bridge, "usr", recursive=False)
-    assert usr["total"] == 1 and usr["below"] == {"files": 4, "folders": 2}
+    assert usr["total"] == 1 and usr["below"] == {"files": 4, "folders": 0}
+    assert [(r["path"], r["files"]) for r in usr["folders"]] == [
+        ("/usr", 1), ("/usr/bin", 3), ("/usr/lib", 1)]
     assert "below" not in po.project_files(bridge, "usr")
 
 

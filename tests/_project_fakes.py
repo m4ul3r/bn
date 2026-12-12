@@ -84,6 +84,9 @@ class FakeProject:
         return folder
 
     # -- the BN API surface project_ops uses --
+    def query_metadata(self, key: str):
+        raise KeyError(key)
+
     def get_files_in_folder(self, folder):
         return [f for f in self.files if f.folder is folder]
 

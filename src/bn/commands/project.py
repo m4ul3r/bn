@@ -447,9 +447,9 @@ def _project_info(args: argparse.Namespace) -> int:
                       "everything below it, each with its file counts; --limit/--offset "
                       "page the files only: folders[] is returned whole on every page"),
              arg("--flat", action="store_true",
-                 help="Only the folder's direct files; folders[] then holds just the "
-                      "requested folder (none at the root) and the summary states what "
-                      "lies below (default: recurse)"),
+                 help="List direct files and child folders, plus the requested folder "
+                      "itself when not at the root. The summary counts unlisted files "
+                      "and folders below (default: recurse)"),
          ])
 def _project_files(args: argparse.Namespace) -> int:
     # Files page like every other list read; folders are a small side list
@@ -526,7 +526,8 @@ def _project_load(args: argparse.Namespace) -> int:
 
 @command("project", "import", help="Copy a file from disk into the open project",
          args=[
-             arg("path", help="File on disk to import"),
+             arg("path", help="File to import; under the recorded rootfs, absolute links "
+                              "resolve inside that root, not on the host"),
              arg("--folder", default=None, metavar="PATH",
                  help="Path-in-project of the destination folder (created if missing)"),
              arg("--name", default=None, help="Name inside the project (default: basename)"),

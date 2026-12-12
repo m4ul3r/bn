@@ -1575,16 +1575,23 @@ def _render_project_files_text(value: Any) -> str:
              else _project_rows_count(value, page_key))
     folders = _field_list(value, "folders")
     folder_count = _project_rows_count(value, "folders")
-    # What a flat listing did not descend into.
+    # The nested counters share names with top-level lists and folder rows.
+    # Capture their skews separately so neither can mask the other.
     below = _field_dict(value, "below")
-    below_files = _nonnegative_count(below, "files")
-    below_folders = _nonnegative_count(below, "folders")
+    with disclosure_boundary() as unreadable:
+        below_files = _nonnegative_count(below, "files")
+        below_folders = _nonnegative_count(below, "folders")
+        nf = "?" if _field_skewed("files") else str(below_files)
+        nd = "?" if _field_skewed("folders") else str(below_folders)
+    for key in unreadable:
+        _record_skew(f"below.{key}")
+    has_below = bool(below_files or below_folders or unreadable)
     scope_total = _count_field(value, "total")
     offset = _count_field(value, "offset")
     # Only a scope with nothing in it AND nothing below it is an empty project:
     # a page past the end, or the flat root of a project whose files all live
     # in folders, says where the rows are instead.
-    if not files and not folders and not scope_total and not (below_files or below_folders):
+    if not files and not folders and not scope_total and not has_below:
         return _empty_result("project files")
     past_the_end = not files and bool(scope_total) and offset >= scope_total
     lines = []
@@ -1609,9 +1616,11 @@ def _render_project_files_text(value: Any) -> str:
         lines.append("")
     summary = (f"{total} file{'' if total == '1' else 's'}, "
                f"{folder_count} folder{'' if folder_count == '1' else 's'}")
-    if below_files or below_folders:
-        summary += (f"; {below_files} file{'' if below_files == 1 else 's'} in "
-                    f"{below_folders} folder{'' if below_folders == 1 else 's'} below "
+    if has_below:
+        # A direct child is listed, its files aren't: they needn't be "in"
+        # an unlisted folder.
+        summary += (f"; {nf} file{'' if nf == '1' else 's'}, "
+                    f"{nd} folder{'' if nd == '1' else 's'} below "
                     "(not listed: --flat)")
     lines.append(summary)
     # The shared footer says how much of the scope this page shows (#1080).
@@ -3114,6 +3123,9 @@ def _render_name_address_list_text(value: Any, *, mangled: bool = False) -> str:
         note = f"// {unattributed} import(s) carry no library ({_escape_control_chars(why)})"
         if needed:
             note += f"; this binary needs (DT_NEEDED): {needed} (also in `bn target info`)"
+        body = note if body == _EMPTY_RESULT else f"{body}\n{note}"
+    elif _field_skewed("library_unattributed"):
+        note = "// cannot read how many imports carry no library (use --format json)"
         body = note if body == _EMPTY_RESULT else f"{body}\n{note}"
     # #1037 item 5: rows whose 0 callers is BN's recorded refs only. Counted
     # off the rows shown, so a collected listing counts every collected row.
