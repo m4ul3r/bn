@@ -119,6 +119,8 @@ bn instance clear
 
 Spawn naming is separate from routing: `bn session start /path/to/bin --instance-id myid` names the new bridge; subsequent commands use `bn -i myid …` to talk to it.
 
+Starts sharing a registry take turns spawning bridges. After two seconds in the queue, `bn` prints a notice on stderr. `BN_SPAWN_TIMEOUT` (default 60 seconds) gives `session start` and `session restart` that long to acquire the spawn lock and then that long again for startup and registration. A bridge started automatically during a request is still subject to the request's overall deadline.
+
 With multiple bridges running, `bn load` requires explicit instance routing and lists the running IDs when it refuses. A sticky `bn instance use` pin does not choose where a load lands. Use `session start` to preload several paths into a new bridge.
 
 The registry's `started_at` (shown by `session list` and `doctor`) is fixed for the bridge's lifetime; loads, closes and project-association updates do not reset it.
