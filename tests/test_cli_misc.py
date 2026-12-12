@@ -22,7 +22,7 @@ from test_cli_types import _must_not_hang
 
 
 NOTE = ("no library attributed: bn could not match a namespace, symbol-version "
-        "requirement or unambiguous BN link; the loader picks it at run time from DT_NEEDED")
+        "requirement or unambiguous BN link; DT_NEEDED lists dependencies, not confirmed runtime providers")
 
 
 def test_py_exec_accepts_inline_code(fake_transport):
@@ -2832,7 +2832,7 @@ def test_imports_text_names_callers_and_discloses_unversioned_imports_1037(fake_
              "library": "libc.so.6", "library_source": "symbol-version", "namespace": "",
              "code_ref_count": 0, "caller_count": 0, "callers": []},
             {"name": "dup", "raw_name": "dup", "address": "0x401160", "kind": "function",
-             "library": "libc.so.6", "library_source": "symbol-version", "namespace": "",
+             "library": "libc.so.6", "library_source": "namespace", "namespace": "libc.so.6",
              "code_ref_count": None, "caller_count": None, "callers": [],
              "callers_note": "code refs could not be read: RuntimeError: gone"},
         ],
@@ -2846,8 +2846,8 @@ def test_imports_text_names_callers_and_discloses_unversioned_imports_1037(fake_
     assert ("0x401140  Registry::get (raw: _ZN8Registry3getEv)  "
             "[callers: start_0, start_1, start_2, start_3, start_4, start_5, start_6, "
             "start_7 (+1 more)]") in out
-    assert "0x401150  puts [libc.so.6]  [callers: 0 functions]" in out
-    assert ("0x401160  dup [libc.so.6]  "
+    assert "0x401150  puts [libc.so.6] (version requirement)  [callers: 0 functions]" in out
+    assert ("0x401160  dup [libc.so.6] (BN namespace)  "
             "[callers unknown: code refs could not be read: RuntimeError: gone]") in out
     assert (f"// 1 import(s) carry no library ({NOTE}); this binary needs (DT_NEEDED): "
             "libreg.so, libc.so.6") in out

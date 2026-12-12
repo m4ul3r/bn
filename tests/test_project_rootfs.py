@@ -1429,6 +1429,90 @@ def test_relink_drops_transitive_provider_only_when_last_location_moves(world):
     assert _delete(w, child.id)["ok"] is True
 
 
+@pytest.mark.parametrize("other", [None, "liba.so"])
+def test_conflicting_requirements_do_not_fall_back_to_first_export_1058(world, other):
+    from test_elf_dynamic import _build_elf, _parse
+
+    w = world
+    needed = ["liba.so", "libb.so"]
+    library(w, "/lib/liba.so", info=elf(w, exports=exports("same", "plain")))
+    library(w, "/lib/libb.so", info=elf(w, exports=exports("same")))
+    info = _parse(_build_elf(needed=needed, symbols=(
+        ("same", "libb.so"), ("same", other), ("plain", None))))
+    bv = target(w, needed, ["same", "plain"], import_libraries=info.import_libraries)
+
+    result = link(w)
+    assert bv.locations[0].library is None
+    assert bv.locations[1].library.name == "liba.so"
+    assert result["unresolved"] == [
+        {"symbol": "same", "reason": "conflicting or unmapped symbol version requirements"}]
+
+
+@pytest.mark.parametrize("target_symbol", [None, "run@plain"])
+def test_link_uses_exact_source_raw_name_for_literal_at_symbols_1058(world, target_symbol):
+    w = world
+    library(w, "/lib/liba.so", info=elf(w, exports=exports("run")))
+    library(w, "/lib/libb.so", info=elf(w, exports=exports("run@other", "run@plain")))
+    bv = target(w, ["liba.so", "libb.so"], ["run", "run", "run", "run"],
+                import_libraries={"run": "liba.so", "run@other": "libb.so"})
+    names = ["run", "run@other", "run@plain", "run@missing"]
+    for loc, name in zip(bv.locations, names):
+        loc.source_symbol.raw_name = name
+    # Readback must also distinguish aliases at the same address.
+    bv.locations[1].source_symbol.address = bv.locations[0].source_symbol.address
+    bv.locations[1]._target_symbol = target_symbol
+
+    result = link(w)
+    assert result["success"]
+    assert {row["symbol"]: row["library"] for row in result["locations"]} == {
+        "run": "liba.so", "run@other": "libb.so", "run@plain": "libb.so"}
+    assert bv.locations[1].library.name == "libb.so"
+    assert bv.locations[1].target_symbol == (target_symbol or "run@other")
+    assert bv.locations[2].target_symbol == "run@plain"
+    assert bv.locations[3].library is None
+    assert result["unresolved"][0]["symbol"] == "run@missing"
+
+
+def test_link_preserves_incompatible_remote_edit_without_assigning_library_1058(world):
+    w = world
+    library(w, "/lib/liba.so", info=elf(w, exports=exports("run")))
+    library(w, "/lib/libb.so", info=elf(w, exports=exports("run@other")))
+    bv = target(w, ["liba.so", "libb.so"], ["run"],
+                import_libraries={"run": "liba.so", "run@other": "libb.so"})
+    loc = bv.locations[0]
+    loc.source_symbol.raw_name = "run@other"
+    loc._target_symbol = "run"
+
+    for dry_run in (True, False):
+        result = link(w, dry_run=dry_run)
+        assert result["linked"] == 0 and not result["locations"]
+        assert result["unresolved"] == [{
+            "symbol": "run@other",
+            "reason": "target symbol run not found in exports of libb.so",
+        }]
+        assert loc.library is None and loc.target_symbol == "run"
+
+
+@pytest.mark.parametrize("with_verneed", [False, True])
+def test_unmapped_version_index_never_takes_first_export_1058(world, with_verneed):
+    from test_elf_dynamic import _build_elf, _parse
+    from test_read_misc import _patch_versym
+
+    w = world
+    needed = ["liba.so"]
+    library(w, "/lib/liba.so", info=elf(w, exports=exports("unknown", "ordinary")))
+    image = _build_elf(needed=needed, symbols=(
+        ("unknown", None), ("ordinary", "liba.so" if with_verneed else None)))
+    info = _parse(_patch_versym(image, 1, 9))
+    bv = target(w, needed, ["unknown", "ordinary"], import_libraries=info.import_libraries)
+
+    result = link(w)
+    assert bv.locations[0].library is None
+    assert bv.locations[1].library.name == "liba.so"
+    assert result["unresolved"] == [
+        {"symbol": "unknown", "reason": "conflicting or unmapped symbol version requirements"}]
+
+
 def test_unread_version_requirements_never_guess_unrelated_exports(world):
     w = world
     library(w, "/lib/libunrelated.so", info=elf(w, exports=exports("call")))
