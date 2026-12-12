@@ -29,7 +29,7 @@ def _oversized_unspilled_namespace(tokens: int = 12345) -> types.SimpleNamespace
     written to disk, the payload is on stdout, and the caller must warn that a
     consumer will truncate it."""
     return types.SimpleNamespace(
-        rendered="ok: true\n", spilled=False, artifact=None,
+        rendered="ok: true\n", raw=None, spilled=False, artifact=None,
         near_spill=False, truncation_risk=True, token_count=tokens,
     )
 

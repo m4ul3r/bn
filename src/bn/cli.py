@@ -27,8 +27,8 @@ from .formatters import (
     _render_mutation_text,
     command_routing,
 )
-from .output import (estimate_output_result, render_envelope, render_error, render_value,
-                     stamp_artifact_provenance, write_output_result)
+from .output import (OutputWriteError, estimate_output_result, render_envelope, render_error,
+                     render_value, stamp_artifact_provenance, write_output_result)
 
 # The names below are re-exported through this module on purpose: command
 # handlers in bn.commands access them as `cli.<name>` so tests (and scripts)
@@ -452,9 +452,9 @@ def _common_io_options(
         action=_RecordExplicitOption,
         help="Output format",
     )
-    out_help = ("Write output to a file instead of stdout (a .json/.ndjson path "
-                "infers --format unless one is given). Relative paths are resolved "
-                "against the invoking shell's cwd, not the bridge's.")
+    out_help = ("Write output to a file, creating missing parent directories. "
+                "A .json/.ndjson path infers --format unless one is given. "
+                "Relative paths resolve against the invoking shell's cwd, not the bridge's.")
     # #796: the preflight half of #409's "bound the next read" -- the size of the
     # payload the caller would otherwise pay for, and the flag that slices it.
     # Advertised ONLY on the commands whose emit path implements it
@@ -868,6 +868,8 @@ def _render_result(
     spill_context: Any = None,
     paged: bool = False,
     spill_status: tuple[Any, Callable[[Any], str] | None] | None = None,
+    out_failure_status: Callable[[Any], tuple[dict[str, Any], str]] | None = None,
+    result_ok: bool | None = None,
     provenance: dict[str, Any] | None = None,
     slice_hint: str | None = None,
     estimate_only: bool = False,
@@ -906,11 +908,36 @@ def _render_result(
             f"serialize the {stem} artifact envelope as {fmt}"))
         return bool(artifact.get("spilled"))
 
-    result = _apply_result_transform(
-        lambda payload: write_output_result(payload, fmt=fmt, out_path=out_path,
-                                           stem=stem, provenance=provenance,
-                                           rerun_hint=slice_hint),
-        value, f"serialize the {stem} result as {fmt}")
+    status_value, status_renderer = spill_status or (None, None)
+    try:
+        result = _apply_result_transform(
+            lambda payload: write_output_result(payload, fmt=fmt, out_path=out_path,
+                                               stem=stem, provenance=provenance,
+                                               rerun_hint=slice_hint, result_ok=result_ok),
+            value, f"serialize the {stem} result as {fmt}")
+    except OutputWriteError as exc:
+        # A command can have side effects without being a mutation whose
+        # compact status should replace the normal spill envelope.
+        if out_failure_status is not None:
+            status_value, status_text = _apply_result_transform(
+                out_failure_status, spill_context, f"summarize {stem} after --out failed")
+            advice = "Check the operation outcome before retrying."
+        elif isinstance(status_value, dict):
+            status_text = _apply_result_transform(
+                status_renderer or _render_mutation_summary_text, status_value,
+                f"render the {stem} status after --out failed")
+            advice = "Check the mutation outcome before retrying."
+        else:
+            raise
+        # The bridge already answered. A failed local file write is not a
+        # rollback, and an automatic retry could repeat a committed mutation.
+        observed = {**status_value, "request_sent": True, "written": False}
+        if out_failure_status is not None and result_ok is not None:
+            observed["result_ok"] = result_ok
+        stamp_artifact_provenance(observed, provenance)
+        raise OutputWriteError(
+            f"{exc}\n{status_text.rstrip()}\n{advice}", observed=observed,
+        ) from exc
     if result.spilled and result.artifact and spill_status is not None:
         # #645: NEVER put a spill envelope on stdout for a mutation. A read that
         # spills is recoverable (re-read the artifact); an atomic write whose result
@@ -918,7 +945,6 @@ def _render_result(
         # from the BNDB. The detail is already on disk; stdout keeps the small,
         # parseable status (with a pointer to the detail).
         artifact_path = result.artifact["artifact_path"]
-        status_value, status_renderer = spill_status
         # `spill_status` arrives from a caller, so its renderer is bound to the
         # rule here rather than at the call below: this is the boundary for it.
         status_renderer = _guarded_transform(
@@ -975,7 +1001,11 @@ def _render_result(
                 file=sys.stderr,
             )
         return True
-    sys.stdout.write(result.rendered)
+    if result.raw is not None:
+        sys.stdout.buffer.write(result.raw)
+        sys.stdout.buffer.flush()
+    else:
+        sys.stdout.write(result.rendered)
     if result.near_spill:
         # #409: fit this time, but close to the threshold -- warn so the agent slices
         # the next (larger) read pre-emptively instead of discovering the spill after
@@ -2443,6 +2473,7 @@ def _call(
     op_default_timeout: float | None = None,
     spill_status: Callable[[Any], Any] | None = None,
     spill_status_renderer: Callable[[Any], str] | None = None,
+    out_failure_status: Callable[[Any], tuple[dict[str, Any], str]] | None = None,
     # #996: copy the answering instance (stamped by `send_request`) into a dict
     # result, so the output names which bridge answered.
     stamp_instance: bool = False,
@@ -2580,6 +2611,9 @@ def _call(
         stem=stem,
         spill_label=page_label or op.replace("_", " "),
         spill_context=spill_context,
+        # Classify independently of both the rendered detail and any compact
+        # spill status: a project load can succeed but its auto-link fail.
+        result_ok=(exit_code == 0 if result_exit_code is not None else None),
         # #645: a mutation supplies a compact status to print INSTEAD of a spill
         # envelope, so an atomic write's outcome is always parseable on stdout.
         spill_status=(
@@ -2590,6 +2624,7 @@ def _call(
             (spill_status(spill_context), spill_status_renderer)
             if spill_status is not None else None
         ),
+        out_failure_status=out_failure_status,
         # An ambient target can also be present on project-wide commands and
         # loads. Only stamp a selector the op uses; close, save and refresh
         # allow the bridge to resolve it, so do not require one here.

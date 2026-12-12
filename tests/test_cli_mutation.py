@@ -3117,6 +3117,14 @@ def _arrange_spilled_status(monkeypatch, tmp_path) -> dict[str, object]:
     return {"spill_status": lambda result: {"kind": "mutation_summary", "measured": True}}
 
 
+def _arrange_failed_output(monkeypatch, tmp_path) -> dict[str, object]:
+    def fail_write(*args, **kwargs):
+        raise bn.cli.OutputWriteError("cannot write --out file")
+
+    monkeypatch.setattr(bn.cli, "write_output_result", fail_write)
+    return {}
+
+
 # The arrangement for each transform parameter's site. Checked against the live
 # signature below: a parameter with no arrangement here FAILS, because an
 # unexercised transform parameter is exactly an unguarded one.
@@ -3127,6 +3135,7 @@ _TRANSFORM_ARRANGEMENTS = {
     "spill_status": _arrange_always,
     "truncation_note": _arrange_piped_stdout,
     "spill_status_renderer": _arrange_spilled_status,
+    "out_failure_status": _arrange_failed_output,
 }
 
 
@@ -3778,7 +3787,8 @@ def test_comment_out_json_infers_full_detail_without_explicit_format(fake_transp
     destination = tmp_path / "edit.json"
     assert bn.cli.main(["comment", "set", "-t", "active", "0x1234", "note",
                         "--out", str(destination)]) == 0
-    assert json.loads(capsys.readouterr().out)["ok"] is True
+    envelope = json.loads(capsys.readouterr().out)
+    assert envelope["ok"] is True and envelope["written"] is True and envelope["result_ok"] is True
     assert json.loads(destination.read_text())["results"][0]["status"] == "verified"
 
 
@@ -4027,6 +4037,41 @@ def test_comment_list_explicit_limit_wins(fake_transport):
 
 
 @pytest.mark.parametrize("fmt", ["json", "ndjson", "text"])
+@pytest.mark.parametrize("state,committed,preview", [
+    ("committed", True, False), ("preview", False, True), ("rolled back", False, False),
+])
+def test_unwritable_mutation_out_discloses_actual_outcome(
+    fake_transport, tmp_path, capsys, fmt, state, committed, preview
+):
+    calls = fake_transport({"rename_symbol": {"ok": True, "instance": "lab-full", "result": {
+        "success": committed or preview, "committed": committed, "preview": preview,
+        "rolled_back": not committed,
+        "results": [{"op": "rename_symbol", "address": "0x401000",
+                     "status": "verified" if committed or preview else "verification_failed"}],
+    }}})
+    argv = ["-i", "lab", "-t", "demo.bin", "symbol", "rename", "old_name", "new_name",
+            "--out", str(tmp_path), "--format", fmt]
+    if preview:
+        argv.append("--preview")
+    assert bn.cli.main(argv) == 2
+    assert [call["op"] for call in calls] == ["rename_symbol"]
+    captured = capsys.readouterr()
+    assert "Failed to write --out file" in captured.err
+    assert f"mutation: {state}" in captured.err
+    assert "before retrying" in captured.err
+    if fmt == "text":
+        assert not captured.out
+    else:
+        error = json.loads(captured.out)
+        assert error["ok"] is False
+        observed = error["observed"]
+        assert observed["request_sent"] is True and observed["written"] is False
+        assert observed["committed"] is committed and observed["preview"] is preview
+        assert observed["dirty_after"] is committed
+        assert observed["instance"] == "lab-full" and observed["target"] == "demo.bin"
+
+
+@pytest.mark.parametrize("fmt", ["json", "ndjson", "text"])
 def test_failed_mutation_out_envelope_reports_file_write_success(
     fake_transport, tmp_path, capsys, monkeypatch, fmt
 ):
@@ -4048,10 +4093,13 @@ def test_failed_mutation_out_envelope_reports_file_write_success(
     captured = capsys.readouterr()
     if fmt == "text":
         assert "ok: true" in captured.out.splitlines()
+        assert "written: true" in captured.out.splitlines()
+        assert "result_ok: false" in captured.out.splitlines()
         assert "[verification_failed]" in destination.read_text()
     else:
         envelope = json.loads(captured.out)
         assert envelope["ok"] is True
+        assert envelope["written"] is True and envelope["result_ok"] is False
         assert envelope["spilled"] is False
         assert "error" not in envelope
         detail = json.loads(destination.read_text())

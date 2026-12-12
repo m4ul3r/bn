@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import types
+from pathlib import Path
 
 import bn.cli
 import pytest
@@ -1737,6 +1738,25 @@ def test_project_link_unreadable_counter_is_exit_4(fake_transport, monkeypatch, 
     assert "linked ?" in out
 
 
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+def test_project_link_artifact_does_not_confirm_unmeasured_detail(
+    fake_transport, monkeypatch, capsys, tmp_path, fmt
+):
+    _one_instance(monkeypatch)
+    fake_transport({"project_link": {"ok": True, "result": _link_result(linked="three")}})
+    path = tmp_path / "link"
+    assert bn.cli.main(["project", "link", "-t", "usr/bin/app",
+                        "--format", fmt, "--out", str(path)]) == 4
+    stdout = capsys.readouterr().out
+    if fmt == "text":
+        assert "result_ok: false" in stdout.splitlines()
+        assert "linked ?" in path.read_text()
+    else:
+        envelope = json.loads(stdout)
+        assert envelope["written"] is True and envelope["result_ok"] is False
+        assert json.loads(path.read_text())["linked"] == "three"
+
+
 def test_project_link_json_summary_and_verbose_detail(fake_transport, monkeypatch, capsys):
     _one_instance(monkeypatch)
     fake_transport({"project_link": {"ok": True, "result": _link_result()}})
@@ -1783,6 +1803,82 @@ def test_project_load_no_link_and_linked_line(fake_transport, monkeypatch, capsy
 
     assert calls[0]["params"]["link"] is True
     assert no_link_calls[0]["params"]["link"] is False
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+@pytest.mark.parametrize("spill", [False, True])
+def test_project_load_artifact_discloses_auto_link_failure(
+    fake_transport, monkeypatch, capsys, tmp_path, fmt, spill
+):
+    _one_instance(monkeypatch)
+    result = {
+        "loaded": True, "path": "/p/fw.bnpr/data/ab/cd", "targets": [],
+        "project_file_id": FILE_ID_A, "project_path": "/usr/bin/app",
+        "link": {"status": "verification_failed"},
+    }
+    fake_transport({"project_load": {"ok": True, "result": result}})
+    monkeypatch.setenv("BN_SPILL_TOKENS", "1")
+    argv = ["project", "load", "usr/bin/app", "--format", fmt]
+    if not spill:
+        argv.extend(["--out", str(tmp_path / "load")])
+    assert bn.cli.main(argv) == 3
+    stdout = capsys.readouterr().out
+    if fmt == "text":
+        fields = dict(line.split(": ", 1) for line in stdout.splitlines() if ": " in line)
+        assert fields["result_ok"] == "false" and fields["spilled"] == str(spill).lower()
+        assert "auto-link FAILED: verification_failed" in Path(fields["path"]).read_text()
+    else:
+        envelope = json.loads(stdout)
+        assert envelope["result_ok"] is False and envelope["spilled"] is spill
+        assert json.loads(Path(envelope["artifact_path"]).read_text()) == result
+
+
+@pytest.mark.parametrize("fmt", ["text", "json", "ndjson"])
+@pytest.mark.parametrize("link,expected,result_ok", [
+    ({"status": "verified", "success": True}, "auto-link: verified", True),
+    ({"status": "verification_failed"}, "auto-link FAILED: verification_failed", False),
+    ({"success": False}, "auto-link FAILED: <unknown>", False),
+])
+def test_project_load_unwritable_out_keeps_target_and_link_outcome(
+    fake_transport, monkeypatch, capsys, tmp_path, fmt, link, expected, result_ok
+):
+    _one_instance(monkeypatch)
+    result = {
+        "loaded": True, "project_file_id": FILE_ID_A, "project_path": "/usr/bin/app.bndb",
+        "target": {"selector": "app.bndb", "target_id": "loaded-target"},
+        "targets": [{"selector": "unrelated-target"}],
+        "link": {**link, "unresolved": [{"symbol": "unrelated-import"}]},
+    }
+    calls = fake_transport({"project_load": {"ok": True, "result": result, "instance": "lab-full"}})
+    assert bn.cli.main(["project", "load", "usr/bin/app", "--out", str(tmp_path),
+                        "--format", fmt]) == 2
+    assert [call["op"] for call in calls] == ["project_load"]
+    captured = capsys.readouterr()
+    assert "Failed to write --out file" in captured.err
+    assert "target loaded: app.bndb" in captured.err and expected in captured.err
+    assert "unrelated-" not in captured.out + captured.err
+    if fmt == "text":
+        assert not captured.out
+    else:
+        error = json.loads(captured.out)
+        assert error["ok"] is False
+        observed = error["observed"]
+        assert observed["request_sent"] is True and observed["written"] is False
+        assert observed["loaded"] is True and observed["result_ok"] is result_ok
+        assert observed["target"] == "app.bndb" and observed["target_id"] == "loaded-target"
+        assert observed["instance"] == "lab-full" and observed["link"] == link
+
+
+def test_project_load_unwritable_out_does_not_claim_reload_or_link(
+    fake_transport, monkeypatch, capsys, tmp_path
+):
+    _one_instance(monkeypatch)
+    fake_transport({"project_load": {"ok": True, "result": {
+        "loaded": False, "already_open": True, "project_path": "/usr/bin/app",
+    }}})
+    assert bn.cli.main(["project", "load", "app", "--out", str(tmp_path)]) == 2
+    err = capsys.readouterr().err
+    assert "target already open: /usr/bin/app" in err and "auto-link: not reported" in err
 
 
 @pytest.mark.parametrize("status", sorted(FAILED_MUTATION_STATUSES))

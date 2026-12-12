@@ -1617,6 +1617,27 @@ def _project_auto_link_failure(link: Any) -> str | None:
 
 
 @_discloses
+def _render_project_load_status_text(value: Any) -> str:
+    target = (_text_value(value, "target") or _text_value(value, "project_path")
+              or _text_value(value, "project_file_id") or "<unknown>")
+    state = "load unconfirmed"
+    if _flag_field(value, "already_open"):
+        state = "already open"
+    elif _flag_field(value, "loaded"):
+        state = "loaded"
+    text = f"target {state}: {_escape_control_chars(target)}"
+    if not _field_present(value, "link"):
+        return text + "\nauto-link: not reported"
+    link = _field_dict(value, "link")
+    failed = _project_auto_link_failure(link)
+    if failed:
+        return text + f"\nauto-link FAILED: {_escape_control_chars(failed)}"
+    status = _text_value(link, "status") or (
+        "succeeded" if _flag_field(link, "success") else "<unknown>")
+    return text + f"\nauto-link: {_escape_control_chars(status)}"
+
+
+@_discloses
 def _render_project_load_text(value: Any) -> str:
     if not isinstance(value, dict):
         return _escape_control_chars(_render_fallback_text(value))

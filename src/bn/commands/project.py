@@ -28,6 +28,7 @@ from ..formatters import (
     _render_project_init_text,
     _render_project_libs_text,
     _render_project_link_text,
+    _render_project_load_status_text,
     _render_project_load_text,
     _render_project_sync_text,
     _render_project_finding_text,
@@ -475,6 +476,20 @@ def _project_load_exit_code(result: Any) -> int:
     return 3 if _project_load_link_failed(result) else 0
 
 
+def _project_load_delivery_status(result: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Keep the actual loaded view and link verdict, not every open target or import."""
+    status = {key: result[key] for key in ("loaded", "already_open", "project_path", "project_file_id")
+              if key in result}
+    target = result.get("target")
+    if isinstance(target, dict):
+        status["target"] = target.get("selector") or target.get("target_id")
+        status["target_id"] = target.get("target_id")
+    link = result.get("link")
+    status["link"] = ({key: link[key] for key in ("status", "success") if key in link}
+                      if link is not None else None)
+    return status, _render_project_load_status_text(status)
+
+
 @command("project", "load", help="Open a project file as a target",
          args=[
              arg("selector", help="Project file: id, >=8-char id prefix, path-in-project, or "
@@ -503,6 +518,7 @@ def _project_load(args: argparse.Namespace) -> int:
         text_renderer=_render_project_load_text,
         stem="project-load",
         result_exit_code=_project_load_exit_code,
+        out_failure_status=_project_load_delivery_status,
         # Same one-time full-analysis budget as `bn load` (#321).
         op_default_timeout=REFRESH_REQUEST_TIMEOUT,
     )

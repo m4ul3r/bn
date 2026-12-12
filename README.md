@@ -315,22 +315,27 @@ bn function search --regex 'attach|detach'
 bn decompile sample_track_floor_height_at_position --out /tmp/floor.json
 ```
 
-If `--out` is set, the command writes the rendered result to that path and prints a compact text envelope with the artifact path, byte size, token count, tokenizer, hash, and summary. Agents can use that envelope to decide whether to read the full artifact, keep a summary, or defer loading it into context.
+`--out` creates missing parent directories and prints a compact envelope in the selected format. A `.json` or `.ndjson` path selects that format unless you specify `--format`. The envelope gives the path, size, token estimate, hash, summary, and known target and instance. `written: true` and the historical `ok: true` confirm delivery. **Check `result_ok` and the exit code** for the operation's outcome. For example, an unsuccessful auto-link (exit 3) or an unmeasured mutation (exit 4) gives `result_ok: false` even if the file was written successfully. If writing the file fails after a mutation, `bn` exits 2 and reports the mutation status on stderr and in the machine error's `observed` object. Check whether the change committed before retrying.
+
+If `project load` finishes but `--out` fails, the same exit-2 error identifies the loaded or already-open target and reports the auto-link outcome. The target stays open even if linking failed. Check it before retrying.
+
+`bn read ADDR LEN --encoding bytes` streams binary data without a trailing newline. A configured spill limit also applies here: above it, stdout gets an envelope pointing to a private `.bin` file. Use `--out FILE` to always write raw bytes to that file. With `--encoding bytes`, `--format json` and `--format ndjson` format the `--out` or `--estimate-output` envelope only; use `--encoding hex` for inline structured output.
 
 A relative `--out` path is resolved against the cwd of the shell that invoked `bn`, never against the long-lived bridge process's cwd, and the envelope's `artifact_path` is always absolute so it stays usable from any directory. Absolute paths are passed through untouched — including process-local destinations like `--out /dev/stdout` or `--out /proc/self/fd/<n>`, which are always written by the `bn` process itself.
 
-Example artifact envelope:
+Example text artifact envelope:
 
 ```text
 ok: true
+written: true
 spilled: false
-path: /tmp/floor.json
-format: json
+path: /tmp/floor.txt
+format: text
 bytes: 1234
-tokens: 456
+tokens: 412
 tokenizer: estimate
 sha256: deadbeef...
-summary: kind=object count=3
+summary: kind=string chars=1233
 ```
 
 `bn function list` and `bn function search` return the full matching set for the selected target or address range, and by default that full set goes to stdout — `bn` writes nothing to disk unless you ask it to. Spilling is opt-in: set `BN_SPILL_TOKENS=<positive N>` to divert any result over N estimated tokens to an artifact, in which case stdout carries the compact envelope above (with `spilled: true`) and stderr a short warning naming the path. Any other value — unset, empty, `0`, negative, non-numeric — means no spill, so a typo cannot silently re-arm disk output; `--out <path>` writes the body wherever you name regardless. With spilling off, a payload over 10 000 estimated tokens still draws one stderr `note:` naming that command's own slicing flag (`--limit`/`--offset` for lists, `--lines` for `decompile`/`il`/`disasm`), because what truncates a long payload then is the consuming agent's harness rather than `bn`.

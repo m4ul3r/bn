@@ -674,6 +674,59 @@ def test_read_bytes_encoding_writes_raw_bytes(fake_transport, capsys):
     assert capsys.readouterr().out == "ABCD"
 
 
+@pytest.mark.parametrize("fmt", ["json", "ndjson"])
+def test_read_bytes_refuses_raw_machine_stdout_before_request(fake_transport, capsys, fmt):
+    calls = fake_transport({})
+    assert bn.cli.main(["read", "0x1000", "--encoding", "bytes", "--format", fmt]) == 2
+    assert not calls
+    error = json.loads(capsys.readouterr().out)
+    assert error["ok"] is False
+    assert "--encoding hex" in error["error"] and "--out" in error["error"]
+
+
+def test_read_bytes_spills_only_above_raw_threshold(fake_transport, capsysbinary, monkeypatch):
+    data = b"\x00\xff\n\x80"
+    fake_transport({"read": {"ok": True, "instance": "lab-full", "result": {
+        "address": "0x1000", "hex": data.hex(), "short_read": True, "requested_length": 8,
+    }}})
+    argv = ["-i", "lab", "-t", "demo.bin", "read", "0x1000", "8", "--encoding", "bytes"]
+    monkeypatch.setenv("BN_SPILL_TOKENS", "2")
+    assert bn.cli.main(argv) == 0
+    assert capsysbinary.readouterr().out == data
+
+    monkeypatch.setenv("BN_SPILL_TOKENS", "1")
+    monkeypatch.setattr(bn.cli, "_stdout_is_pipe", lambda: True)
+    assert bn.cli.main(argv) == 0
+    captured = capsysbinary.readouterr()
+    marker, *lines = captured.out.decode().splitlines()
+    envelope = dict(line.split(": ", 1) for line in lines)
+    path = Path(envelope["path"])
+    assert marker == f"__BN_SPILLED__ {path}"
+    assert path.suffix == ".bin" and path.read_bytes() == data
+    assert path.stat().st_mode & 0o077 == 0
+    assert envelope["spilled"] == "true" and envelope["format"] == "bytes"
+    assert envelope["instance"] == "lab-full" and envelope["target"] == "demo.bin"
+    assert envelope["sha256"] == hashlib.sha256(data).hexdigest()
+    assert envelope["tokens"] == "2" and envelope["spill_token_limit"] == "1"
+    assert "short_read=True" in envelope["summary"] and "requested_length=8" in envelope["summary"]
+    assert "--length" in envelope["rerun"]
+    assert b"output spilled" in captured.err and b"partial read" in captured.err
+
+
+def test_read_bytes_failed_spill_keeps_binary_stream(fake_transport, capsysbinary, monkeypatch):
+    def fail_write(path, data):
+        raise OSError("disk full")
+
+    data = b"\x00\xff\n\x80"
+    fake_transport({"read": {"ok": True, "result": {"hex": data.hex()}}})
+    monkeypatch.setenv("BN_SPILL_TOKENS", "1")
+    monkeypatch.setattr("bn.output._write_private_bytes", fail_write)
+    assert bn.cli.main(["-t", "demo.bin", "read", "0x1000", "4", "--encoding", "bytes"]) == 0
+    captured = capsysbinary.readouterr()
+    assert captured.out == data
+    assert b"failed to write spill artifact" in captured.err
+
+
 def test_read_accepts_positional_address(fake_transport):
     calls = fake_transport({
         "read": {"ok": True, "result": {"address": "0x1000", "length": 8, "hex": "00" * 8, "ascii": "." * 8}},
@@ -1090,6 +1143,23 @@ def test_read_artifact_without_a_transport_stamp_keeps_only_known_selectors(
         assert "instance" not in envelope
 
 
+@pytest.mark.parametrize("suffix", [".json", ".ndjson"])
+def test_read_bytes_infers_envelope_not_file_encoding(
+    fake_transport, capsys, monkeypatch, tmp_path, suffix
+):
+    data = b"\x00\xff\x00\xff"
+    fake_transport({"read": {"ok": True, "result": {"hex": data.hex()}}})
+    monkeypatch.setenv("BN_SPILL_TOKENS", "1")
+    path = tmp_path / "nested" / f"read{suffix}"
+    assert bn.cli.main(["-t", "demo.bin", "read", "0x1000", "4", "--encoding", "bytes",
+                        "--out", str(path)]) == 0
+    captured = capsys.readouterr()
+    envelope = json.loads(captured.out)
+    assert envelope["format"] == "bytes" and envelope["spilled"] is False
+    assert envelope["artifact_path"] == str(path) and path.read_bytes() == data
+    assert captured.err.count("inferring --format") == 1
+
+
 def test_read_bytes_out_writes_envelope_and_creates_parents(fake_transport, capsys, tmp_path):
     # #96: the bytes --out path must mkdir parents and emit an artifact envelope.
     fake_transport({"read": {"ok": True, "result": {"hex": "deadbeef"}}})
@@ -1099,6 +1169,7 @@ def test_read_bytes_out_writes_envelope_and_creates_parents(fake_transport, caps
     assert rc == 0
     assert out.read_bytes() == bytes.fromhex("deadbeef")  # parents created, data written
     envelope = json.loads(capsys.readouterr().out)
+    assert envelope["written"] is True and envelope["spilled"] is False
     assert envelope["format"] == "bytes"
     assert envelope["bytes"] == 4
     assert envelope["artifact_path"] == str(out)
