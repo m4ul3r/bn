@@ -550,6 +550,36 @@ def test_project_load_prefers_the_sibling_database(world):
     assert world.module._headless_views[0].file.filename == f.app_db.path_on_disk
 
 
+@pytest.mark.parametrize("selector", ["fw/app.bndb", "fw/app"])
+def test_project_load_preserves_inherited_names_before_link_and_edit(world, monkeypatch, selector):
+    from bn.commands.binary import _render_target_info_text_with_annotations
+
+    f = world.files
+    db = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)
+    db.file.raw = _RawView(Path(f.app.path_on_disk).read_bytes())
+    db.symbols = [types.SimpleNamespace(auto=False, address=0x401000, name="parse_header")]
+    _install_load(world, lambda pf: db)
+
+    def link(bridge, view, **kwargs):
+        view.symbols.append(types.SimpleNamespace(auto=False, address=0x402000, name="linked_name"))
+        return {"success": True}
+
+    monkeypatch.setattr(world.instance.projects, "get_rootfs", lambda: {"libs": ["libdemo.so"]})
+    monkeypatch.setattr(world.module.project_rootfs, "link_view", link)
+    world.instance._project_load(selector)
+    db.symbols[0].name = "parse_record"
+    info = world.instance._target_info("app.bndb")
+    block = info["existing_annotations"]
+    assert block["opened_from_database"] is True
+    assert block["restored_from_cache"] is False
+    assert block["present_at_open"]["analyst_symbols"] == 1
+    assert [row["name"] for row in block["analyst_symbol_locations"]] == [
+        "parse_record", "linked_name"]
+    text = _render_target_info_text_with_annotations(info)
+    assert "inherited names: 0x401000 parse_header" in text
+    assert "parse_record" not in text and "linked_name" not in text
+
+
 @pytest.mark.parametrize("already_open", [False, True])
 @pytest.mark.parametrize(("stored", "reason"), [
     (b"\x7fNEW", "different bytes"),  # same size as the current raw file

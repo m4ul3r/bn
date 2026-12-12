@@ -3576,6 +3576,11 @@ class BinaryNinjaBridge:
                 bv.update_analysis_and_wait()
                 _quick_loaded_views.discard(bv)
 
+            # Project storage uses suffixless blobs. Capture what BN opened
+            # before publication or automatic linking can change the view.
+            opened_known, opened_record = _opened_annotation_record(
+                bv, Path(pf.path_on_disk) if has_database else None)
+
             with self._write_operation_lock():
                 if manager.current is not state:
                     raise RuntimeError("Project changed while loading; retry against the open project")
@@ -3584,6 +3589,8 @@ class BinaryNinjaBridge:
                     published = True  # latched: view now owned by _headless_views
                 if source is not None:
                     _opened_project_sources[view_session_key(bv)] = source
+                if opened_known:
+                    _opened_annotations[view_session_key(bv)] = opened_record
                 # Register before dirty tracking, but publish no response/registry
                 # snapshot until linking has completed under the writer gate.
                 self.targets.refresh()
@@ -6648,8 +6655,8 @@ def _opened_annotation_record(bv, database: Path | None,
                               ) -> tuple[bool, dict[str, Any] | None]:
     """What *bv* carried as the bridge opened it, for `_opened_annotations`
     (#973): ``(known, record)``. A raw open inherits nothing -- ``(True,
-    None)``; a database open records its counts and path; ``(False, None)``
-    when those counts cannot be read, so the hint falls back to the current
+    None)``; a database open records its counts, bounded samples and path;
+    ``(False, None)`` when those counts cannot be read, so the hint falls back to the current
     counts rather than claim a clean inheritance it never measured.
 
     *written* (`written_by_this_bridge` for *database*) is recorded as the
@@ -6664,6 +6671,13 @@ def _opened_annotation_record(bv, database: Path | None,
     record: dict[str, Any] = {
         "path": str(database),
         **{key: summary[key] for key in read_listing.OPENED_ANNOTATION_COUNTS},
+        # Reuse the samples already collected before publication. Today's
+        # locations can differ even when every count is unchanged (#1106).
+        "locations_at_open": {
+            key: summary[key] for key in (
+                "analyst_symbol_locations", "function_comment_locations", "comment_locations"
+            ) if summary.get(key)
+        },
     }
     if written is not None:
         record["written_by_this_bridge"] = {

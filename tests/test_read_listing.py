@@ -483,7 +483,7 @@ def test_annotation_summary_bounds_the_exclusion_sample_without_moving_a_count_7
 
     bridge = _load_bridge(monkeypatch)
     limit = bridge.read_listing._ANNOTATION_SAMPLE_LIMIT
-    families = ["init", "fini", "dest", "destr_1a2b", "compar"]
+    families = ["init", "fini", "dest", "dest_1A2b", "destr_1a2b", "compar"]
     placeholders = [
         SimpleNamespace(auto=False, name=families[i % len(families)],
                         address=0x401000 + i * 0x10)
@@ -507,6 +507,24 @@ def test_annotation_summary_bounds_the_exclusion_sample_without_moving_a_count_7
             + summary["symbol_exclusions_dropped"]) == summary["placeholder_symbols"]
     # The block stayed readable: 2048 exclusion rows is ~150 KB of this payload.
     assert len(json.dumps(summary)) < 8_000, len(json.dumps(summary))
+
+
+def test_annotation_summary_only_excludes_hex_dest_suffixes(monkeypatch):
+    from types import SimpleNamespace
+
+    bridge = _load_bridge(monkeypatch)
+    names = ["dest_7f8b80", "dest_buffer", "dest_", "dest_7f8b80\n", "handler_1200"]
+    bv = _FakeBV(functions=[], symbols=[
+        SimpleNamespace(auto=False, name=name, address=0x401000 + 16 * i)
+        for i, name in enumerate(names)
+    ])
+    summary = bridge.read_listing._annotation_summary(None, bv)
+    assert summary["user_symbols"] == 5
+    assert summary["analyst_symbols"] == 4
+    assert summary["symbol_exclusions"] == [
+        {"name": "dest_7f8b80", "address": "0x401000", "reason": "name_shape"}
+    ]
+    assert [row["name"] for row in summary["analyst_symbol_locations"]] == names[1:]
 
 
 def test_annotation_summary_degrades_instead_of_fabricating_zero_comments_793(monkeypatch):

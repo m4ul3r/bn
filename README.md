@@ -169,7 +169,11 @@ A second `bn refresh` on a current bridge refuses immediately while the first is
 
 Loading a `.bndb` ignores `--quick`: a database already carries its saved analysis, so the flag is a no-op there. That includes an adjacent `<binary>.bndb`, which `bn load <binary>` prefers (pass `--no-bndb` for the raw bytes). A database `bn save` wrote to the cache (`<cache>/bndb/`, used when the binary's own directory is read-only) is different: the cache is shared by every bn instance using the same `BN_CACHE_DIR` (by default, every one on the machine). Each save records its writer beside the entry (`<entry>.writer.json`: the instance and its project roots), and a plain load restores the entry only for that instance or a caller in one of those projects; `--quick` never restores it. Otherwise the raw bytes load and the note names the skipped entry, its writer and the `bn -i <id> load <entry>` that restores it. On a read-only mount, a target that did not load an existing cache entry (`--quick`, `--no-bndb`, another project's entry) cannot `bn save` over it: the save is refused and points at `bn save <path>`.
 
-Loading an adjacent `<binary>.bndb` reports inherited comments, function documentation and analyst symbols when any of those counts is nonzero; a restored cache entry always reports them, zeros included. Current counts remain available through `target info`.
+Loading an adjacent `<binary>.bndb` reports inherited comments, function documentation and analyst symbols when any of those counts is nonzero; a restored cache entry always reports them, zeros included.
+
+`bn target info` shows current counts. `user-symbols` counts symbols Binary Ninja marks non-automatic. `placeholders` includes generated names, debug names and aliases of automatic symbols. `analyst-symbols` is the remainder, not proof of authorship. On a fresh raw load these names come from Binary Ninja or the binary, not prior edits.
+
+For databases, `bn target info` shows up to eight inherited entries per category (20 in JSON). `possibly inherited` means only current samples were available. Comment and function documentation samples show the first 160 characters; longer entries end in `…` in text and carry `comment_truncated: true` in JSON.
 
 ### Detecting a quick view programmatically
 

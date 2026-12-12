@@ -492,6 +492,52 @@ def test_target_info_text_renders_existing_annotations():
     assert "existing annotations" not in plain
 
 
+def test_target_info_limits_inherited_samples_and_reports_json_shortfall():
+    from bn.commands.binary import _render_target_info_text_with_annotations
+
+    rows = [{"address": hex(0x4000 + i), "name": f"worker_{i}"} for i in range(20)]
+    annotations = {
+        "opened_from_database": True,
+        "present_at_open": {"analyst_symbols": 23, "function_comments": 9, "comments": 1},
+        "locations_at_open": {
+            "analyst_symbol_locations": rows,
+            "function_comment_locations": [dict(row, comment="line\nnext") for row in rows[:9]],
+            "comment_locations": [{"address": "0x5000", "comment": "check\tflag"}],
+        },
+    }
+    text = _render_target_info_text_with_annotations({"existing_annotations": annotations})
+    assert "inherited names: 0x4000 worker_0" in text
+    assert "0x4007 worker_7 (+15; --format json lists 20 of 23)" in text
+    assert r"0x4007 worker_7: line\nnext (+1; --format json lists all)" in text
+    assert "worker_8" not in text
+    assert r"inherited comments: 0x5000: check\tflag" in text
+
+
+def test_target_info_only_shows_live_samples_as_possible_inheritance_for_database_views():
+    from bn.commands.binary import _render_target_info_text_with_annotations
+
+    annotations = {
+        "analyst_symbols": 1, "comments": 0, "function_comments": 0,
+        "analyst_symbol_locations": [{"address": "0x4100", "name": "task\nname"}],
+    }
+    for opened in (False, "false", None, True):
+        annotations["opened_from_database"] = opened
+        text = _render_target_info_text_with_annotations({"existing_annotations": annotations})
+        if opened is True:
+            assert r"possibly inherited names: 0x4100 task\nname" in text
+        else:
+            assert "task" not in text
+
+    # A clean database cannot inherit a later rename, even with just
+    # the counts-only snapshot from an older bridge.
+    annotations["present_at_open"] = {"analyst_symbols": 0}
+    text = _render_target_info_text_with_annotations({"existing_annotations": annotations})
+    assert "task" not in text
+    annotations["locations_at_open"] = {}
+    text = _render_target_info_text_with_annotations({"existing_annotations": annotations})
+    assert "task" not in text
+
+
 def test_text_faces_print_the_source_verified_verdict():
     """Review round 3 P3: the JSON `source_verified` verdict was absent from
     the text face (only the hint sentence carried it). The existing-
