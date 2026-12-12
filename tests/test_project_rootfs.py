@@ -143,7 +143,7 @@ def world(monkeypatch, tmp_path):
     infos = {}
     parsed = []
 
-    def parse(path, *, check=None):
+    def parse(path, *, check=None, expected_stat=None):
         if check is not None:
             check()
         parsed.append(str(path))

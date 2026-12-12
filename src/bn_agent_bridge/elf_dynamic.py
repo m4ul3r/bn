@@ -182,6 +182,7 @@ def parse_elf_dynamic(read: Reader, file_size: int, *,
 
 
 def parse_elf_file(path: str, *,
+                   expected_stat: os.stat_result | None = None,
                    check: Callable[[], None] | None = None) -> ElfDynamicInfo | None:
     """`parse_elf_dynamic` over the file at *path*, read piecewise with
     seek+read so no window larger than `_MAX_READ` is ever in memory; None for
@@ -191,12 +192,15 @@ def parse_elf_file(path: str, *,
         if check is not None:
             check()
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        opened = os.fstat(fd)
+        if expected_stat is not None and not os.path.samestat(opened, expected_stat):
+            raise RuntimeError(f"{path} changed during discovery; retry the sync")
+        if not stat.S_ISREG(opened.st_mode):
             return None
         handle = os.fdopen(fd, "rb")
         fd = -1
         with handle:
-            size = os.fstat(handle.fileno()).st_size
+            size = opened.st_size
 
             def read(offset: int, length: int) -> bytes:
                 handle.seek(offset)

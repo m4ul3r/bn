@@ -198,7 +198,8 @@ def project_sync_libs(
                 # the hash. `check` is the parser's cancellation/deadline probe
                 # (called per symbol name read), not a per-symbol charge (#1075).
                 budget.charge(files=1)
-                parsed[cand.rel_realpath] = parse_elf_file(cand.realpath, check=budget.check)
+                parsed[cand.rel_realpath] = parse_elf_file(
+                    cand.realpath, expected_stat=cand.digest_stat, check=budget.check)
                 _check_source(cand)
                 path = cand.rel_realpath
                 if parsed[path] is None or path not in occupied:
@@ -898,7 +899,7 @@ class _Resolver:
         rank_filename_paths = not exact_path and bool(filename_matches)
         if matches:
             matches.sort(key=lambda lib: (
-                min((rank.get(os.path.dirname(path) or "/", len(rank))
+                0 if exact_path else min((rank.get(os.path.dirname(path) or "/", len(rank))
                      for path in lib.paths
                      if not rank_filename_paths
                      or os.path.basename(path) == wanted), default=len(rank)),
