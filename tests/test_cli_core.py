@@ -267,17 +267,45 @@ def test_unrecognized_argument_at_root_routes_to_root_usage(capsys):
     (["-t", "function", "--format=ndjson", "function", "list"], "--format"),
     (["function", "--format", "json", "list"], "--format"),
     (["--out", "result", "function", "list", "--format", "json"], "--out"),
+    (["exports", "--format=json", "list"], "--format"),
+    (["types", "--format", "json", "show", "Example"], "--format"),
 ])
-def test_misplaced_output_option_names_the_flag_not_its_value(capsys, argv, flag):
+def test_misplaced_output_option_names_the_flag_not_its_value(capsys, fake_transport, argv, flag):
+    calls = fake_transport()
     with pytest.raises(SystemExit) as exc:
         bn.cli.main(argv)
     assert exc.value.code == 2
+    assert not calls
     output = capsys.readouterr()
     envelope = json.loads(output.out)
     assert envelope["ok"] is False
     for error in (output.err, envelope["error"]):
         assert f"place {flag} after the command" in error
         assert "invalid choice" not in error
+
+
+@pytest.mark.parametrize("option", [["--out", "report.json"], ["--format=text"]])
+def test_types_rejects_output_options_before_declare(option, fake_transport, capsys):
+    calls = fake_transport()
+    with pytest.raises(SystemExit) as exc:
+        bn.cli.main(["types", "-t", "demo", *option, "declare", "typedef int Example;"])
+    assert exc.value.code == 2
+    assert not calls
+    assert f"place {option[0].split('=')[0]} after the command" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", [
+    ["types"], ["exports"], ["types", "show", "Example"], ["exports", "list"],
+])
+def test_dual_role_output_options_follow_final_command(command, tmp_path):
+    group, *child = command
+    path = tmp_path / "report.json"
+    args = bn.cli.build_parser().parse_args([
+        group, "-i", "worker", "-t", "demo", *child, "--out", str(path), "--format", "text",
+    ])
+    assert (args.instance, args.target) == ("worker", "demo")
+    assert args.out == path
+    assert bn.cli._resolve_output_format(args) == "text"
 
 
 def _parser_hint(capsys, argv: list[str]) -> str:
