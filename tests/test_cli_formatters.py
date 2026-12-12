@@ -3770,6 +3770,8 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
                 return {"below": {"files": 3, "folders": 3, key: probe}}
             if key == "offset":
                 return {"items": [{}], "total": 10, "returned": 1, "has_more": True, key: probe}
+        if name == "_render_instance_gc_text":
+            return {"dry_run": key == "candidate_count", key: probe}
         if name == "_render_spill_gc_text":
             if key in ("bytes", "files"):
                 return {"candidates": [{key: probe}]}
