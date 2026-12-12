@@ -2566,6 +2566,70 @@ def test_address_operand_prefers_the_data_slot_and_refuses_two_data_addresses_10
         instance.ctx._resolve_address_operand(twice, "sock_path")
 
 
+def test_pic_data_name_reads_the_definition_and_discloses_the_import_slot(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    slot = bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x2014, "sock_path")
+    bv = _named_data_bv(slot)
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    read = instance._read(None, "sock_path", 4)
+    assert read["hex"] == "00600000"
+    assert read["resolved_symbol"]["import_address"] == "0x2014"
+    variables = instance._data_vars(None, at="sock_path")
+    assert variables["items"][0]["pointer_string"] == "demo.sock"
+    assert variables["resolved_symbols"] == [read["resolved_symbol"]]
+    refs = instance._xrefs(None, "sock_path")
+    assert refs["address"] == "0x2018" and refs["resolved_symbol"] == read["resolved_symbol"]
+    # No implicit choice on a write, or with additional definitions or slots.
+    with pytest.raises(RuntimeError, match="Ambiguous symbol"):
+        instance.ctx._resolve_address_operand(bv, "sock_path")
+    for kind in (bn.SymbolType.DataSymbol, bn.SymbolType.ImportAddressSymbol):
+        bv = _named_data_bv(slot, bn.Symbol(kind, 0x2010, "sock_path"))
+        with pytest.raises(RuntimeError, match="Ambiguous symbol"):
+            instance._read(None, "sock_path", 4)
+
+
+def test_pic_data_preference_refuses_a_display_name_collision(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    local = bn.Symbol(bn.SymbolType.DataSymbol, 0x2018, "labels")
+    local.raw_name = "_ZN4demo6labelsE"
+    slot = bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x2014, "labels")
+    bv = _named_data_bv(local, slot)
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    with pytest.raises(RuntimeError, match="Ambiguous symbol identifier: labels"):
+        instance._read(None, "labels", 4)
+    with pytest.raises(RuntimeError, match="Ambiguous symbol identifier: labels"):
+        instance._data_vars(None, at="labels")
+    with pytest.raises(RuntimeError, match="Ambiguous symbol identifier: labels"):
+        instance._xrefs(None, "labels")
+
+
+def test_jump_slot_without_a_stub_is_not_a_pic_data_alias(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    local = bn.Symbol(bn.SymbolType.DataSymbol, 0x2018, "show")
+    slot = bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x2014, "show")
+    caller = _FakeFunction(0x1000, "draw")
+    bv = _FakeBV(symbols=[local, slot], functions=[caller],
+                 relocations={0x2014: [_FakeReloc(bn.RelocationType.ELFJumpSlotRelocationType, slot)]},
+                 code_refs={0x2014: [_FakeCodeRef(0x1004, caller)]})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    refs = instance._xrefs(None, "show")
+    assert refs["import_resolved"] and refs["address"] == "0x2014"
+    assert [row["address"] for row in refs["items"]] == ["0x1004"]
+    with pytest.raises(RuntimeError, match="Ambiguous symbol identifier: show"):
+        instance._read(None, "show", 4)
+    with pytest.raises(RuntimeError, match="Ambiguous symbol identifier: show"):
+        instance._data_vars(None, at="show")
+
+
 def test_data_vars_at_a_name_answers_the_one_variable_1042(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()

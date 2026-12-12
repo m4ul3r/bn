@@ -1643,6 +1643,36 @@ def _null_statement_population(count: int, callee_addr: int = 0x5A10):
     return bv, callers
 
 
+def test_callsites_tail_jump_has_no_return_address(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, callers = _null_statement_population(2)
+    callers[1].low_level_il = [[_FakeLLILInstruction(
+        0x501010, _FakeConstPtr(0x5a10), operation="LLIL_TAILCALL")]]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    normal, tail = instance._callsites(None, "send_status", within_identifiers=[])["items"]
+    assert normal["caller_static"] == "0x500014"
+    assert tail["call_kind"] == "tailcall" and tail["call_addr"] == "0x501010"
+    assert tail["caller_static"] is None
+
+
+def test_callsites_code_reference_without_a_call_points_to_xrefs(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, callers = _null_statement_population(1)
+    callers[0].low_level_il = [[_FakeLLILInstruction(
+        0x500010, _FakeConstPtr(0x5a10), operation="LLIL_SET_REG")]]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    result = instance._callsites(None, "send_status", within_identifiers=[])
+    assert result["total"] == 0 and "`bn xrefs 0x5a10`" in result["note"]
+    scoped = instance._callsites(None, "send_status", within_identifiers=["handler_00"])
+    assert "note" not in scoped
+    unused = instance._callsites(None, "handler_00", within_identifiers=[])
+    assert "note" not in unused
+
+
 def _counting_decompile_text(monkeypatch, bridge, rendered: list[int]):
     """Replace the pseudo-C renderer with one that records WHICH function it was
     asked to render. Counting renders is the only way to see this contract: the
@@ -1652,6 +1682,43 @@ def _counting_decompile_text(monkeypatch, bridge, rendered: list[int]):
         return f"{hex(int(func.start) + 0x10)}        send_status(fd, &buf);"
 
     monkeypatch.setattr(bridge.read_listing.il_format, "_decompile_text", _render)
+
+
+@pytest.mark.parametrize("scan", ["complete", "capped_rows", "capped_callers"])
+def test_callsites_can_skip_excerpts_without_losing_null_reasons(monkeypatch, scan):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, callers = _null_statement_population(3)
+    if scan == "capped_callers":
+        # An import without code refs uses the budgeted caller scan.
+        symbol = bridge.bn.Symbol(bridge.bn.SymbolType.ImportedFunctionSymbol, 0x5A10, "send_status")
+        bv = _FakeBV(functions=callers, symbols=[symbol])
+        monkeypatch.setattr(bridge.read_xrefs, "SCAN_CALLS_MAX_FUNCS", 1)
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    rendered: list[int] = []
+    _counting_decompile_text(monkeypatch, bridge, rendered)
+    params = {"callee": "send_status", "context": 0, "limit": 1 if scan == "capped_rows" else 3}
+    compact = instance._dispatch_on_main("callsites", {**params, "include_excerpts": False}, None)
+    assert compact["scan_truncated"] is (scan == "capped_rows")
+    assert compact["caller_scan_truncated"] is (scan == "capped_callers")
+    assert compact["items"][0]["hlil_statement_reason"] == "no_hlil_mapping"
+    assert rendered == []
+
+    # Zero disassembly context by itself must still return full machine rows.
+    full = instance._dispatch_on_main("callsites", params, None)
+    assert rendered == [caller.start for caller in callers[:len(full["items"])]]
+    for row in full["items"]:
+        assert row.pop("decompile_excerpt")["lines"]
+    assert compact == full
+
+
+def test_callsites_rejects_malformed_excerpt_flag(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    for bad in ("false", 0, [], {}):
+        with pytest.raises(bridge.OperationFailure, match="include_excerpts") as exc:
+            instance._dispatch_on_main("callsites", {"callee": "show", "include_excerpts": bad}, None)
+        assert exc.value.status == "invalid_request"
 
 
 def test_callsite_excerpt_renders_only_the_returned_page_792(monkeypatch):
@@ -1684,9 +1751,8 @@ def test_callsite_excerpt_renders_only_the_returned_page_792(monkeypatch):
 
 
 def test_callsite_excerpt_page_projection_holds_on_a_truncated_scan_792(monkeypatch):
-    """The early-exit page (`scan_truncated`) is a second, hand-sliced return
-    path: it must project the excerpt onto its own page and drop the transient
-    too, or a live Function object leaks into the row."""
+    """A truncated scan still projects excerpts only for the returned page
+    and drops the transient Function object."""
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     bv, callers = _null_statement_population(12)

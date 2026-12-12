@@ -3734,7 +3734,7 @@ def _render_fanout_text(value: Any, inner_renderer: Callable[[Any], str] | None 
 
 @_discloses
 def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
-                           mangled: bool = False, scoped: bool = True) -> str:
+                           mangled: bool = False, scoped: bool = True, compact: bool = False) -> str:
     # callsites returns the {items,total,...} envelope (#131 / item 11). Keep the
     # paging metadata (#454: callsites now pages bridge-side like xrefs) so a
     # truncated high-fan-in survey states the true total + remainder in a footer.
@@ -3747,6 +3747,7 @@ def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
     has_more = False
     caller_scan_note = None
     data_ref_note = None
+    site_note = _text_value(value, "note")
     if _field_declared(value, "items"):
         total = value.get("total")
         offset = value.get("offset")
@@ -3792,11 +3793,24 @@ def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
         callee = _field_dict(row, "callee")
         containing = _field_dict(row, "containing_function")
         call_addr = row.get("call_addr", "<unknown>")
-        caller_static = row.get("caller_static", "<unknown>")
+        tail = row.get("call_kind") == "tailcall"
+        caller_static = "null" if tail else row.get("caller_static", "<unknown>")
+        containing_name = _shown_name(containing, mangled=mangled) or "<unknown>"
+        if compact:
+            site = f"null [tailcall @ {call_addr}]" if tail else caller_static
+            statement = _text_value(row, "hlil_statement")
+            if not statement:
+                reason = _text_value(row, "hlil_statement_reason")
+                statement = f"null ({reason})" if reason else "null"
+            if _field_dict(row, "arity"):
+                statement += " [check arity]"
+            if _field_dict(row, "callee_variadic").get("is_variadic"):
+                statement += " [variadic]"
+            blocks.append(_escape_control_chars(
+                f"{site} | {containing_name} @ {containing.get('address', '<unknown>')} | {statement}"))
+            continue
         call_index = row.get("call_index")
-        # A tailcall (tail-branch into the target) has no real return site, so flag
-        # it -- its caller_static is the byte after the branch, not a return addr (#47).
-        kind_tag = "  [tailcall]" if row.get("call_kind") == "tailcall" else ""
+        kind_tag = "  [tailcall]" if tail else ""
         # #979: every label is the row's JSON key, so a filter written from the
         # text (`.containing_function`, `.hlil_statement`) finds the field.
         primary = (
@@ -3805,7 +3819,6 @@ def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
             else f"call_addr {call_addr} | caller_static {caller_static}{kind_tag}"
         )
         # #978: the demangled display name, the spelling decompile prints.
-        containing_name = _shown_name(containing, mangled=mangled) or "<unknown>"
         callee_name = _shown_name(callee, mangled=mangled) or "<unknown>"
         lines = [
             primary,
@@ -3878,7 +3891,7 @@ def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
             if isinstance(item, dict):
                 lines.append(f"  {item.get('address', '<unknown>')}  {item.get('text', '')}".rstrip())
         blocks.append("\n".join(lines))
-    body = "\n\n".join(block for block in blocks if block)
+    body = ("\n" if compact else "\n\n").join(block for block in blocks if block)
     # #611: a partial LAST page (offset > 0, has_more false, fewer rows than the
     # total) must still say so -- otherwise it silently reads as the complete
     # result instead of one page of a paged survey. An over-shot page (offset
@@ -3915,6 +3928,8 @@ def _render_callsites_text(value: Any, *, prefer_caller_static: bool = False,
         body = f"{body}\n\n{note}" if body else note
     if not blocks and not body:
         body = _empty_result("callsites")
+    if site_note:
+        body += f"\n\nnote: {site_note}"
     if data_ref_note:
         body = f"{body}\n\n{data_ref_note}" if body else data_ref_note
     return body
@@ -4660,7 +4675,11 @@ def _resolved_symbol_notes(value: Any) -> list[str]:
             "placeholder": "as the address its name spells (no symbol has that name)",
         }.get(str(entry.get("kind")))
         if how is not None:
-            notes.append(f"note: resolved '{entry.get('name')}' {how} @ {entry.get('address')}")
+            note = f"note: resolved '{entry.get('name')}' {how} @ {entry.get('address')}"
+            slot = _text_value(entry, "import_address")
+            if slot:
+                note += f" (local definition, not the import slot @ {slot})"
+            notes.append(note)
     return notes
 
 

@@ -35,7 +35,7 @@ except ModuleNotFoundError:  # importable without the Binary Ninja runtime (test
 from . import il_format
 from . import read_xrefs
 from .bridge_state import analysis_unavailable, require_analysis
-from ._shared import OperationFailure, _validate_count
+from ._shared import OperationFailure, _slot_carries_jump_slot_reloc, _validate_count
 from .elf_dynamic import ElfDynamicInfo, parse_elf_dynamic
 
 _STRING_TYPE_NAMES: dict[int, str] = {
@@ -728,28 +728,6 @@ def _defined_symbol_names(bv) -> set[str]:
 # via `bn imports` (#213). Appended AFTER the Imported* kinds so a regular ELF's
 # externals that also appear as PLT imports dedup against them.
 _IMPORT_PLUS_EXTERNAL: list[tuple[str, str]] = _IMPORT_SYMBOL_TYPES + [("ExternalSymbol", "external")]
-
-
-def _slot_carries_jump_slot_reloc(bv, addr: int) -> bool:
-    """True when the GOT slot at *addr* carries an ELF JUMP_SLOT relocation -- a
-    callable function import from ``.rela.plt``, even when BN recovered no PLT-stub
-    ImportedFunctionSymbol for it. Analysis-independent (relocations are parsed at
-    load), so it holds on the exact target where PLT-stub recovery failed. False for
-    GLOB_DAT data slots and for raw/non-ELF views with no relocation table (#478)."""
-    jump_slot = getattr(getattr(bn, "RelocationType", None), "ELFJumpSlotRelocationType", None)
-    reloc_at = getattr(bv, "relocations_at", None)
-    if jump_slot is None or reloc_at is None:
-        return False
-    try:
-        relocs = reloc_at(int(addr)) or []
-    except Exception:
-        return False
-    for r in relocs:
-        info = getattr(r, "info", None)
-        rtype = getattr(info, "type", None) if info is not None else getattr(r, "type", None)
-        if rtype == jump_slot:
-            return True
-    return False
 
 
 def _callable_import_slot_names(bv) -> set[str]:
@@ -1495,7 +1473,7 @@ def _data_vars(ctx, selector: str | None, *, start=None, end=None, at=None, limi
     resolved_symbols: list[dict[str, Any]] = []
 
     def _operand(value):
-        address, resolved = ctx._resolve_address_operand(bv, value)
+        address, resolved = ctx._resolve_address_operand(bv, value, purpose="read")
         if resolved:
             resolved_symbols.append(resolved)
         return address
@@ -1641,7 +1619,7 @@ def _read(ctx, selector: str | None, address, length: int):
     # #1042 item 2: `bn read sock_path 8` -- a symbol name, or the
     # `data_<hex>` a decompile printed, resolves through the one shared
     # resolver `xrefs` uses, and the result says how it resolved.
-    addr, resolved = ctx._resolve_address_operand(bv, address)
+    addr, resolved = ctx._resolve_address_operand(bv, address, purpose="read")
     if length < 0:
         raise RuntimeError(f"read length must be non-negative, got {length}")
     requested_length = length

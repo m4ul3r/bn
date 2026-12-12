@@ -2838,6 +2838,16 @@ def test_data_vars_at_a_name_sends_at_and_prints_the_resolution_1042(fake_transp
     assert '-> 0x400cc8 "demo.sock"' in lines[2]
 
 
+def test_read_by_name_identifies_the_alternative_import_slot(fake_transport, capsys):
+    fake_transport({"read": {"ok": True, "result": {
+        "address": "0x2018", "length": 2, "hex": "0042", "ascii": ".B",
+        "resolved_symbol": {"name": "labels", "kind": "data", "address": "0x2018",
+                            "import_address": "0x2014"}}}})
+    assert bn.cli.main(["read", "labels", "2", "-t", "active"]) == 0
+    note = capsys.readouterr().out.splitlines()[0]
+    assert "as a data symbol @ 0x2018" in note and "not the import slot @ 0x2014" in note
+
+
 @pytest.mark.parametrize("argv, message", [
     (["data", "vars", "--start", "0x2000"], "--start needs --end"),
     (["data", "vars", "--at", "g_x", "--end", "0x10"], "--at takes no --end"),

@@ -21,7 +21,7 @@ import re
 import shlex
 import threading
 import weakref
-from typing import Any
+from typing import Any, Literal
 
 try:
     import binaryninja as bn
@@ -34,6 +34,7 @@ from ._shared import (
     _format_ambiguous_symbol_error,
     _parse_address,
     _placeholder_address,
+    _slot_carries_jump_slot_reloc,
     _symbol_type_name,
 )
 
@@ -1016,7 +1017,9 @@ class BridgeContext:
             matches.append(symbol)
         return matches
 
-    def _resolve_address_operand(self, bv, value: Any) -> tuple[int, dict[str, Any] | None]:
+    def _resolve_address_operand(
+        self, bv, value: Any, *, purpose: Literal["read", "xref", "write"] = "write",
+    ) -> tuple[int, dict[str, Any] | None]:
         """``(address, resolved_symbol)`` for an operand that takes an address
         (#1042 item 2): `read`, `data vars`, `data retype`, xrefs' data fallback.
 
@@ -1024,8 +1027,10 @@ class BridgeContext:
         None). A NAME resolves through the symbol table, data symbols first --
         these surfaces read data, and an import is a data slot and a stub under
         one spelling -- then function symbols. Several addresses under the one
-        winning kind are refused by name rather than picked. Only when NO symbol
-        carries the name (in any case) does a rendered `data_<hex>`/`sub_<hex>`
+        winning kind are refused by name rather than picked, except when a read
+        explicitly prefers a single data definition over its import slot. Writes
+        still require an unambiguous address. Only when NO symbol carries the name
+        (in any case) does a rendered `data_<hex>`/`sub_<hex>`
         placeholder resolve to the address it spells, and only if that address
         holds what the prefix claims -- mapped bytes for `data_`, a function
         start for `sub_`: a user may have named something `data_420010`, and
@@ -1052,6 +1057,20 @@ class BridgeContext:
         # the slot instead of refusing two "data" addresses.
         external = [s for s in symbols if _symbol_kind(s) == "ExternalSymbol"]
         data = [s for s in symbols if "Function" not in _symbol_kind(s) and s not in external]
+        if purpose != "write" and len(data) == 2 and data[0].address != data[1].address:
+            # Demangled display names alone cannot identify a PIC self-reference.
+            pair = {_symbol_kind(s): s for s in data}
+            definition, slot = pair.get("DataSymbol"), pair.get("ImportAddressSymbol")
+            raw = getattr(definition, "raw_name", None)
+            if raw and raw == getattr(slot, "raw_name", None):
+                if not _slot_carries_jump_slot_reloc(bv, slot.address):
+                    address = int(definition.address)
+                    return address, {"name": text, "kind": "data", "address": hex(address),
+                                     "import_address": hex(int(slot.address))}
+                # A callable import is not a data alias. Xrefs retain their
+                # import lookup even without a PLT function; reads stay ambiguous.
+                if purpose == "xref":
+                    data = [slot]
         functions = [s for s in symbols if "Function" in _symbol_kind(s)]
         for kind, group in (("data", data), ("function", functions), ("data", external)):
             addresses = {int(s.address) for s in group}

@@ -801,23 +801,22 @@ def _find_import_symbol(ctx, bv, name: str):
 
 def _xrefs_import_symbol(ctx, bv, identifier: str, *, offset: int = 0, limit: int | None = None) -> dict[str, Any]:
     sym = _find_import_symbol(ctx, bv, identifier)
-    if sym is None:
-        # #224b: not a function or import -- try a data symbol (a global table,
-        # state struct, ...) and xref its address before erroring, so the result
-        # matches `xrefs <address>` instead of a misleading import-only error.
-        # #1042 item 2: through the shared address-operand resolver, so `xrefs`,
-        # `read`, `data vars` and `data retype` resolve one name the same way --
-        # including a rendered `data_<hex>` no symbol carries.
+    # A PIC data definition can have a same-name import slot. Ask the
+    # address resolver even when the import index found that slot, retaining
+    # import-specific handling unless it identifies the definition (#1110).
+    if sym is None or sym.type == getattr(bn.SymbolType, "ImportAddressSymbol", None):
         try:
-            data_address, resolved = ctx._resolve_address_operand(bv, identifier)
+            data_address, resolved = ctx._resolve_address_operand(bv, identifier, purpose="xref")
         except RuntimeError as exc:
             if "Ambiguous" in str(exc):
                 raise
             resolved = None
-        if resolved is not None and resolved.get("kind") in {"data", "placeholder"}:
+        if (resolved is not None and resolved.get("kind") in {"data", "placeholder"}
+                and (sym is None or "import_address" in resolved)):
             result = _xrefs_to_address(ctx, bv, data_address, offset=offset, limit=limit)
             result["resolved_symbol"] = resolved
             return result
+    if sym is None:
         available: list[str] = []
         for attr_name, kind in _IMPORT_SYMBOL_TYPES:
             sym_type = getattr(bn.SymbolType, attr_name, None)
