@@ -3961,6 +3961,36 @@ def test_capabilities_json_index_is_registry_derived(capsys):
     assert "function list" in by_cmd["function search"]["see_also"]
 
 
+def test_capabilities_advertise_each_commands_output_surface(capsys):
+    """#1125: plan a bounded read without trying flags against a live target."""
+    assert bn.cli.main(["capabilities", "--format", "json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["items"]
+    output = {row["command"]: row["output"] for row in rows}
+
+    assert output["sections"] == {
+        "formats": ["json", "text", "ndjson"], "out": True,
+        "estimate_output": True, "paged": True, "slice_flags": ["--limit", "--offset"],
+    }
+    # The exports group cannot accept an estimate before the leaf command.
+    assert not output["exports"]["estimate_output"]
+    assert output["exports list"]["estimate_output"]
+    assert not output["types declare"]["estimate_output"]
+    assert output["decompile"]["slice_flags"] == ["--lines"]
+    assert "--count" in output["disasm"]["slice_flags"]
+    assert not output["disasm"]["paged"]  # --limit is an alias, not paging
+    assert "--count" not in output["strings"]["slice_flags"]
+    assert "--summary" not in output["imports"]["slice_flags"]
+
+    parser = bn.cli.build_parser()
+    for command, controls in output.items():
+        sub = bn.cli._selected_parser_for_argv(parser, command.split())
+        accepts = bn.cli._known_option_strings(sub)
+        assert controls["estimate_output"] == ("--estimate-output" in accepts), command
+        assert controls["out"] == ("--out" in accepts), command
+        assert controls["paged"] == ({"--limit", "--offset"} <= accepts), command
+        assert set(controls["slice_flags"]) <= accepts, command
+
+
 def test_capabilities_mutation_formats_match_unflagged_results(fake_transport, capsys):
     """#1159: agents use the catalog to choose a parser for committed results."""
     assert bn.cli.main(["capabilities", "--format", "json"]) == 0

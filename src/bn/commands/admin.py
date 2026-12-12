@@ -91,9 +91,26 @@ def _still_loading_notice(path: str, interval: float):
         thread.join()
 
 
+def _output_capabilities(parser: argparse.ArgumentParser) -> dict[str, Any]:
+    """Report the flags actually installed, including on dual-role group nodes."""
+    options = parser._option_string_actions
+    return {
+        "formats": list(options["--format"].choices),
+        "out": "--out" in options,
+        "estimate_output": "--estimate-output" in options,
+        "paged": "--limit" in options and "--offset" in options,
+        # Use the rerun vocabulary, excluding the file destination and mode
+        # switches such as `strings --count` (unlike `disasm --count N`).
+        "slice_flags": sorted(
+            flag for flag, _ in parser.get_default("_slice_flags")
+            if flag != "--out" and options[flag].nargs != 0
+        ),
+    }
+
+
 @command("capabilities",
          help="Index of every command, what it's for, and when to pick it over a neighbor "
-              "(JSON for agents; no target needed)")
+              "(JSON includes output controls; no target needed)")
 def _capabilities(args: argparse.Namespace) -> int:
     # Derived entirely from the @command registry -- no hand-maintained second
     # list -- so the index can't drift from the actual command surface (#276).
@@ -104,6 +121,7 @@ def _capabilities(args: argparse.Namespace) -> int:
             "help": spec.get("help", ""),
             "requires_target": bool(spec.get("target", False)),
             "default_format": spec.get("fmt", "text"),
+            "output": _output_capabilities(args._command_parsers[spec["path"]]),
             "prefer_when": spec.get("prefer_when", ""),
             "see_also": list(spec.get("see_also", ())),
         }

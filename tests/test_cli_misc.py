@@ -2259,6 +2259,44 @@ def test_estimate_output_preflights_a_large_read_796(fake_transport, capsys):
     assert "items" not in envelope
 
 
+@pytest.mark.parametrize(("argv", "op"), [
+    (["strings", "--count"], "strings"),
+    (["sections", "--count"], "sections"),
+    (["function", "list", "--count"], "list_functions"),
+    (["function", "search", "parse", "--count"], "search_functions"),
+    (["exports", "list", "--count"], "list_exports"),
+    (["imports", "--count"], "imports"),
+    (["imports", "--summary"], "imports"),
+])
+def test_aggregate_estimate_omits_slice_advice(argv, op, fake_transport, capsys):
+    """#1125: an aggregate refuses paging and has no smaller window."""
+    fake_transport({op: {"ok": True, "result": {"count": 3, "total": 3}}})
+    assert bn.cli.main([*argv, "--estimate-output", "--format", "json",
+                        "--target", "active"]) == 0
+    estimate = json.loads(capsys.readouterr().out)
+    assert estimate["estimated"] is True
+    assert "rerun" not in estimate
+
+
+def test_spilled_aggregate_offers_only_file_advice(fake_transport, monkeypatch, capsys):
+    monkeypatch.setenv("BN_SPILL_TOKENS", "1")
+    fake_transport({"imports": {"ok": True, "result": {"summary": {"total": 3}}}})
+    assert bn.cli.main(["imports", "--summary", "--format", "json",
+                        "--target", "active"]) == 0
+    captured = capsys.readouterr()
+    envelope = json.loads(captured.out)
+    assert envelope["spilled"] is True
+    assert set(re.findall(r"--[a-z-]+", envelope["rerun"])) == {"--out"}
+    assert "--limit" not in captured.err and "--offset" not in captured.err
+
+
+def test_numeric_count_estimate_keeps_window_advice(fake_transport, capsys):
+    fake_transport({"disasm": {"ok": True, "result": {"instructions": []}}})
+    assert bn.cli.main(["disasm", "parse", "--count", "5", "--estimate-output",
+                        "--format", "json", "--target", "active"]) == 0
+    assert "--count" in json.loads(capsys.readouterr().out)["rerun"]
+
+
 def test_estimate_output_covers_per_function_reads_796(fake_transport, capsys):
     """The same preflight for the large PER-FUNCTION reads (`decompile`, `il`,
     `strings`), whose cost is the one an agent most often misjudges: the flag
