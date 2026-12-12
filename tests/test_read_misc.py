@@ -2630,7 +2630,7 @@ def test_unattributed_imports_on_a_target_with_no_dt_needed_say_so_1037(monkeypa
 # --- #1042 item 2: one name-to-address resolver for every address operand ----
 
 
-def _named_data_bv(*extra_symbols):
+def _named_data_bv(*extra_symbols, relocations=None):
     """`sock_path` (a pointer-typed data symbol) at 0x2018 and an unnamed int at
     0x2010, the shape a stripped decompile prints as `data_2010`."""
     fake_bn = sys.modules["binaryninja"]
@@ -2638,6 +2638,7 @@ def _named_data_bv(*extra_symbols):
     int_t = _FakeType("int32_t", width=4, type_class="IntegerTypeClass", signed=True)
     return _FakeBV(
         arch=_FakeArch(name="x86", address_size=4),
+        relocations=relocations,
         data_vars={0x2010: _FakeDataVariable(0x2010, int_t),
                    0x2018: _FakeDataVariable(0x2018, ptr_t)},
         symbols=[fake_bn.Symbol(fake_bn.SymbolType.DataSymbol, 0x2018, "sock_path"),
@@ -2768,6 +2769,30 @@ def test_pic_data_preference_refuses_a_display_name_collision(monkeypatch):
         instance._data_vars(None, at="labels")
     with pytest.raises(RuntimeError, match="Ambiguous symbol identifier: labels"):
         instance._xrefs(None, "labels")
+
+
+def test_callable_global_slot_is_not_a_pic_data_alias(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    slot = bn.Symbol(bn.SymbolType.ImportAddressSymbol, 0x2014, "sock_path")
+    stub = bn.Symbol(bn.SymbolType.ImportedFunctionSymbol, 0x1100, "sock_path")
+    reloc = _FakeReloc(bn.RelocationType.ELFGlobalRelocationType, slot)
+    bv = _named_data_bv(slot, stub, relocations={slot.address: [reloc]})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    with pytest.raises(RuntimeError, match="Ambiguous symbol identifier: sock_path"):
+        instance._read(None, "sock_path", 4)
+    with pytest.raises(RuntimeError, match="Ambiguous symbol identifier: sock_path"):
+        instance._data_vars(None, at="sock_path")
+    with pytest.raises(RuntimeError, match="Ambiguous symbol identifier: sock_path"):
+        instance.ctx._resolve_address_operand(bv, "sock_path", purpose="write")
+    refs = instance._xrefs(None, "sock_path")
+    assert refs["import_resolved"] and refs["address"] == "0x1100"
+
+    # An unrelated callable with the same display name cannot veto a data alias.
+    stub.raw_name = "_Z9sock_pathv"
+    assert instance._read(None, "sock_path", 4)["hex"] == "00600000"
 
 
 def test_jump_slot_without_a_stub_is_not_a_pic_data_alias(monkeypatch):

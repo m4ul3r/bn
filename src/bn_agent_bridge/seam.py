@@ -1126,13 +1126,19 @@ class BridgeContext:
         # the slot instead of refusing two "data" addresses.
         external = [s for s in symbols if _symbol_kind(s) == "ExternalSymbol"]
         data = [s for s in symbols if "Function" not in _symbol_kind(s) and s not in external]
+        functions = [s for s in symbols if "Function" in _symbol_kind(s)]
         if purpose != "write" and len(data) == 2 and data[0].address != data[1].address:
             # Demangled display names alone cannot identify a PIC self-reference.
             pair = {_symbol_kind(s): s for s in data}
             definition, slot = pair.get("DataSymbol"), pair.get("ImportAddressSymbol")
             raw = getattr(definition, "raw_name", None)
             if raw and raw == getattr(slot, "raw_name", None):
-                if not _slot_carries_jump_slot_reloc(bv, slot.address):
+                # A callable can use GLOB_DAT rather than JUMP_SLOT.
+                imported_function = any(
+                    _symbol_kind(s) == "ImportedFunctionSymbol" and getattr(s, "raw_name", None) == raw
+                    for s in functions
+                )
+                if not imported_function and not _slot_carries_jump_slot_reloc(bv, slot.address):
                     address = int(definition.address)
                     return address, {"name": text, "kind": "data", "address": hex(address),
                                      "import_address": hex(int(slot.address))}
@@ -1140,7 +1146,6 @@ class BridgeContext:
                 # import lookup even without a PLT function; reads stay ambiguous.
                 if purpose == "xref":
                     data = [slot]
-        functions = [s for s in symbols if "Function" in _symbol_kind(s)]
         for kind, group in (("data", data), ("function", functions), ("data", external)):
             addresses = {int(s.address) for s in group}
             if len(addresses) > 1:
