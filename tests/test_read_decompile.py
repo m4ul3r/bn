@@ -3649,6 +3649,98 @@ def test_disasm_linear_no_boundary_warning_outside_function(monkeypatch):
 # --- cfg: first-class CFG read op (promoted out of py_exec for bn-lens) ------
 
 
+def _cfg_four_block_bv():
+    """`dispatch` with four asm blocks at 0x401000, 0x401010, 0x401020, 0x401030."""
+    fn = _FakeFunction(0x401000, "dispatch", "void dispatch(int32_t op)")
+    blocks = [
+        _FakeCFGBlock(start, lines=[_FakeCFGLine(start, "nop"), _FakeCFGLine(start + 8, "jmp")],
+                      end=start + 0x10)
+        for start in (0x401000, 0x401010, 0x401020, 0x401030)
+    ]
+    for here, nxt in zip(blocks, blocks[1:]):
+        here.outgoing_edges = [_FakeCFGEdge(nxt, "UnconditionalBranch")]
+    fn.basic_blocks = list(reversed(blocks))      # BN's own order is not address order
+    return _FakeBV(functions=[fn]), fn
+
+
+def test_cfg_pages_blocks_and_states_the_page(monkeypatch):
+    # `function cfg` produced the whole graph; `--out` only moved it.
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, fn = _cfg_four_block_bv()
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    fn.basic_blocks[0].disassembly_text = None  # off-page: must not render
+    result = instance._dispatch_on_main("cfg", {"identifier": "dispatch", "offset": 1, "limit": 2}, None)
+
+    assert [b["start"] for b in result["blocks"]] == ["0x401010", "0x401020"]
+    assert (result["total_blocks"], result["matched_blocks"], result["offset"],
+            result["limit"], result["returned"], result["has_more"]) == (4, 4, 1, 2, 2, True)
+    # An edge leaving the page still names its target.
+    assert result["blocks"][1]["edges"] == [{"to": "0x401030", "branch_type": "UnconditionalBranch"}]
+
+
+def test_cfg_address_window_keeps_blocks_holding_an_address_in_it(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, _fn = _cfg_four_block_bv()
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    result = instance._cfg(None, "dispatch", view="asm", address_window="0x401018:0x401021")
+
+    assert [b["start"] for b in result["blocks"]] == ["0x401010", "0x401020"]
+    assert (result["total_blocks"], result["matched_blocks"], result["has_more"]) == (4, 2, False)
+    assert result["address_window"] == ["0x401018", "0x401021"]
+
+    page = instance._dispatch_on_main("cfg", {
+        "identifier": "dispatch", "address_window": "0x401010:0x401030", "offset": 1, "limit": 1,
+    }, None)
+    assert [b["start"] for b in page["blocks"]] == ["0x401020"]
+    assert page["matched_blocks"] == 2 and not page["has_more"]
+
+
+def test_cfg_address_window_at_an_il_level_reads_instruction_addresses(monkeypatch):
+    # IL block `start` is an index, so the window is matched on the addresses
+    # of the block's instructions, never on the index.
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x401000, "checked_div", "int32_t checked_div(int32_t a, int32_t b)")
+    early = _FakeCFGBlock(0, lines=[_FakeCFGLine(0x401000, "if (b == 0) trap")])
+    late = _FakeCFGBlock(2, lines=[_FakeCFGLine(0x401040, "return a / b")])
+    fn.mlil = _FakeILCFGFunction([early, late])
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    result = instance._cfg(None, "checked_div", view="mlil", address_window="0x401040:0x401041")
+
+    assert [b["start"] for b in result["blocks"]] == ["0x2"]
+
+
+@pytest.mark.parametrize("window", ["", "10", "0x20:0x10", "10:10", "-1:10", "a:b"])
+def test_cfg_rejects_invalid_windows_before_resolving_the_function(monkeypatch, window):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    with pytest.raises(bridge.OperationFailure, match="--address-window"):
+        instance._cfg(None, "dispatch", address_window=window)
+
+
+@pytest.mark.parametrize("window", ["-1:10", "10:-1"])
+def test_cfg_window_preserves_structured_address_errors(monkeypatch, window):
+    bridge = _load_bridge(monkeypatch)
+
+    def parse(value: str) -> int:
+        if value == "-1":
+            raise bridge.OperationFailure("invalid_request", "negative address",
+                                          requested={"address": value})
+        return int(value)
+
+    monkeypatch.setattr(bridge.read_decompile, "_parse_address", parse)
+    with pytest.raises(bridge.OperationFailure, match="--address-window: negative address") as err:
+        bridge.BinaryNinjaBridge()._cfg(None, "dispatch", address_window=window)
+    assert err.value.status == "invalid_request"
+    assert err.value.requested == {"address": "-1"}
+
+
 def _cfg_asm_bv():
     fn = _FakeFunction(0x401000, "process_packet", "int32_t process_packet(char* buf)")
     b2 = _FakeCFGBlock(0x401010, lines=[_FakeCFGLine(0x401010, "ret")])

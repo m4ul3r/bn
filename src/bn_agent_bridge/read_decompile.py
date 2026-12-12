@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from itertools import islice
 from typing import Any
 
 try:
@@ -59,6 +60,7 @@ from ._shared import (  # noqa: F401
     _lookup_named_type,
     _named_type_references,
     _parse_address,
+    _validate_count,
     is_imported_function,
 )
 from .bridge_state import require_analysis
@@ -2452,7 +2454,23 @@ def _il(ctx, selector: str | None, identifier, view: str, ssa: bool):
 _CFG_VIEWS = ("asm", "mlil", "hlil")
 
 
-def _cfg(ctx, selector: str | None, identifier, *, view: str = "asm"):
+def _cfg_window(value: str) -> tuple[int, int]:
+    try:
+        start, end = str(value).split(":", 1)
+        lo, hi = _parse_address(start), _parse_address(end)
+        if 0 <= lo < hi:
+            return lo, hi
+    except OperationFailure as exc:
+        raise OperationFailure(exc.status, f"--address-window: {exc.message}",
+                               requested=exc.requested, observed=exc.observed) from exc
+    except ValueError:
+        pass
+    raise OperationFailure("invalid_request", "--address-window must be A:B with 0 <= A < B "
+                           "(decimal or 0x-prefixed hex)")
+
+
+def _cfg(ctx, selector: str | None, identifier, *, view: str = "asm",
+         offset: int = 0, limit: int | None = None, address_window: str | None = None):
     """Basic-block CFG of one function: blocks with rendered lines and outgoing
     edges, at the asm, MLIL, or HLIL level.
 
@@ -2475,6 +2493,9 @@ def _cfg(ctx, selector: str | None, identifier, *, view: str = "asm"):
             "invalid_request",
             f"unknown cfg view {view!r}; expected one of: {', '.join(_CFG_VIEWS)}",
         )
+    offset = _validate_count(offset, label="offset", minimum=0)
+    limit = _validate_count(limit, label="limit", minimum=1, allow_none=True)
+    window = _cfg_window(address_window) if address_window is not None else None
     bv = ctx._resolve_view(selector)
     func = ctx._find_function(bv, identifier, contained=True)
     warnings: list[str] = []
@@ -2490,6 +2511,7 @@ def _cfg(ctx, selector: str | None, identifier, *, view: str = "asm"):
                 "not materialized); returning an empty CFG"
             )
     blocks = []
+    total_blocks = matched_blocks = 0
     if fn is not None:
         # #682 item 4: BN hands back basic blocks in its own iteration order,
         # which at the asm level is not address order (observed interleaving
@@ -2498,7 +2520,17 @@ def _cfg(ctx, selector: str | None, identifier, *, view: str = "asm"):
         # Sorting on `bb.start` matches the documented identity contract at
         # every level: an address at asm, an IL index at MLIL/HLIL.
         ordered = sorted(fn.basic_blocks, key=lambda bb: int(bb.start))
-        for bb in ordered:
+        total_blocks = len(ordered)
+        if window is not None:
+            lo, hi = window
+            if level == "asm":
+                ordered = [bb for bb in ordered if int(bb.start) < hi and lo < int(bb.end)]
+            else:
+                # IL block starts are indexes, not machine addresses.
+                ordered = [bb for bb in ordered if any(lo <= ins.address < hi for ins in bb)]
+        matched_blocks = len(ordered)
+        stop = matched_blocks if limit is None else min(matched_blocks, offset + limit)
+        for bb in islice(ordered, min(offset, stop), stop):
             insns = [
                 {"address": hex(line.address), "text": "".join(str(t) for t in line.tokens)}
                 for line in bb.disassembly_text
@@ -2567,7 +2599,15 @@ def _cfg(ctx, selector: str | None, identifier, *, view: str = "asm"):
         "view": level,
         "blocks": blocks,
         "warnings": warnings,
+        "total_blocks": total_blocks,
+        "matched_blocks": matched_blocks,
+        "offset": offset,
+        "limit": limit,
+        "returned": len(blocks),
+        "has_more": offset + len(blocks) < matched_blocks,
     }
+    if window is not None:
+        result["address_window"] = [hex(window[0]), hex(window[1])]
     _annotate_containment(ctx, result, identifier, func)
     return result
 

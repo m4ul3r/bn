@@ -2507,6 +2507,51 @@ _CFG_RESULT = {
 }
 
 
+def test_function_cfg_slices_by_block_and_names_the_flag(fake_transport, capsys):
+    # the graph is sliced bridge-side, the text says which slice it is,
+    # and `--estimate-output` names the flag that bounds it -- not `--out`.
+    page = {"ok": True, "result": {
+        "kind": "cfg", "function": {"name": "dispatch", "address": "0x401000"},
+        "view": "asm", "warnings": [],
+        "blocks": [{"start": "0x401010", "insns": [{"address": "0x401010", "text": "nop"}],
+                    "edges": []}],
+        "total_blocks": 9, "matched_blocks": 4, "offset": 1, "limit": 1,
+        "address_window": ["0x401000", "0x402000"],
+        "returned": 1, "has_more": True}}
+    calls = fake_transport({
+        "list_targets": {"ok": True, "result": [{"target_id": "1:1:1", "selector": "demo_app.bndb"}]},
+        "cfg": page,
+    })
+
+    assert bn.cli.main(["function", "cfg", "dispatch", "--offset", "1", "--limit", "1",
+                        "--address-window", "0x401000:0x402000"]) == 0
+    assert calls[-1]["params"] == {"identifier": "dispatch", "view": "asm", "offset": 1,
+                                   "limit": 1, "address_window": "0x401000:0x402000"}
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert last.startswith("// showing 1 block(s) from offset 1 of 4 in window "
+                           "0x401000:0x402000 (function has 9)")
+    assert "--offset 2" in last
+
+    assert bn.cli.main(["function", "cfg", "dispatch", "--estimate-output"]) == 0
+    [rerun] = [line for line in capsys.readouterr().out.splitlines()
+               if line.startswith("rerun: ")]
+    assert "--limit" in rerun and "--address-window" in rerun
+
+
+@pytest.mark.parametrize("bounds", [
+    ["--offset", "0"], ["--offset", "1"], ["--limit", "1"],
+    ["--address-window", "0x401000:0x401008"],
+])
+def test_function_cfg_refuses_unsliced_old_bridge_response(fake_transport, capsys, tmp_path, bounds):
+    fake_transport({"cfg": _CFG_RESULT})
+    output = tmp_path / "page.json"
+    rc = bn.cli.main(["function", "cfg", "process_packet", "--target", "active",
+                      "--format", "json", "--out", str(output), *bounds])
+    captured = capsys.readouterr()
+    assert rc == 2 and "restart the bridge" in captured.err + captured.out
+    assert not output.exists() and "TrueBranch" not in captured.out
+
+
 def test_function_cfg_builds_request_and_renders_blocks(fake_transport, capsys):
     calls = fake_transport({
         "list_targets": {"ok": True, "result": [{"target_id": "1:1:1", "selector": "demo_app.bndb"}]},

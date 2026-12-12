@@ -914,6 +914,17 @@ def test_render_data_symbols_empty_page_past_the_end_discloses_the_total():
     assert "past the end" in out
 
 
+def test_data_symbols_footer_states_the_rows_shown_and_the_next_offset():
+    # the second page of three printed "showing 6 of 21" -- the next
+    # offset where the row count belongs. The footer is the shared one.
+    from bn.formatters import _render_data_symbols_text
+    page = {"kind": "data_symbols", "items": [{"a": "0x404010", "n": f"g_slot{i}"}
+                                              for i in range(3)],
+            "total": 21, "offset": 3, "limit": 3, "returned": 3, "has_more": True}
+    assert _render_data_symbols_text(page).splitlines()[-1] == (
+        "// showing 3 of 21 (15 more); rerun with --offset 6 or a larger --limit")
+
+
 def test_render_data_symbols_genuinely_empty_view_stays_bare_none():
     # Must-not-fire twin: a view with NO data symbols is not an over-shot page,
     # so it must not grow a spurious "past the end" note.
@@ -3730,6 +3741,11 @@ def test_no_renderer_states_a_count_it_could_not_read_as_a_real_number():
     merged = collections.defaultdict(dict)
     for label, _render, key, _kind, ctx in _runtime_population():
         merged[label.split("(")[0]].update(copy.deepcopy(ctx))
+    # Exercise both counts in the data-symbol page footer. An empty list
+    # takes the past-the-end branch, which need not state either count.
+    merged["_render_data_symbols_text"] = {
+        "items": [{"a": "0x404010", "n": "g_state"}], "returned": 1, "has_more": True,
+    }
     renderers = {}
     for label, render in _probe_renderers():
         renderers.setdefault(label.split("(")[0], render)

@@ -1121,37 +1121,55 @@ def _exports(ctx, selector: str | None, *, offset: int = 0, limit: int | None = 
         if b is not None:
             export_bindings.add(b)
     items = []
+    # A definition may appear in several tables or namespaces. Preserve
+    # distinct aliases (including overloads with the same display name).
+    seen: set[tuple[int, str, str]] = set()
+    duplicates = 0
     for attr_name, kind in (("FunctionSymbol", "function"), ("DataSymbol", "data")):
         sym_type = getattr(bn.SymbolType, attr_name, None)
         if sym_type is None:
             continue
-        for sym in list(bv.get_symbols_of_type(sym_type)):
+        for sym in bv.get_symbols_of_type(sym_type):
             binding = getattr(sym, "binding", None)
             # Keep only global/weak definitions; LocalBinding/NoBinding are
             # internal. When binding info is unavailable (test fakes), keep the
             # symbol so callers still get the definition list.
             if export_bindings and binding is not None and binding not in export_bindings:
                 continue
+            name = str(getattr(sym, "name", ""))
+            raw_name = str(getattr(sym, "raw_name", None) or name)
+            address = int(sym.address)
+            identity = (address, raw_name, kind)
+            if identity in seen:
+                duplicates += 1
+                continue
+            seen.add(identity)
+            if count_only:
+                continue
             short = getattr(sym, "short_name", None)
             items.append(
                 {
-                    "name": str(getattr(sym, "name", "")),
-                    "display_name": str(short or getattr(sym, "name", "")),
-                    "raw_name": str(getattr(sym, "raw_name", getattr(sym, "name", ""))),
-                    "address": hex(int(sym.address)),
+                    "name": name,
+                    "display_name": str(short or name),
+                    "raw_name": raw_name,
+                    "address": hex(address),
                     "kind": kind,
                     "binding": str(getattr(binding, "name", binding)) if binding is not None else None,
                     "ordinal": (int(getattr(sym, "ordinal", 0)) or None),
                 }
             )
     if count_only:
-        return {"kind": "exports", "count": len(items), "total": len(items)}
+        return {"kind": "exports", "count": len(seen), "total": len(seen),
+                "duplicates_collapsed": duplicates}
     items.sort(key=lambda item: (
         0 if item["kind"] == "function" else 1,
         item["name"],
         int(item["address"], 16),
+        item["raw_name"],
     ))
-    return _paged_list_result(items, offset=offset, limit=limit, kind="exports")
+    result = _paged_list_result(items, offset=offset, limit=limit, kind="exports")
+    result["duplicates_collapsed"] = duplicates
+    return result
 
 
 def _imports_build_summary(
