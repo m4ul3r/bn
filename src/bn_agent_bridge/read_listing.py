@@ -1092,8 +1092,8 @@ def _annotation_summary(ctx, bv) -> dict[str, Any]:
                 break
             comment_locations.append(_comment_sample(address, str(text), fn))
         try:
-            text = str(getattr(fn, "comment", "") or "").strip()
-            if text:
+            text = str(getattr(fn, "comment", "") or "")
+            if text and not text.isspace():
                 function_comments += 1
                 if len(function_comment_locations) < _ANNOTATION_SAMPLE_LIMIT:
                     function_comment_locations.append(
