@@ -2698,6 +2698,10 @@ def _fanout_call(
                 "malformed bridge reply to list_targets (no target list); the "
                 "bridge may be stale -- restart it or pass an explicit --target"
             )
+        if not titems and (pending := tresp.get("pending_loads")):
+            from .target_hint import pending_load_hint
+
+            raise BridgeError("no targets open" + pending_load_hint(pending))
         return [t.get("target_id") or t.get("selector")
                 for t in titems if isinstance(t, dict)]
 
@@ -3359,6 +3363,13 @@ def _target_hint_message(
     *fanout* respells an `--all-instances`/`--all-targets` row as the single
     call that row stands for: routed to that row's *instance* (when it has
     one), without the fan-out flags (#1033 item 1)."""
+    if message.endswith("No running Binary Ninja bridge instances found"):
+        if tuple(getattr(args, "_command_path", ()))[:1] == ("project",):
+            return message + ". Open the project with `bn project open /path/to/project.bnpr`."
+        return (
+            message + ". Open a binary in Binary Ninja or start a headless session "
+            "with `bn session start /path/to/binary`."
+        )
     if tuple(getattr(args, "_command_path", ())) == ("target", "close"):
         return message
     argv = getattr(args, "_target_hint_argv", None)

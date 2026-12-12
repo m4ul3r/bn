@@ -59,6 +59,25 @@ def test_py_exec_no_target_sends_the_untargeted_op_without_a_target_1035(
     assert len(calls) == before
 
 
+def test_py_exec_no_target_can_start_an_unnamed_but_not_a_missing_named_bridge(
+        tmp_session, monkeypatch, capsys):
+    import bn.transport as transport
+
+    monkeypatch.setattr(transport, "_auto_spawn_locked", lambda *a, **kw: _fake_bridge_instance())
+    monkeypatch.setattr(transport, "spawn_instance", lambda *a, **kw: pytest.fail("named spawn"))
+
+    def execute(instance, op, **kwargs):
+        assert op == "py_exec_untargeted" and kwargs["target"] is None
+        return {"ok": True, "result": {"stdout": "", "result": True}}
+
+    monkeypatch.setattr(transport, "_send_request_to_instance", execute)
+    argv = ["py", "exec", "--no-target", "result = bv is None", "--format", "json"]
+    assert bn.cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["result"] is True
+    assert bn.cli.main(["-i", "missing", *argv]) == 2
+    assert "missing" in json.loads(capsys.readouterr().out)["error"]
+
+
 def test_py_exec_dash_reads_stdin(monkeypatch, fake_transport):
     # #312: standardize the stdin idiom with `batch apply -`: a positional "-"
     # reads the script from stdin (alongside the explicit --stdin flag).

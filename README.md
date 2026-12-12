@@ -109,6 +109,12 @@ bn session stop <instance>
 
 `bn session start` spawns a `bn-agent` process, registers it under `~/.cache/bn/instances/<id>.{json,sock}`, and associates the canonical project root in that private registry. No routing files are written to the checkout. Use `bn session list` to see what's running and `bn session stop <id>` to shut one down. You can also start a bridge directly with `python -m bn_agent_bridge /path/to/binary.bndb` if you want to manage the process yourself.
 
+Without a running bridge, `bn target list` and other commands that need one return an error instead of starting an empty process. `bn load`, `bn project open`, `bn project init` and `bn py exec --no-target` can start a bridge when needed. `bn project load` requires an already open project.
+
+`bn session start --detach` queues loads. `bn target list` shows pending jobs separately from open views (`pending_loads` alongside `items` in JSON). Use the printed `bn -i <id> session status <job> --wait` to wait for a job before selecting its target.
+
+`bn instance gc` cleans up dead instances' leftover files. Use `-i <id>` to limit it to that headless instance. `BN_INSTANCE` and `bn instance use` also scope cleanup; without a selector it sweeps the whole instance cache.
+
 You can run several sessions in parallel. When exactly one live session is associated with the current project, bare commands select it. With multiple sessions for one project, selection fails closed: pass **`-i/--instance <id>`** per call (prefer the short form) or pin one for a single shell with:
 
 ```bash
@@ -134,6 +140,8 @@ When a request times out, the error reports whether a cancel request was sent. C
 `bn load` and `bn close` are available for dynamic binary management (useful in headless, but also work with the GUI bridge). All commands work identically in GUI and headless mode.
 
 If exactly one BinaryView is open, target-specific commands can omit `--target` entirely. If multiple targets are open, pass `--target <selector>` from `bn target list`, or pin one with `bn target use <selector>` (and `bn target clear` to undo).
+
+`unsaved` tracks edits recorded by the bridge. `engine_modified` reports Binary Ninja's own modified flag; it can be true immediately after restoring a database, even when `unsaved` is false.
 
 ## Quick Load
 

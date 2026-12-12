@@ -1785,6 +1785,18 @@ def test_detached_load_job_exposes_pollable_progress(monkeypatch, tmp_path):
     assert running["state"] == "running"
     assert running["result"] is None
 
+    listing = instance.dispatch({"op": "list_targets"})
+    assert listing["result"] == []
+    assert listing["pending_loads"] == [{**queued, "state": "running"}]
+    for request in (
+        {"op": "target_info", "target": "sample.bndb"},
+        {"op": "save_database"},
+        {"op": "close_binary", "params": {"all": True}},
+    ):
+        refusal = instance.dispatch(request)
+        assert not refusal["ok"]
+        assert f"{queued['status_command']} --wait" in refusal["error"]
+
     release.set()
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -1796,6 +1808,25 @@ def test_detached_load_job_exposes_pollable_progress(monkeypatch, tmp_path):
     assert completed["state"] == "complete"
     assert completed["result"]["targets"] == [{"selector": "sample.bndb"}]
     assert "session status" in queued["status_command"]
+    assert "pending_loads" not in instance.dispatch({"op": "list_targets"})
+    assert listing["pending_loads"][0]["state"] == "running"
+
+
+def test_target_listing_keeps_open_views_separate_from_pending_jobs(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge(instance_id="-worker")
+    rows = [{"selector": "ready", "target_id": "9:1:2"}]
+    monkeypatch.setattr(instance.targets, "refresh", lambda **kwargs: rows)
+    instance._load_jobs.update({
+        "next": {"state": "queued", "path": "/sample/pending"},
+        "old": {"state": "failed", "error": "failed"},
+    })
+    listing = instance.dispatch({"op": "list_targets", "params": {"strict": True}})
+    assert listing["result"] == rows
+    assert listing["pending_loads"] == [{
+        "state": "queued", "job_id": "next", "path": "/sample/pending",
+        "status_command": "bn --instance=-worker session status next",
+    }]
 
 
 def test_job_specific_load_status_exposes_top_level_machine_fields(monkeypatch, tmp_path):

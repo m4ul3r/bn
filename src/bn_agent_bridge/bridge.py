@@ -211,6 +211,10 @@ def _check_peer_credentials(connection) -> str | None:
     return None
 
 
+class _TargetUnavailable(RuntimeError):
+    """The requested view isn't open; a detached load may still be pending."""
+
+
 def _format_unknown_target_error(selector: Any, targets: list[dict[str, Any]]) -> str:
     lines = [f"Unknown target selector: {selector}"]
     if is_bare_view_id(selector):
@@ -1715,7 +1719,7 @@ class TargetManager:
         """
         targets = self.refresh()
         if not targets:
-            raise RuntimeError("No BinaryView targets are open")
+            raise _TargetUnavailable("No BinaryView targets are open")
 
         if selector in (None, "", "active"):
             active = self._default_view(targets)
@@ -1727,7 +1731,7 @@ class TargetManager:
             matches = self._matching_records(self._records, selector)
 
         if not matches:
-            raise RuntimeError(_format_unknown_target_error(selector, targets))
+            raise _TargetUnavailable(_format_unknown_target_error(selector, targets))
         if len(matches) > 1:
             selectors_by_view = {t["view_id"]: t["selector"] for t in targets}
             candidates = ", ".join(
@@ -1798,7 +1802,7 @@ class TargetManager:
             return None
         targets = self.refresh(strict=True)
         if not targets:
-            raise RuntimeError("No BinaryView targets are open")
+            raise _TargetUnavailable("No BinaryView targets are open")
         if len(targets) == 1:
             return PinnedTarget(targets[0]["target_id"])
         raise RuntimeError(
@@ -2733,7 +2737,13 @@ class BinaryNinjaBridge:
                         # land on a view that replaced the one this gate allowed.
                         target = pinned
                 result = self._dispatch_on_main(op, params, target)
-            return _json_response(ok=True, result=result)
+                response = _json_response(ok=True, result=result)
+                # Sample before releasing the target read lock: a worker
+                # publishing its new view must not slip between snapshots.
+                # Keep the bare list intact for old clients and safety counts.
+                if op == "list_targets" and (pending := self._pending_loads()):
+                    response["pending_loads"] = pending
+            return response
         except Exception as exc:
             # When the failure carries an unclearable has_user_type residue, the
             # caller-visible payload must DISCLOSE it (success:false /
@@ -2743,9 +2753,14 @@ class BinaryNinjaBridge:
             status = getattr(exc, "status", None) if isinstance(exc, OperationFailure) else None
             requested = getattr(exc, "requested", None) if isinstance(exc, OperationFailure) else None
             observed = getattr(exc, "observed", None) if isinstance(exc, OperationFailure) else None
+            error = _serialize_error(exc)
+            if isinstance(exc, _TargetUnavailable):
+                from .target_hint import pending_load_hint
+
+                error += pending_load_hint(self._pending_loads())
             return _json_response(
                 ok=False,
-                error=_serialize_error(exc),
+                error=error,
                 result=_residue_error_disclosure(exc),
                 status=status,
                 requested=requested,
@@ -3084,6 +3099,20 @@ class BinaryNinjaBridge:
             "path": str(resolved),
             "status_command": self._load_status_command(job_id),
         }
+
+    def _pending_loads(self) -> list[dict[str, Any]]:
+        """Only live job summaries, never a completed job's target snapshots."""
+        with self._load_jobs_lock:
+            return [
+                {
+                    "job_id": job_id,
+                    "state": job["state"],
+                    "path": job["path"],
+                    "status_command": self._load_status_command(job_id),
+                }
+                for job_id, job in self._load_jobs.items()
+                if job["state"] not in _TERMINAL_LOAD_STATES
+            ]
 
     def _load_status(self, job_id: str | None = None) -> dict[str, Any]:
         """Poll detached load jobs.
@@ -3825,7 +3854,7 @@ class BinaryNinjaBridge:
         # carried from #691).
         views = list(_collect_open_views(strict=True))
         if not views:
-            raise RuntimeError("No binaries are currently loaded")
+            raise _TargetUnavailable("No binaries are currently loaded")
 
         if all_:
             to_close = views
@@ -3934,7 +3963,7 @@ class BinaryNinjaBridge:
         one tab it could see. Refuse loudly instead of trusting that count."""
         targets = self.targets.refresh(strict=True)
         if not targets:
-            raise RuntimeError("No BinaryView targets are open")
+            raise _TargetUnavailable("No BinaryView targets are open")
         if len(targets) > 1:
             raise RuntimeError(
                 format_multi_target_hint(

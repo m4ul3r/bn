@@ -104,6 +104,78 @@ def test_target_flag_root_does_not_clobber_subparser_value():
     assert args.target == "second"
 
 
+@pytest.mark.parametrize("argv", [
+    ["target", "list"], ["target", "info"], ["-t", "app", "target", "info"],
+    ["refresh"], ["project", "info"], ["project", "load", "app"], ["close", "--all"],
+    ["py", "exec", "result = bv is None"],
+])
+def test_commands_needing_an_existing_bridge_never_spawn_one(argv, tmp_session, monkeypatch, capsys):
+    import bn.transport as transport
+
+    monkeypatch.setattr(transport, "_auto_spawn_locked", lambda *a, **kw: pytest.fail("empty bridge"))
+    assert bn.cli.main(argv) == 2
+    err = capsys.readouterr().err
+    remedy = "bn project open" if argv[0] == "project" else "bn session start"
+    assert "No running Binary Ninja bridge" in err and remedy in err
+
+
+def test_session_status_still_requires_a_named_instance(tmp_session, capsys):
+    assert bn.cli.main(["session", "status"]) == 2
+    assert "requires -i/--instance" in capsys.readouterr().err
+
+
+def test_load_still_starts_an_unnamed_bridge(tmp_session, monkeypatch, capsys):
+    import bn.transport as transport
+
+    binary = tmp_session / "app"
+    binary.write_bytes(b"sample")
+    instance = _fake_bridge_instance()
+    monkeypatch.setattr(transport, "_auto_spawn_locked", lambda *a, **kw: instance)
+    monkeypatch.setattr(transport, "_send_request_to_instance", lambda inst, op, **kw: {
+        "ok": True, "result": {"loaded": True, "path": kw["params"]["path"]},
+    })
+    assert bn.cli.main(["load", str(binary)]) == 0
+    assert str(binary) in capsys.readouterr().out
+
+
+def test_pending_load_is_visible_without_becoming_a_target(fake_transport, capsys):
+    pending = [{
+        "job_id": "j1", "state": "running", "path": "/sample/a\nb",
+        "status_command": "bn -i worker session status j1",
+    }]
+    fake_transport({"list_targets": {
+        "ok": True, "result": [], "instance": "worker", "pending_loads": pending,
+    }})
+    assert bn.cli.main(["target", "list", "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["items"] == [] and result["pending_loads"] == pending
+    assert bn.cli.main(["target", "list"]) == 0
+    text = capsys.readouterr().out
+    assert "Detached load running" in text and r"/sample/a\x0ab" in text
+    wait = "bn -i worker session status j1 --wait"
+    assert wait in text
+    for argv in (["target", "info"], ["close", "pending"], ["target", "use", "pending"]):
+        assert bn.cli.main(argv) == 2
+        assert wait in capsys.readouterr().err
+    assert bn.cli.main(["imports", "--all-targets", "--format", "json"]) == 2
+    assert wait in json.loads(capsys.readouterr().out)["instances"][0]["error"]
+
+
+@pytest.mark.parametrize("pending", [{}, 0, False, "", "unreadable", [None, {
+    "state": "queued", "path": "/sample/app", "job_id": "j2",
+    "status_command": "bn -i worker session status j2",
+}]])
+def test_target_list_discloses_unreadable_pending_loads(fake_transport, capsys, pending):
+    fake_transport({"list_targets": {"ok": True, "result": [], "pending_loads": pending}})
+    assert bn.cli.main(["target", "list"]) == 0
+    text = capsys.readouterr().out
+    assert "malformed pending_loads field" in text
+    if isinstance(pending, list):
+        assert "bn -i worker session status j2 --wait" in text
+    assert bn.cli.main(["target", "list", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["pending_loads"] == pending
+
+
 def test_target_list_text_format_renders_summary(fake_transport, capsys):
     fake_transport({
         "list_targets": {

@@ -601,7 +601,7 @@ def test_send_request_budget_covers_spawn_lock_contention(tmp_path, monkeypatch)
     started = time.monotonic()
     with _spawn_lock():
         with pytest.raises(BridgeError, match="Timed out"):
-            send_request("ping", timeout=0.01)
+            send_request("load_binary", timeout=0.01, spawn_missing_named=True)
 
     assert time.monotonic() - started < 0.1
 
@@ -1125,7 +1125,7 @@ def test_resolve_timeout_environment_is_validated_and_overrides_explicit(monkeyp
 def test_invalid_timeout_is_rejected_before_choosing_an_instance(monkeypatch, tmp_path):
     # #265 review: an invalid BN_REQUEST_TIMEOUT must be rejected BEFORE
     # send_request() calls choose_instance() -- which auto-spawns a headless
-    # bridge. Otherwise `BN_REQUEST_TIMEOUT=abc bn target list` errors out but
+    # bridge for a load. Otherwise `BN_REQUEST_TIMEOUT=abc bn load app` errors out but
     # leaves a stray random instance behind in a fresh cache.
     monkeypatch.setenv("BN_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("BN_REQUEST_TIMEOUT", "abc")
@@ -1136,7 +1136,7 @@ def test_invalid_timeout_is_rejected_before_choosing_an_instance(monkeypatch, tm
     monkeypatch.setattr("bn.transport.choose_instance", _must_not_spawn)
 
     with pytest.raises(BridgeError, match="BN_REQUEST_TIMEOUT"):
-        send_request("list_targets")
+        send_request("load_binary", spawn_missing_named=True)
     # Fresh cache stays empty: nothing was spawned.
     assert list_instances() == []
 

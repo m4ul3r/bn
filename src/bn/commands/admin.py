@@ -2542,12 +2542,12 @@ def _instance_clear(args: argparse.Namespace) -> int:
 
 
 @command("instance", "gc",
-         help="Reap dead instances' leftover logs/sockets from ~/.cache/bn", fmt="text")
+         help="Reap dead instances' cache files (use -i ID to limit cleanup to one instance)", fmt="text")
 def _instance_gc(args: argparse.Namespace) -> int:
     # CLI-side maintenance: purge cache litter left by crashed/long-gone bridges
     # (the lazy liveness sweep keeps .log breadcrumbs forever) without touching
     # any live instance or the shared spawn lock (#80).
-    result: Any = cli.gc_instances()
+    result: Any = cli.gc_instances(getattr(args, "instance", None))
     cli._emit_result(args, result, text_renderer=_render_instance_gc_text, stem="instance-gc")
     return 0
 
@@ -2585,6 +2585,8 @@ def _target_list(args: argparse.Namespace) -> int:
     # #996: name the bridge that answered -- a lone instance is used from any cwd.
     if isinstance(response, dict) and isinstance(response.get("instance"), str):
         envelope["instance"] = response["instance"]
+    if "pending_loads" in response:
+        envelope["pending_loads"] = response["pending_loads"]
     cli._emit_result(args, envelope, text_renderer=_render_target_list_text, stem="targets",
                      instance=cli._answering_instance(response, getattr(args, "instance", None)))
     return 0
@@ -2626,12 +2628,15 @@ def _target_use(args: argparse.Namespace) -> int:
         isinstance(item, dict) and _target_matches(item, args.selector) for item in targets
     )
     if not matched:
+        from ..target_hint import pending_load_hint
+
         open_sel = ", ".join(
             str(item.get("selector")) for item in targets if isinstance(item, dict)
         ) or "<none open>"
         raise BridgeError(
             f"Unknown target selector: {args.selector}. Open targets: {open_sel}. "
             f"Run `bn target list` to see them. The pin was left unchanged."
+            + pending_load_hint(response.get("pending_loads"))
         )
     cli.session_state.update(target=args.selector)
     result: Any = {"target": args.selector, "set": True}

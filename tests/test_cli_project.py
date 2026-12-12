@@ -889,6 +889,48 @@ def test_project_init_outside_a_rootfs_is_exit_2(monkeypatch, tmp_path, capsys, 
     assert calls == []
 
 
+@pytest.mark.parametrize("verb", ["open", "init"])
+def test_fresh_project_starts_a_bridge_and_load_reuses_it(verb, tmp_path, monkeypatch, capsys):
+    import bn.commands.project
+    import bn.transport as transport
+
+    root = _rootfs(tmp_path)
+    _patch_layout(monkeypatch, root)
+    _patch_projects_dir(monkeypatch, tmp_path)
+    path = root + ".bnpr"
+    if verb == "open":
+        os.mkdir(path)
+    instances = []
+
+    def spawn(*args, **kwargs):
+        assert not instances
+        instances.append(_instance("owner", 11, project={"path": path}))
+        return instances[0]
+
+    def request(instance, op, **kwargs):
+        assert instance is instances[0]
+        if op == "associate_project_roots":
+            return {"ok": True, "result": {"associated": [os.getcwd()]}}
+        if op == "project_load":
+            return {"ok": True, "result": {
+                "loaded": True, "path": "/p/app", "project_path": "/app",
+                "targets": [{"selector": "app"}],
+            }}
+        assert op == ("project_open" if verb == "open" else "project_create")
+        return {"ok": True, "result": _project_info(path, created=verb == "init")}
+
+    monkeypatch.setattr(transport, "_auto_spawn_locked", spawn)
+    monkeypatch.setattr(transport, "_send_request_to_instance", request)
+    monkeypatch.setattr(transport, "list_instances", lambda **kwargs: instances)
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: instances)
+    args = [path] if verb == "open" else [root, "--no-libs"]
+    assert bn.cli.main(["project", verb, *args]) == 0
+    assert bn.cli.session_state.read()["instance_id"] == "owner"
+    capsys.readouterr()
+    assert bn.cli.main(["project", "load", "app", "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["project_path"] == "/app"
+
+
 def test_project_init_creates_syncs_and_pins(fake_transport, monkeypatch, tmp_path, capsys):
     import bn.commands.project
     root = _rootfs(tmp_path)

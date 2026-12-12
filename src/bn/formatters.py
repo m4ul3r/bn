@@ -9,7 +9,7 @@ import shlex
 import unicodedata
 from typing import Any, Callable, Iterator, Sequence
 
-from .target_hint import instance_option, open_target_lines, target_option, target_row
+from .target_hint import instance_option, open_target_lines, pending_load_hint, target_option, target_row
 from .transport import BridgeError
 from . import session_state
 
@@ -2142,7 +2142,11 @@ def _render_session_start_text(value: Any) -> str:
     loaded = _field_list(value, "loaded")
     if loaded:
         lines.append("")
-        lines.append("loaded:")
+        if value.get("detached"):
+            failed = any(isinstance(item, dict) and item.get("error") for item in loaded)
+            lines.append("detached loads:" if failed else "queued:")
+        else:
+            lines.append("loaded:")
         for item in loaded:
             if isinstance(item, dict):
                 error = item.get("error")
@@ -2159,7 +2163,7 @@ def _render_session_start_text(value: Any) -> str:
                     lines.append(f"- {where} [error: {error}]")
                 elif value.get("detached"):
                     lines.append(
-                        f"- {item.get('path', '<unknown>')} "
+                        f"- {_escape_control_chars(item.get('path', '<unknown>'))} "
                         f"[job {item.get('job_id', '?')} "
                         f"{item.get('state', 'queued')}]"
                     )
@@ -2629,6 +2633,8 @@ def _render_target_list_text(value: Any) -> str:
     # #996: the answering instance, once, above the rows it owns -- an empty
     # listing included, since "which bridge has nothing open" is the question.
     instance = _text_value(value, "instance") if isinstance(value, dict) else None
+    if _field_present(value, "pending_loads"):
+        body += pending_load_hint(_row_list(value, "pending_loads"))
     return f"instance: {instance}\n{body}" if instance else body
 
 
@@ -2838,6 +2844,7 @@ def _render_instance_gc_text(value: Any) -> str:
     last = _stated_count(value, "last_used_removed")
     regs = _stated_count(value, "registries_purged")
     live = value.get("live_instances", 0)
+    prefix = f"gc ({value['instance_id']})" if value.get("instance_id") else "gc"
     # The same rule twice on purpose: `_stated_count` for what is PRINTED, the
     # int for the "anything at all?" test. A refused counter must not be summed
     # into a confident "nothing to reap" either -- that is the same claim as a
@@ -2850,9 +2857,9 @@ def _render_instance_gc_text(value: Any) -> str:
     if reaped == 0 and not any(_field_skewed(key) for key in
                                ("logs_removed", "sockets_removed",
                                 "last_used_removed", "registries_purged")):
-        return f"gc: nothing to reap ({live} live instance{'' if live == 1 else 's'})"
+        return f"{prefix}: nothing to reap ({live} live instance{'' if live == 1 else 's'})"
     return (
-        f"gc: reaped {logs} log{'' if logs == '1' else 's'}, "
+        f"{prefix}: reaped {logs} log{'' if logs == '1' else 's'}, "
         f"{socks} orphan socket{'' if socks == '1' else 's'}, "
         f"{last} last-used sidecar{'' if last == '1' else 's'}, "
         f"{regs} dead registr{'y' if regs == '1' else 'ies'} "

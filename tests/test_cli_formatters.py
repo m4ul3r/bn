@@ -4505,7 +4505,13 @@ def test_detached_start_prints_the_wait_command():
         "loaded": [{"path": "/w/big", "job_id": "j9", "state": "queued",
                     "status_command": "bn -i w1 session status j9"}],
     })
+    assert "\nqueued:\n" in out and "\nloaded:\n" not in out
     assert "  wait: bn -i w1 session status j9 --wait" in out, out
+
+    refused = _render_session_start_text({
+        "detached": True, "loaded": [{"path": "/w/missing", "error": "not found"}],
+    })
+    assert "not found" in refused and "queued:" not in refused and "loaded:" not in refused
 
 
 def test_save_text_says_an_export_is_complete_but_not_the_targets_database():

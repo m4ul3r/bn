@@ -9,7 +9,7 @@ from .. import cli
 from ..cli import _call, _pick, arg, command
 from ..transport import BridgeError, REFRESH_REQUEST_TIMEOUT, _format_instance_choices
 from ..target_hint import (
-    LISTED_SELECTOR_LEAD, format_multi_target_hint, positional_selector,
+    LISTED_SELECTOR_LEAD, format_multi_target_hint, pending_load_hint, positional_selector,
     respell_for_positional, target_option,
 )
 from ..formatters import (
@@ -138,6 +138,7 @@ def _close_target_by_name(args: argparse.Namespace, name: str) -> str:
     if not rows:
         raise BridgeError(
             f"No targets are open, and no file {name!r} exists in this directory."
+            + pending_load_hint(response.get("pending_loads"))
         )
     headline = (
         f"{len(matches)} open targets are named {name!r}; close one by selector."
@@ -146,7 +147,10 @@ def _close_target_by_name(args: argparse.Namespace, name: str) -> str:
         "directory. A bare name closes the open target with exactly that file "
         "name; to close by any selector use `bn close -t <selector>`."
     )
-    raise BridgeError(format_multi_target_hint(headline, matches or rows))
+    raise BridgeError(
+        format_multi_target_hint(headline, matches or rows)
+        + pending_load_hint(response.get("pending_loads"))
+    )
 
 
 @command("close", help="Close an open target (bn-loaded or a GUI tab)", target=True,

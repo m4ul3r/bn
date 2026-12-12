@@ -41,7 +41,7 @@ from .paths import (
 )
 from .proc_identity import PinUnavailable, identity_verdict, pin_process
 from .socket_evidence import path_has_bound_socket
-from .target_hint import instance_id_option, instance_option, positional_selector
+from .target_hint import instance_id_option, instance_option, pending_load_hint, positional_selector
 
 
 class BridgeError(RuntimeError):
@@ -787,6 +787,7 @@ def _load_instance(
     *,
     socket_timeout: float = 0.2,
     include_unreachable: bool = False,
+    sweep_socket: bool = True,
 ) -> BridgeInstance | None:
     try:
         # The exact bytes THIS decision is taken on: every destructive arm
@@ -932,7 +933,7 @@ def _load_instance(
             if _socket_probe(socket_path, timeout=socket_timeout).nothing_accepting:
                 _purge_stale_registry(
                     path,
-                    socket_path,
+                    socket_path if sweep_socket else None,
                     expected_record=record_document,
                     socket_timeout=socket_timeout,
                 )
@@ -1050,7 +1051,7 @@ def _path_is_absent(path: Path) -> bool:
     return False
 
 
-def gc_instances() -> dict[str, Any]:
+def gc_instances(instance_id: str | None = None) -> dict[str, Any]:
     """Reap dead instances' leftovers from ``instances_dir()``.
 
     ``list_instances()`` purges a dead registry + its orphaned socket lazily,
@@ -1061,6 +1062,8 @@ def gc_instances() -> dict[str, Any]:
     beside them and any registry-less orphan sockets -- for every instance
     that no longer has a live registry, leaving live instances and the shared
     spawn lock untouched.
+    A named sweep must scope discovery itself: loading a registry can purge
+    it, and a stale record can name a socket belonging to a different id.
 
     What it deliberately does NOT do is remove a registry discovery chose to
     keep. Every destructive arm in this module demands positive evidence that
@@ -1081,6 +1084,10 @@ def gc_instances() -> dict[str, Any]:
     removed paths, the purged registries included -- reporting those as a
     count alone hid a destructive action behind a number).
     """
+    if instance_id is not None:
+        validate_instance_id(instance_id)
+        if instance_id == "default":
+            raise BridgeError("instance gc only cleans named headless instances, not the GUI bridge")
     inst_dir = instances_dir()
     summary: dict[str, Any] = {
         "live_instances": 0,
@@ -1090,6 +1097,15 @@ def gc_instances() -> dict[str, Any]:
         "last_used_removed": 0,
         "removed": [],
     }
+    if instance_id is not None:
+        summary["instance_id"] = instance_id
+
+    def registries() -> set[Path]:
+        return {
+            path for path in inst_dir.glob("*.json")
+            if instance_id is None or _registry_own_id(path) == instance_id
+        }
+
     # Serialize against spawns. A spawn creates ``<id>.log`` + ``<id>.sock``
     # BEFORE it writes ``<id>.json`` (the registry), so without the spawn lock gc
     # could see an in-flight spawn's live socket/log as a registry-less orphan
@@ -1098,11 +1114,17 @@ def gc_instances() -> dict[str, Any]:
     # glob/iterdir snapshot unable to straddle a registration. ``_spawn_lock()``
     # also mkdir's ``instances_dir()``, so it always exists inside this block.
     with _spawn_lock():
-        registries_before = set(inst_dir.glob("*.json"))
-        # Triggers the lazy liveness sweep: dead registries + their sockets are
-        # unlinked as a side effect, leaving only live registries behind.
-        summary["live_instances"] = len(list_instances())
-        registries_after = set(inst_dir.glob("*.json"))
+        registries_before = registries()
+        if instance_id is None:
+            summary["live_instances"] = len(list_instances())
+        else:
+            # Leave socket cleanup to the filename-scoped orphan sweep below,
+            # never the socket_path recorded in a stale registry.
+            summary["live_instances"] = sum(
+                _load_instance(path, sweep_socket=False) is not None
+                for path in registries_before
+            )
+        registries_after = registries()
         # ``removed`` is documented as the list of removed paths and is the only
         # per-path account this call gives, so the registries the liveness sweep
         # took are named here, not merely counted (#618).
@@ -1128,7 +1150,10 @@ def gc_instances() -> dict[str, Any]:
             # only reaper (#733 F6).
             suffix = next((s for s in (".log", ".sock", ".last_used")
                            if entry.name.endswith(s)), None)
-            if suffix is None or entry.name.removesuffix(suffix) in live_ids:
+            if suffix is None:
+                continue
+            owner = entry.name.removesuffix(suffix)
+            if owner in live_ids or (instance_id is not None and owner != instance_id):
                 continue
             # A registry-less ``.sock`` is also what an in-flight registration
             # looks like from here: a bridge binds before it writes its registry
@@ -1929,7 +1954,9 @@ def implicit_target_selector(response: Any) -> str:
             "bridge may be stale -- restart it or pass an explicit --target"
         )
     if not targets:
-        raise BridgeError("No BinaryView targets are open")
+        raise BridgeError(
+            "No BinaryView targets are open" + pending_load_hint(response.get("pending_loads"))
+        )
     if len(targets) > 1:
         raise MultiTargetError(
             "\n".join([
@@ -2442,6 +2469,10 @@ def send_request(
     deadline = time.monotonic() + timeout if timeout is not None else None
     instance = choose_instance(
         instance_id,
+        # Load and project open/init opt into creating a bridge. Untargeted
+        # Python also works on an empty bridge, but must not create a missing
+        # named instance: a typo could run the script in the wrong process.
+        auto_start=spawn_missing_named or op == "py_exec_untargeted",
         spawn_missing_named=spawn_missing_named,
         timeout=timeout,
     )

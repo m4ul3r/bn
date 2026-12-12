@@ -3936,13 +3936,58 @@ def test_admin_text_renderer_failure_becomes_clean_error(monkeypatch, capsys):
     assert "--format json" in err
 
 
+@pytest.mark.parametrize("source", ["flag", "env", "pin"])
+def test_instance_gc_never_sweeps_another_instances_files(tmp_session, monkeypatch, capsys, source):
+    import bn.transport as transport
+
+    directory = transport.instances_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(transport, "_process_running", lambda pid: False)
+    other_socket = directory / "second.sock"
+    other_socket.touch()
+    for name in ("first", "second"):
+        (directory / f"{name}.log").write_text("crash output")
+        (directory / f"{name}.last_used").write_text("123")
+        # Even the stale first registry points to the *other* socket.
+        (directory / f"{name}.json").write_text(json.dumps({
+            "instance_id": name, "pid": 123, "socket_path": str(other_socket),
+        }))
+    argv = ["instance", "gc", "--format", "json"]
+    if source == "flag":
+        argv[:0] = ["-i", "first"]
+    elif source == "env":
+        monkeypatch.setenv("BN_INSTANCE", "first")
+    else:
+        bn.session_state.update(instance_id="first")
+    assert bn.cli.main(argv) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["instance_id"] == "first"
+    assert set(report["removed"]) == {
+        str(directory / f"first.{ext}") for ext in ("json", "log", "last_used")
+    }
+    assert not list(directory.glob("first.*"))
+    assert {p.name for p in directory.glob("second.*")} == {
+        "second.json", "second.sock", "second.log", "second.last_used",
+    }
+
+
+def test_instance_gc_empty_selector_does_not_widen_cleanup(tmp_session, capsys):
+    directory = tmp_session / "instances"
+    directory.mkdir(exist_ok=True)
+    log = directory / "worker.log"
+    log.write_text("diagnostic")
+    assert bn.cli.main(["-i", "", "instance", "gc"]) == 2
+    assert "non-empty" in capsys.readouterr().err
+    assert log.read_text() == "diagnostic"
+
+
 def test_instance_gc_json_carries_counts(monkeypatch, capsys):
     summary = {
         "live_instances": 0, "registries_purged": 0,
         "logs_removed": 0, "sockets_removed": 0, "last_used_removed": 0,
         "removed": [],
     }
-    monkeypatch.setattr(bn.cli, "gc_instances", lambda: summary)
+    monkeypatch.setattr(bn.cli, "gc_instances", lambda instance_id: summary)
 
     rc = bn.cli.main(["instance", "gc", "--format", "json"])
 
@@ -3954,7 +3999,7 @@ def test_instance_gc_json_carries_counts(monkeypatch, capsys):
 
 def test_instance_gc_reports_summary_text(monkeypatch, capsys):
     # #80: `bn instance gc` reaps dead-instance cache litter and reports counts.
-    monkeypatch.setattr(bn.cli, "gc_instances", lambda: {
+    monkeypatch.setattr(bn.cli, "gc_instances", lambda instance_id: {
         "live_instances": 2, "registries_purged": 1,
         "logs_removed": 147, "sockets_removed": 3, "last_used_removed": 2,
         "removed": ["x"],
