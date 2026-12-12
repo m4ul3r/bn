@@ -1469,6 +1469,23 @@ def test_xrefs_requires_refresh_when_quick_loaded(monkeypatch):
     bridge._quick_loaded_views.discard(bv)
 
 
+@pytest.mark.parametrize("address", ["-16", "-0x10"])
+def test_xrefs_any_rejects_negative_address_instead_of_reporting_absence(monkeypatch, address):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeBV(functions=[_FakeFunction(0x1000, "main")])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    response = instance.dispatch({
+        "op": "xrefs_any", "target": "active", "id": "mixed",
+        "params": {"symbols": ["main", address]},
+    })
+    assert response["ok"] is False
+    assert response["status"] == "invalid_request"
+    assert "address must be non-negative" in response["error"]
+    assert address in response["error"]
+
+
 def test_xrefs_any_marks_ambiguous_symbol_present(monkeypatch):
     """In a sink sweep an AMBIGUOUS symbol (resolves to >=2 bodies) must be
     reported present (it exists), not absent -- otherwise a real sink reads as

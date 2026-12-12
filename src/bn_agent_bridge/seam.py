@@ -1178,7 +1178,7 @@ class BridgeContext:
 
         try:
             address = _parse_address(identifier)
-        except Exception:
+        except ValueError:
             address = None
 
         if address is not None:

@@ -54,6 +54,7 @@ from .transport import (  # noqa: F401
     MultiTargetError,
     _resolve_timeout,
     _send_request_to_instance,
+    choose_instance,
     find_lifecycle_instance,
     gc_instances,
     instance_not_found_message,
@@ -144,6 +145,14 @@ class _RecordExplicitOption(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
         setattr(namespace, f"_{self.dest}_explicit", True)
+
+
+class _MisplacedOutputOption(argparse.Action):
+    """Reject a leaf-only option before argparse treats its value as a command."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: Any, option_string: str | None = None) -> None:
+        parser.error(f"place {option_string} after the command and any subcommands")
 
 
 def _resolve_output_format(args: argparse.Namespace) -> str:
@@ -484,14 +493,16 @@ def _common_io_options(
     )
 
 
-def _instance_option(parser: argparse.ArgumentParser, *, is_root: bool = False) -> None:
+def _instance_option(parser: argparse.ArgumentParser, *, is_root: bool = False,
+                     listed: bool = True) -> None:
     parser.add_argument(
         "-i",
         "--instance",
         default=os.environ.get("BN_INSTANCE") if is_root else argparse.SUPPRESS,
-        help="Target a specific bridge instance by ID (env: BN_INSTANCE). Instances "
-             "are looked up in $BN_CACHE_DIR/instances when BN_CACHE_DIR is set: "
-             "BN_CACHE_DIR also scopes the instance registry and sticky session",
+        help=("Target a specific bridge instance by ID (env: BN_INSTANCE). Instances "
+              "are looked up in $BN_CACHE_DIR/instances when BN_CACHE_DIR is set: "
+              "BN_CACHE_DIR also scopes the instance registry and sticky session")
+             if listed else argparse.SUPPRESS,
     )
 
 
@@ -670,6 +681,7 @@ def command(
     see_also: tuple[str, ...] = (),
     fanout: bool = False,
     estimable: bool = False,
+    routes_instance: bool = True,
 ) -> Callable:
     """Register a CLI command declaratively.
 
@@ -697,6 +709,9 @@ def command(
     ``_emit_result`` (capabilities/doctor/session/plugin/skill/pins) all leave it
     off, so the flag can neither replace an outcome with a byte count nor be
     accepted-and-ignored.
+
+    ``routes_instance=False`` hides the existing-instance selector on a command
+    that creates a bridge. Still parse it so the handler can explain the remedy.
     """
 
     def decorator(fn: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
@@ -727,6 +742,7 @@ def command(
             # silently ignore it (or, worse, on a command whose side effect the
             # estimate then replaces with a byte count).
             "estimable": estimable,
+            "routes_instance": routes_instance,
         })
         return fn
 
@@ -762,7 +778,16 @@ def _build_from_commands(root: BnArgumentParser) -> None:
     def _get_subparsers(parent: tuple[str, ...]) -> argparse._SubParsersAction:
         if parent not in subparser_actions:
             dest = "_".join(parent) + "_command" if parent else "command"
-            subparser_actions[parent] = node_parsers[parent].add_subparsers(dest=dest)
+            parser = node_parsers[parent]
+            # Output options belong to leaves. Dual-role nodes (e.g. types)
+            # already have real options because they are also commands.
+            if "--format" not in parser._option_string_actions:
+                # This diagnostic has no value to replay. Sharing the leaf
+                # destination would turn its default into an explicit flag.
+                parser.add_argument("--format", "--out", action=_MisplacedOutputOption,
+                                    dest=argparse.SUPPRESS, metavar="VALUE",
+                                    default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+            subparser_actions[parent] = parser.add_subparsers(dest=dest)
         return subparser_actions[parent]
 
     def _ensure_intermediate(path: tuple[str, ...]) -> argparse.ArgumentParser:
@@ -778,8 +803,7 @@ def _build_from_commands(root: BnArgumentParser) -> None:
         # single-level commands and root-level -t. Both helpers use SUPPRESS
         # defaults on non-root parsers, so (a) an absent flag never lands in the
         # namespace and (b) the leaf subparser never clobbers a value set here.
-        # --format/--out are deliberately left off: their real (non-SUPPRESS)
-        # leaf defaults WOULD overwrite an intermediate-level value (#251).
+        # Ordinary --format/--out defaults would overwrite a group value (#251).
         _instance_option(parser)
         _target_option(parser, required=False)
         node_parsers[path] = parser
@@ -814,7 +838,7 @@ def _build_from_commands(root: BnArgumentParser) -> None:
         _common_io_options(cmd, default_format="json" if spec.get("mutation") else spec["fmt"],
                            estimable=(bool(spec.get("estimable"))
                                       and path not in group_paths))
-        _instance_option(cmd)
+        _instance_option(cmd, listed=spec["routes_instance"])
         # Fan-out is an EXPLICIT allow-list (`fanout=True` on genuine whole-target
         # read surveys), not inferred from fmt -- several write/side-effecting
         # commands (save/close/refresh/py exec/load) also default to text, so a
@@ -1544,7 +1568,9 @@ def blank_selector(value: Any) -> bool:
 
 def _empty_target_message(
     args: argparse.Namespace,
-    omit_hint: str = "omit --target to use the single open target",
+    omit_hint: str | None = None,
+    *,
+    alternatives: str = "",
 ) -> str:
     """The refusal for an empty selector, phrased for where it CAME FROM.
 
@@ -1562,13 +1588,32 @@ def _empty_target_message(
             f"{source}: {remedy}. An empty selector is a broken default, not "
             "a request for the default, so nothing was sent."
         )
-    return (
-        f"--target is empty: pass a selector from `bn target list`, or "
-        f"{omit_hint}"
-    )
+    lead = f"--target is empty: pass a selector from `bn target list`{alternatives}"
+    if omit_hint is not None:
+        return f"{lead}, or {omit_hint}"
+
+    # Advice only: never start a bridge or send the empty selector. Only a
+    # complete, usable sole-target listing justifies suggesting omission.
+    try:
+        timeout = min(1.0, _resolve_timeout(None) or 1.0)
+        deadline = time.monotonic() + timeout
+        instance = choose_instance(getattr(args, "instance", None),
+                                   auto_start=False, timeout=timeout)
+        response = _send_request_to_instance(
+            instance, "list_targets", params={"strict": True}, target=None,
+            timeout=timeout, deadline=deadline, resolved=True, connect_retries=1,
+            idle_probe=True,
+        )
+        implicit_target_selector(response, headline=lead)
+    except MultiTargetError as exc:
+        return str(exc)
+    except BridgeError:
+        return lead
+    return f"{lead}, or omit --target to use the single open target"
 
 
-def _implicit_target(args: argparse.Namespace, *, strict: bool = False) -> str:
+def _implicit_target(args: argparse.Namespace, *, strict: bool = False,
+                     headline: str | None = None) -> str:
     """Resolve the single open target to its pinned ``target_id``, else refuse.
 
     Returns the stable ``target_id`` from the peek row -- never the volatile
@@ -1599,7 +1644,7 @@ def _implicit_target(args: argparse.Namespace, *, strict: bool = False) -> str:
         target=None,
         instance_id=getattr(args, "instance", None),
     )
-    return implicit_target_selector(response)
+    return implicit_target_selector(response, headline=headline)
 
 
 def _resolve_target(

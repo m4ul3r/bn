@@ -205,16 +205,12 @@ def _close(args: argparse.Namespace) -> int:
     # into the implicit-resolution branch (`not target`) and tear down the
     # single open target; an empty selector on a destructive op is an error.
     if explicit_target is not None and not str(explicit_target).strip():
-        raise BridgeError(
-            "--target is empty: pass a selector from `bn target list`, a path, "
-            "or --all (omit --target entirely to close the single open target)."
-        )
+        raise BridgeError(cli._empty_target_message(args, alternatives=", a path, or --all"))
     # Same for an empty positional: `bn close ""` must not become a bare close.
     if explicit_path is not None and not str(explicit_path).strip():
         raise BridgeError(
             "path is empty: pass a real path, a --target selector from "
-            "`bn target list`, or --all (omit the path entirely to close the "
-            "single open target)."
+            "`bn target list`, or --all."
         )
     params: dict[str, Any] = {}
     if explicit_path is not None:
@@ -253,26 +249,29 @@ def _close(args: argparse.Namespace) -> int:
     if not (args.all or explicit_path is not None) and (
         explicit_target is None or explicit_target == "active"
     ):
+        target_close = getattr(args, "_close_spelling", None) == "target close"
+        headline = None
+        if explicit_target == "active":
+            spelling = "`active`" if target_close else "`-t active`"
+            headline = (f"{spelling} is not honored for close when multiple targets are open: "
+                        "it follows the GUI selection.")
         try:
             # Looked up on ``bn.cli`` at call time so tests patch one seam.
-            args.target = cli._implicit_target(args, strict=True)
+            args.target = cli._implicit_target(args, strict=True, headline=headline)
             params["pinned_target"] = True
         except cli.MultiTargetError as exc:
-            if explicit_target == "active":
-                if getattr(args, "_close_spelling", None) == "target close":
-                    raise BridgeError(
-                        f"{exc}\nnote: `active` follows the GUI selection, "
-                        "which is not honored for close: pass a concrete "
-                        f"selector from the list above (`bn {_routing(args)}close --all` closes "
-                        "every open target, including GUI tabs bn did not load)."
-                    ) from None
+            if headline is None:
+                raise
+            if target_close:
                 raise BridgeError(
-                    f"{exc}\nnote: `-t active` follows the GUI selection, "
-                    "which is not honored for close: pass a concrete "
-                    "selector, a path, or --all (closes every open target, "
+                    f"{exc}\nnote: pass a concrete selector from the list above "
+                    f"(`bn {_routing(args)}close --all` closes every open target, "
                     "including GUI tabs bn did not load)."
                 ) from None
-            raise
+            raise BridgeError(
+                f"{exc}\nnote: pass a concrete selector, a path, or --all "
+                "(closes every open target, including GUI tabs bn did not load)."
+            ) from None
     try:
         return _call(
             args,
