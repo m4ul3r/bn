@@ -558,6 +558,40 @@ def test_gc_dry_run_unknown_binding_does_not_connect_to_another_listener(tmp_pat
             listener.accept()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux requires write access to connect")
+def test_gc_dry_run_unwritable_stale_socket_keeps_siblings(tmp_path, monkeypatch):
+    if os.geteuid() == 0:
+        refuse_silent_skip("root bypasses socket permissions; run as a non-root user")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BN_CACHE_DIR", "c")
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    # A missing or inconclusive kernel listing would mask the permission check.
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: False)
+    directory = instances_dir()
+    directory.mkdir(parents=True)
+    registry = directory / "old.json"
+    sock = directory / "old.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+        stale.bind(str(sock))
+    sock.chmod(0o400)
+    registry.write_text(json.dumps({
+        "pid": 123, "instance_id": "old", "socket_path": str(sock),
+    }))
+    log = directory / "old.log"
+    log.write_text("keep")
+    last_used = directory / "old.last_used"
+    last_used.write_text("1700000000.0")
+
+    with monkeypatch.context() as passive:
+        passive.setattr(socket.socket, "connect", lambda *_: pytest.fail("preview connected"))
+        preview = gc_instances("old", dry_run=True)
+    assert preview["uncertain_registries"] == [str(registry)]
+    assert preview["candidates"] == [] and preview["removed"] == []
+    assert gc_instances("old")["removed"] == preview["candidates"]
+    assert registry.exists() and sock.is_socket()
+    assert log.read_text() == "keep" and last_used.read_text() == "1700000000.0"
+
+
 def test_gc_dry_run_long_alias_cannot_predict_connection_refusal(tmp_path, monkeypatch):
     from bn.paths import socket_path_budget
 

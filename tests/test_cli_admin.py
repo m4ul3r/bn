@@ -4014,6 +4014,39 @@ def test_instance_gc_dry_run_text_names_candidates_without_reaping(tmp_session, 
     assert log.read_text() == "diagnostic"
 
 
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("explicit_out", [False, True])
+def test_instance_gc_dry_run_never_spills_or_prunes(
+    tmp_session, monkeypatch, capsys, fmt, explicit_out,
+):
+    monkeypatch.setenv("BN_SPILL_TOKENS", "1")
+    monkeypatch.setenv("BN_SPILL_RETENTION_DAYS", "1")
+    monkeypatch.setattr("bn.output._spill_pruned", False)
+    spills = tmp_session / "spills"
+    expired = spills / "20000101" / "report.txt"
+    expired.parent.mkdir(parents=True)
+    expired.write_text("previous report")
+    before = _install_disk_snapshot(spills)
+    log = tmp_session / "instances" / "worker.log"
+    log.parent.mkdir(exist_ok=True)
+    log.write_text("diagnostic")
+    argv = ["-i", "worker", "instance", "gc", "--dry-run", "--format", fmt]
+    destination = tmp_session / "preview"
+    if explicit_out:
+        argv.extend(["--out", str(destination)])
+
+    assert bn.cli.main(argv) == 0
+    assert _install_disk_snapshot(spills) == before
+    stdout = capsys.readouterr().out
+    if explicit_out:
+        assert str(destination) in stdout
+    report = destination.read_text() if explicit_out else stdout
+    if fmt == "json":
+        assert json.loads(report)["candidates"] == [str(log)]
+    else:
+        assert "dry run" in report and str(log) in report
+
+
 def test_instance_gc_dry_run_reports_unknown_socket_binding(tmp_session, monkeypatch, capsys):
     directory = tmp_session / "instances"
     directory.mkdir(exist_ok=True)

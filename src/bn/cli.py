@@ -1179,6 +1179,7 @@ def _emit_result(
     text_renderer: Callable[[Any], str] | None = None,
     stem: str,
     instance: str | None = None,
+    allow_spill: bool = True,
 ) -> None:
     """Render a locally-built result for handlers that can't go through :func:`_call`.
 
@@ -1188,8 +1189,8 @@ def _emit_result(
     share it: under ``--format text`` it applies *text_renderer* behind the same
     malformed-result guard ``_call`` uses (a renderer crash on a malformed/newer
     bridge response becomes a clean :class:`BridgeError` pointing at ``--format
-    json``, never a raw traceback), then writes via :func:`_render_result`. With no
-    *text_renderer* the value renders as-is in every format.
+    json``, never a raw traceback). With no *text_renderer* the value renders
+    as-is in every format. Disabling automatic spills still honors ``--out``.
     """
     text_renderer = _guarded_transform(
         text_renderer, f"render the {stem} result as text",
@@ -1197,6 +1198,12 @@ def _emit_result(
     fmt = args.format
     if text_renderer is not None and fmt == "text":
         result = text_renderer(result)
+    if not allow_spill and args.out is None:
+        # Even allocating a spill path can prune expired artifacts during a preview.
+        sys.stdout.write(_apply_result_transform(
+            lambda payload: render_value(payload, fmt), result,
+            f"serialize the {stem} result as {fmt}"))
+        return
     _render_result(
         result,
         fmt=fmt,

@@ -2552,7 +2552,10 @@ def _instance_gc(args: argparse.Namespace) -> int:
     # (the lazy liveness sweep keeps .log breadcrumbs forever) without touching
     # any live instance or the shared spawn lock (#80).
     result = cli.gc_instances(args.instance, dry_run=args.dry_run)
-    cli._emit_result(args, result, text_renderer=_render_instance_gc_text, stem="instance-gc")
+    cli._emit_result(
+        args, result, text_renderer=_render_instance_gc_text, stem="instance-gc",
+        allow_spill=not args.dry_run,
+    )
     return 0
 
 

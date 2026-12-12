@@ -920,7 +920,12 @@ def _load_instance(
             # name is too long to dial or aliases a different endpoint.
             bound = (None if _socket_path_too_long(socket_path) or socket_path.is_symlink()
                      else path_has_bound_socket(socket_path))
-            if bound is None:
+            # Linux checks write access before refusing a connection to a
+            # stale socket. EACCES, unlike ECONNREFUSED, retains the record.
+            if bound is None or (
+                not bound and sys.platform == "linux"
+                and not os.access(socket_path, os.W_OK, effective_ids=True)
+            ):
                 preview_uncertain.append(str(path))
                 return None
             if not bound:
