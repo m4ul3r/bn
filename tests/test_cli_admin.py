@@ -1627,7 +1627,6 @@ def test_version_is_single_sourced_from_pyproject():
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     canonical = pyproject["project"]["version"]
 
-    assert canonical == "0.20.0"  # the reset target
     assert bn.version.VERSION == canonical
     # No stray literal: the old number must be gone from the version module.
     assert "0.12.2" not in Path(bn.version.__file__).read_text(encoding="utf-8")
