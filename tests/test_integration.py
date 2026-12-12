@@ -4211,8 +4211,12 @@ def test_indirect_import_literals_are_not_all_printf_formats(shared_bn, tmp_path
     src = tmp_path / "formats.c"
     src.write_text(
         '#include <stdio.h>\n'
+        'void log_print(int level, const char *message, ...) {\n'
+        '    if (level) puts(message);\n'
+        '}\n'
         'int main(void) {\n'
         '    int n; scanf("%*d%d", &n); puts("Price %d today");\n'
+        '    log_print(1, "queue %x: state %x");\n'
         '    return printf("number %d", 1, 2);\n'
         '}\n')
     binary = tmp_path / "formats"
@@ -4220,6 +4224,10 @@ def test_indirect_import_literals_are_not_all_printf_formats(shared_bn, tmp_path
     shared_bn.load(binary)
     result = shared_bn.json("decompile", "main")
     assert "%*d%d" in result["text"] and "Price %d today" in result["text"]
+    # BN may show a stray zero. With fewer than two trailing arguments, the
+    # absence of a warning cannot be explained by agreement with both %x's.
+    assert re.search(r'\blog_print\s*\(\s*[^,\n]+,\s*"queue %x: state %x"\s*'
+                     r'(?:,\s*[^,()\s][^,()]*)?\)', result["text"]), result["text"]
     [warning] = [row for row in result["warning_rows"] if row["code"] == "arity"]
     [call] = warning["calls"]
     assert call["callee"] == "printf" and call["shape"] == "format_mismatch"
