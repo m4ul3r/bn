@@ -366,6 +366,7 @@ def _attach_callsite_arity(stub_lookup, bv, func, rows: list[dict[str, Any]]) ->
         no_parameters = found["shape"] == "no_parameters"
         row["arity"] = {
             "shape": found["shape"],
+            **({"format": found["format"]} if "format" in found else {}),
             "rendered": found["rendered"],
             "expected": None if no_parameters else found["expected"],
             "missing": [{"register": reg, "value": value} for reg, value in found["missing"]],

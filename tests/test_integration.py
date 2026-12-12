@@ -4040,6 +4040,25 @@ def _build(compiler: str, out: Path, *args: str) -> None:
     assert built.returncode == 0, built.stderr
 
 
+def test_indirect_import_literals_are_not_all_printf_formats(shared_bn, tmp_path):
+    src = tmp_path / "formats.c"
+    src.write_text(
+        '#include <stdio.h>\n'
+        'int main(void) {\n'
+        '    int n; scanf("%*d%d", &n); puts("Price %d today");\n'
+        '    return printf("number %d", 1, 2);\n'
+        '}\n')
+    binary = tmp_path / "formats"
+    _build("cc", binary, "-O0", "-fno-builtin", "-fno-plt", str(src))
+    shared_bn.load(binary)
+    result = shared_bn.json("decompile", "main")
+    assert "%*d%d" in result["text"] and "Price %d today" in result["text"]
+    [warning] = [row for row in result["warning_rows"] if row["code"] == "arity"]
+    [call] = warning["calls"]
+    assert call["callee"] == "printf" and call["shape"] == "format_mismatch"
+    assert call["format"]["expected"] == 1 and call["format"]["rendered"] == 2
+
+
 class TestStringScanSeesCodeOnly1045:
     """#1045 review round 4: the (base) raw-string scanner was handed bn's own
     notes and the analyst's stored comments, so a hex address in either made

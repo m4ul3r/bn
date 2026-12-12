@@ -84,7 +84,10 @@ def _strings_count_text(value: Any) -> str:
                  help="Interpret the query as a case-insensitive regular expression"),
              arg("--min-length", type=_non_negative_int, default=None,
                  help="Exclude strings shorter than N characters (decoded code points, "
-                      "not storage bytes: a UTF-16/UTF-32 string counts its characters)"),
+                      "not storage bytes: a UTF-16/UTF-32 string counts its characters). "
+                      "Filters BN's existing list; cannot lower its discovery minimum "
+                      "(analysis.limits.minStringLength, often 4). For shorter strings "
+                      "use `bn read <addr> <len> --encoding escaped`."),
              arg("--max-length", type=_non_negative_int, default=None,
                  help="Exclude strings longer than N characters (decoded code points; "
                       "drops long resource/blob data)"),

@@ -230,7 +230,9 @@ def _call_arity_findings(bv, func, *, stub_lookup=None) -> list[dict[str, Any]]:
     """One row per call whose rendered argument list is shorter than the call
     site's (#955), or -- for a mangled callee -- longer than its signature, or
     whose callee's prototype declares no parameters at all while HLIL renders
-    some (#1038 item 1).
+    some (#1038 item 1), or whose literal format disagrees with the number
+    of following arguments (#1109). The last is a comparison, not a claim
+    about the prototype, and takes precedence over a generic guess.
 
     HLIL renders exactly the callee prototype's parameter count. When that
     prototype is short -- BN's bundled C++ type libraries declare many library
@@ -279,17 +281,42 @@ def _call_arity_findings(bv, func, *, stub_lookup=None) -> list[dict[str, Any]]:
         try:
             target = il_format._llil_constant_value(getattr(call, "dest", None))
             address = int(getattr(call, "address", 0))
-            if target is None:
-                continue
             mlil = getattr(call, "mlil", None)
-            params = getattr(mlil, "params", None)
+            hlil = getattr(mlil, "hlil", None)
+            rendered_call = (hlil if il_format._il_op_name(hlil) in ("HLIL_CALL", "HLIL_TAILCALL")
+                             and hlil.address == address else mlil)
+            params = getattr(rendered_call, "params", None)
             if params is None:
                 continue
-            rendered = len(list(params))
-            symbol = bv.get_symbol_at(target)
-            callee = bv.get_function_at(target)
+            rendered = len(params)
+            if target is None:
+                if not rendered:
+                    continue
+                # A GOT slot identifies the import but isn't a function entry.
+                dest = getattr(mlil, "dest", None)
+                imported = il_format._indirect_import(bv, dest, getattr(dest, "possible_values", None))
+                if imported is None:
+                    continue
+                _, symbol = imported
+                callee = None
+            else:
+                symbol = bv.get_symbol_at(target)
+                callee = bv.get_function_at(target)
+            raw_name = str(getattr(symbol, "raw_name", "") or getattr(symbol, "name", "")
+                           or getattr(callee, "name", "") or "")
+            mismatch = _format_mismatch(bv, params, raw_name)
+            if mismatch:
+                rows.append({
+                    "address": address, "target": target,
+                    "label": _callee_label(symbol, callee, target) if target is not None else raw_name,
+                    "rendered": rendered, "expected": mismatch["index"] + 1 + mismatch["expected"],
+                    "shape": "format_mismatch", "format": mismatch,
+                    "evidence": (_format_note(mismatch),), "missing": [],
+                })
+                continue
+            if target is None:
+                continue
             kind = str(getattr(getattr(symbol, "type", None), "name", ""))
-            raw_name = str(getattr(symbol, "raw_name", "") or getattr(callee, "name", "") or "")
             if _SIZED_DELETE_RE.match(raw_name):
                 continue
             no_body = kind in _IMPORT_SYMBOL_KINDS or bool(getattr(callee, "is_thunk", False))
@@ -559,9 +586,59 @@ def _window_values(bv, func, window: list, select_ids: set[int]) -> dict[str, st
     return {reg: (value[0] if value is not None else None) for reg, value in values.items()}
 
 
+def _format_mismatch(bv, params: list, raw_name: str) -> dict[str, int] | None:
+    """Compare only a known printf-family format with the operands after it.
+
+    Variadic alone doesn't establish a formatting convention. In particular,
+    scanf's `*` suppresses assignment rather than consuming a width argument.
+    """
+    family = il_format._variadic_format_family(raw_name)
+    if family is None or family[1] or family[0] >= len(params):
+        return None
+    index = family[0]
+    param = params[index]
+    if il_format._il_op_name(param) not in ("MLIL_CONST_PTR", "HLIL_CONST_PTR"):
+        return None
+    try:
+        # BN's .string carries the annotation even for literals below
+        # the discovery floor. Older APIs only expose discovered strings.
+        annotation = getattr(param, "string", ())
+        if annotation is None:
+            return None
+        if annotation:
+            literal = annotation[0]
+        else:
+            address = int(param.constant)
+            ref = bv.get_string_at(address)
+            if ref is None or getattr(ref, "start", address) != address:
+                return None
+            literal = ref.value
+        directives = il_format._probable_format_directives(literal)
+    except Exception:  # unreadable string metadata must not hide other arity evidence
+        return None
+    if not directives:
+        return None
+    expected = len(directives) + sum(token.count("*") for token in directives)
+    shown = len(params) - index - 1
+    if shown == expected:
+        return None
+    return {"index": index, "conversions": len(directives), "expected": expected,
+            "rendered": shown}
+
+
+def _format_note(fmt: dict[str, int]) -> str:
+    count, shown = fmt["conversions"], fmt["rendered"]
+    stars = fmt["expected"] - count
+    width = f" plus {stars} width/precision argument(s)" if stars else ""
+    return (f"format has {count} conversion{'s' if count != 1 else ''}{width}, "
+            f"{shown} argument{'s' if shown != 1 else ''} shown after it")
+
+
 def _arity_text(row: dict[str, Any]) -> str:
     """What one arity finding says about its call, in a few words: the body
     of the inline `/* bn: ... */` note and of a `callsites` row's `arity`."""
+    if row.get("shape") == "format_mismatch":
+        return _format_note(row["format"])
     if row.get("shape") == "no_parameters":
         return (f"prototype declares no params; the {row['rendered']} "
                 f"arg{'s' if row['rendered'] != 1 else ''} shown are BN's guess")

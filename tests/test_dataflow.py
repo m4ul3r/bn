@@ -82,8 +82,7 @@ def test_structured_il_forwards_defaults(monkeypatch, capsys):
 # formatter rendering
 # --------------------------------------------------------------------------
 
-
-
+def test_render_callgraph_unresolved_or_import():
     value = {
         "function": {"name": "dispatch", "address": "0x401200"},
         "callees": [{"call_addr": "0x40121a", "kind": "indirect", "dest_expr": "rdx#1",
@@ -92,6 +91,10 @@ def test_structured_il_forwards_defaults(monkeypatch, capsys):
     text = _render_callgraph_text(value)
     assert "indirect [rdx#1]" in text
     assert "UNRESOLVED (UndeterminedValue)" in text
+    value["callees"][0]["resolved"] = [
+        {"kind": "import", "address": "0x405020", "name": "_Z5readyv", "display_name": "ready"}]
+    assert "resolved: ready (import) @0x405020" in _render_callgraph_text(value)
+    assert "resolved: _Z5readyv (import)" in _render_callgraph_text(value, mangled=True)
 
 
 def test_render_callgraph_groups_direct_callees_and_callers_by_target_1037():

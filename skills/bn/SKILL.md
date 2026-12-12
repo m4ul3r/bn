@@ -31,6 +31,8 @@ Keep passing `-i <id>`. With several targets, use `-t <selector>` from `session 
 - `bn disasm <fn>` lists the whole function; `bn disasm <address> --count 20` lists 20 instructions from an address inside it.
 - Decompiled types, buffer sizes and signedness can be wrong. Before a bounds, width or branch claim, check the instructions with `disasm`.
 - `bn function info <fn>`, `bn read <address> 64` (64 bytes as hex), `bn il <fn> --view mlil`.
+- Below `strings`' floor (`analysis.limits.minStringLength`), use `bn read <addr> 4 --encoding escaped`.
+- BN may prefix digit-leading ELF names with `_` in `exports`/`raw_name`.
 - Lists print 100 rows by default and say on stderr when more exist: use `--limit N` / `--offset N`, or `--out FILE` for all of it.
 - JSON lists: `kind`, `items`, and for pages `total`, `has_more`. `row_fields` lists shared keys; `row_fields_optional` explains conditional ones. `strings`: `address`, `value`; `function list`: `address`, `name`, `size`; `callsites`: `call_addr`, `containing_function.{name,address}`. `function info` nests `name` and `address` under `function`.
 

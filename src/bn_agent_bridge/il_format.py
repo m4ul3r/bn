@@ -231,6 +231,28 @@ def _llil_constant_value(expr) -> int | None:
         return None
 
 
+def _indirect_import(bv, dest, pvs) -> tuple[int, Any] | None:
+    """A symbol-backed MLIL import, not a function entry or a local's spelling."""
+    op = _il_op_name(dest)
+    state = getattr(getattr(pvs, "type", None), "name", "")
+    if op != "MLIL_IMPORT" and state not in ("ImportedAddressValue", "ExternalPointerValue"):
+        return None
+    # PossibleValueSet can omit .value for both states. A constant load
+    # source still identifies the import slot, including with -fno-plt.
+    source = dest.src if op in ("MLIL_LOAD", "MLIL_LOAD_SSA") else dest
+    slot = (source.constant if _il_op_name(source) in
+            ("MLIL_CONST", "MLIL_CONST_PTR", "MLIL_IMPORT") else None)
+    for addr in (slot, getattr(pvs, "value", None)):
+        if addr is None:
+            continue
+        sym = bv.get_symbol_at(int(addr))
+        kind = getattr(getattr(sym, "type", None), "name", "")
+        if kind in ("ExternalSymbol", "ImportAddressSymbol", "ImportedFunctionSymbol",
+                    "ImportedDataSymbol") and getattr(sym, "name", None):
+            return int(addr), sym
+    return None
+
+
 def _coerce_il_list(value: Any) -> list[Any]:
     if value is None:
         return []
@@ -601,6 +623,51 @@ def _hlil_pre_branch_condition(insn) -> str | None:
             return text if _hlil_condition_is_meaningful(text) else None
         current = parent
     return None
+
+
+# C printf directive grammar: %[flags][width][.precision][length]conversion, plus
+# the escaped literal %%. The SPACE flag is deliberately excluded: "% d" is legal
+# but vanishingly rare in real code, and admitting it turns ordinary prose like
+# "100% done" or "50% off" into false format-string hits. Dropping it forfeits the
+# uncommon space-flag directive but removes the dominant natural-language false
+# positive.
+_C_FORMAT_DIRECTIVE = re.compile(
+    r"%(?:"
+    r"%"                                                     # literal %%
+    r"|[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hlLjztq])?"
+    r"[diouxXeEfFgGaAcspn]"                                  # conversion
+    r")"
+)
+
+
+def _probable_format_directives(value: str) -> list[str] | None:
+    """Return the real (argument-consuming) printf conversion directives in
+    *value* when it plausibly IS a C format string, else ``None``.
+
+    A string qualifies only when EVERY ``%`` is either an escaped ``%%`` or a
+    valid directive (no stray/malformed percents -- the signature of accidental
+    percent-substrings in resource/font/blob data) AND at least one of those
+    directives is a real conversion (a bare ``%%`` string consumes no argument
+    and is uninteresting for a format-token survey).
+
+    This is a labeling heuristic, NOT a vulnerability verdict: it reports "this
+    looks like a C format string" and which directives it carries -- never "this
+    is a format-string bug". A ``%n`` in the list is provenance for the model to
+    weigh, not a finding the engine asserts."""
+    directives: list[str] = []
+    i = 0
+    while (i := value.find("%", i)) >= 0:
+        m = _C_FORMAT_DIRECTIVE.match(value, i)
+        if m is None:
+            # A '%' that does not begin a valid directive -> not a plausible C
+            # format string. This is exactly the raw-regex noise the mode exists
+            # to reject, so drop the whole string.
+            return None
+        token = m.group(0)
+        if token != "%%":
+            directives.append(token)
+        i = m.end()
+    return directives or None
 
 
 # --- variadic (printf/scanf-family) format-argument recovery (#558) ----------
