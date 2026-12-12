@@ -17,6 +17,19 @@ import pytest
 from _cli_helpers import *  # noqa: F401,F403
 
 
+@pytest.mark.parametrize("command", [
+    ["decompile"], ["il"], ["function", "structured-il"], ["disasm"],
+])
+def test_lines_disjoint_rejects_machine_output(command, fake_transport, tmp_path, capsys):
+    calls = fake_transport({})
+    out = tmp_path / "slice.json"
+    rc = bn.cli.main([*command, "main", "-t", "active", "--lines", "1:2,5:6",
+                      "--out", str(out)])
+    assert rc == 2
+    assert not calls and not out.exists()
+    assert "--format text" in capsys.readouterr().err
+
+
 def test_render_name_address_rows_escapes_control_chars():
     """A symbol name containing a newline must not break the row across two lines
     in --format text; control chars are escaped (#370.1). JSON keeps the raw name."""

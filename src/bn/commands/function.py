@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import cli
-from ..cli import _call, _effective_limit, _mutate, _non_negative_int, _parse_line_range, _pick, _positive_int, _refuse_count_only_slices, arg, command, demangle_compat_arg, mangled_arg, mutex, mutation_output_args, preview_arg, query_args, read_text_input
+from ..cli import _call, _effective_limit, _mutate, _non_negative_int, _parse_line_ranges, _pick, _positive_int, _refuse_count_only_slices, arg, command, demangle_compat_arg, mangled_arg, mutex, mutation_output_args, preview_arg, query_args, read_text_input
 from ..formatters import (
     disclosure_boundary,
     _render_cfg_text,
@@ -317,6 +317,18 @@ def _function_delete(args: argparse.Namespace) -> int:
                    preview=bool(args.preview), stem="function-delete")
 
 
+_LINES_HELP = (
+    "1-indexed, inclusive START:END or START-END; N means the first N lines. "
+    "Repeat --lines or separate ranges with commas (1:3,8:9). "
+    "Shows each line once in listing order. Ends clip; starts must exist. "
+)
+
+
+def _line_ranges(args: argparse.Namespace) -> list[tuple[int, int]] | None:
+    groups = getattr(args, "lines", None)
+    return sorted(pair for group in groups for pair in group) if groups else None
+
+
 def _require_text_format(args: argparse.Namespace, flag: str) -> None:
     """Reject display-only flags outside text mode instead of ignoring them.
 
@@ -457,8 +469,8 @@ def _decompile_many(
              arg("--addresses", action="store_true", default=False,
                  help="Prefix each line with Binary Ninja's statement address. Folded calls "
                       "can share a line; use disasm for exact instruction addresses."),
-             arg("--lines", type=_parse_line_range, default=None, metavar="START:END",
-                 help="Show only lines START through END (1-indexed, inclusive). "
+             arg("--lines", action="append", type=_parse_line_ranges, metavar="START:END",
+                 help=_LINES_HELP +
                       "TEXT MODE ONLY: it slices the rendered listing, which "
                       "json/ndjson do not produce, so passing it with --format "
                       "json is REFUSED rather than ignored. For a structured "
@@ -480,7 +492,7 @@ def _decompile_many(
          ],
          estimable=True)
 def _decompile(args: argparse.Namespace) -> int:
-    lines_range = getattr(args, "lines", None)
+    lines_range = _line_ranges(args)
     if lines_range is not None:
         _require_text_format(args, "--lines")
 
@@ -544,8 +556,8 @@ def _decompile(args: argparse.Namespace) -> int:
                       "(--level is an accepted alias)"),
              arg("--ssa", action="store_true",
                  help="Emit the SSA form of the selected IL view"),
-             arg("--lines", type=_parse_line_range, default=None, metavar="START:END",
-                 help="Show only lines START through END (1-indexed, inclusive). "
+             arg("--lines", action="append", type=_parse_line_ranges, metavar="START:END",
+                 help=_LINES_HELP +
                       "TEXT MODE ONLY: it slices the rendered listing, which "
                       "json/ndjson do not produce, so passing it with --format "
                       "json is REFUSED rather than ignored. For a structured "
@@ -553,7 +565,7 @@ def _decompile(args: argparse.Namespace) -> int:
          ],
          estimable=True)
 def _il(args: argparse.Namespace) -> int:
-    lines_range = getattr(args, "lines", None)
+    lines_range = _line_ranges(args)
     if lines_range is not None:
         _require_text_format(args, "--lines")
     base = _text_field("text")
@@ -576,16 +588,14 @@ def _il(args: argparse.Namespace) -> int:
                  help="IL level (default: mlil; --level is an accepted alias)"),
              arg("--no-ssa", dest="ssa", action="store_false", default=True,
                  help="Emit non-SSA form (default: SSA)"),
-             arg("--lines", type=_parse_line_range, default=None, metavar="START:END",
-                 help="Show only lines START through END (1-indexed, inclusive). "
-                      "TEXT MODE ONLY: it slices the rendered listing, which "
-                      "json/ndjson do not produce, so passing it with --format "
-                      "json is REFUSED rather than ignored. For a structured "
-                      "slice, take the payload's text and slice it (#675 item 3)."),
+             arg("--lines", action="append", type=_parse_line_ranges, metavar="START:END",
+                 help=_LINES_HELP +
+                      "TEXT MODE ONLY: counts the rendered header as line 1. "
+                      "For JSON, slice the instructions array instead."),
          ],
          estimable=True)
 def _function_structured_il(args: argparse.Namespace) -> int:
-    lines_range = getattr(args, "lines", None)
+    lines_range = _line_ranges(args)
     if lines_range is not None:
         _require_text_format(args, "--lines")
     return _call(
@@ -617,7 +627,11 @@ def _insert_after_address(text: str, address: str, line: str) -> str:
     return text
 
 
-def _render_disasm_text(value: Any) -> str:
+def _render_disasm_text(value: Any, ranges: list[tuple[int, int]] | None = None) -> str:
+    if ranges and len(ranges) > 1 and (
+        not isinstance(value, dict) or not isinstance(value.get("text"), str)
+    ):
+        raise BridgeError("disasm did not return listing text for the requested line ranges")
     text = _text_field("text")(value)
     if not isinstance(value, dict):
         return text
@@ -628,14 +642,24 @@ def _render_disasm_text(value: Any) -> str:
     continues = value.get("continues_into")
     selected = value.get("line_range")
     total = value.get("total_lines")
+    if ranges and len(ranges) > 1:
+        # The bridge returns one enclosing window, numbered from the function
+        # entry even when the user's row 1 is an interior instruction.
+        start = selected.get("start") if isinstance(selected, dict) else None
+        end = selected.get("end") if isinstance(selected, dict) else None
+        window_start = ranges[0][0]
+        if (type(start) is not int or type(end) is not int or type(total) is not int
+                or start < window_start or end < start
+                or end != min(total, start - window_start + max(stop for _, stop in ranges))):
+            raise BridgeError("disasm did not return the requested line range")
+        text = _slice_text_lines(text, ranges, window_start=window_start,
+                                 first_line=start, last_line=end, total_lines=total)
+    elif isinstance(selected, dict) and isinstance(total, int):
+        text = f"// lines {selected.get('start')}-{selected.get('end')} of {total}\n{text}"
     if isinstance(continues, dict) and continues.get("note") and continues.get("from"):
         text = _insert_after_address(text, str(continues["from"]),
                                      f"// {continues['note']}")
-    if not isinstance(selected, dict) or not isinstance(total, int):
-        return text
-    start = selected.get("start")
-    end = selected.get("end")
-    return f"// lines {start}-{end} of {total}\n{text}"
+    return text
 
 
 @command("disasm", help="Disassemble a function, or from an address inside one (slice with --lines or --count)",
@@ -662,10 +686,10 @@ def _render_disasm_text(value: Any) -> str:
          # Mutually exclusive -- combining a window and a count is ambiguous.
          mutex_groups=[
              mutex(False,
-                   arg("--lines", type=_parse_line_range, default=None, metavar="START:END",
-                       help="Show only rows START through END (1-indexed, inclusive, counted "
-                            "from the requested address)"),
-                   arg("--count", "--limit", type=_positive_int, default=None, metavar="N",
+                   arg("--lines", action="append", type=_parse_line_ranges, metavar="START:END",
+                       help=_LINES_HELP + "Counts from the requested address. "
+                            "JSON/NDJSON accepts one range only."),
+                   arg("--count", "--limit", type=cli._disasm_count, default=None, metavar="N",
                        dest="count",
                        help="Show only the first N rows from the requested address "
                             "(--limit is an accepted alias)"),
@@ -705,23 +729,20 @@ def _disasm(args: argparse.Namespace) -> int:
             stem="disasm",
         )
     count = getattr(args, "count", None)
-    lines_range = getattr(args, "lines", None)
+    ranges = _line_ranges(args)
     if count is not None:
-        lines_range = (1, count)
+        ranges = [(1, count)]
+    if ranges and len(ranges) > 1:
+        _require_text_format(args, "--lines with multiple ranges")
     params = {"identifier": args.identifier}
-    if lines_range is not None:
-        params.update(
-            {
-                "line_start": lines_range[0],
-                "line_end": lines_range[1],
-            }
-        )
+    if ranges:
+        params.update(line_start=ranges[0][0], line_end=max(end for _, end in ranges))
     return _call(
         args,
         "disasm",
         params,
         require_target=True,
-        text_renderer=lambda value: _resolution_note(value) + _render_disasm_text(value),
+        text_renderer=lambda value: _resolution_note(value) + _render_disasm_text(value, ranges),
         stem="disasm",
     )
 
