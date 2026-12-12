@@ -768,7 +768,7 @@ def _function_comment_state(ctx, bv, fn) -> dict[str, str]:
 
 
 def _function_local_state(ctx, fn) -> dict[str, str]:
-    """Map of local identifier -> 'name:type' for a function. A local
+    """Map of local identifier -> name, printed type and named bindings. A local
     rename/retype of a variable not rendered in the HLIL body leaves the body
     text identical, so the diff/changed signal must reflect local name/type
     state too (#121). Reuses the canonical-variable walk the restore paths rely
@@ -779,7 +779,12 @@ def _function_local_state(ctx, fn) -> dict[str, str]:
             identifier = vars_mod._variable_identifier(var)
             if identifier is None:
                 continue
-            state[str(identifier)] = f"{var.name}:{var.type}"
+            # A demangled reference and a registered one can print identically.
+            # Preserve the same ordered names and IDs that retype verifies.
+            local_type = var.type
+            bindings = _type_bindings(local_type)
+            suffix = f" bindings={bindings}" if bindings else ""
+            state[str(identifier)] = f"{var.name}:{local_type}{suffix}"
     except Exception:
         return state
     return state

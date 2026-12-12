@@ -1826,6 +1826,40 @@ def test_local_retype_checks_reference_identity_even_when_text_matches_1100(monk
     assert instance._verify_operation(bv, result)["status"] == "verification_failed"
 
 
+def test_preview_local_retype_shows_binding_only_change_and_restores_id(monkeypatch, capsys):
+    import bn.cli
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    old_id = 'demangle:["ns","Widget"]'
+    new_id = "registered-widget"
+    var = _FakeVariable(name="this", storage=1, var_type=_widget_pointer(bridge, old_id), identifier=23)
+    fn = _FakeFunction(0x401000, "poll")
+    fn.parameter_vars = [var]
+    bv = _FakeMutationBV(functions=[fn])
+    fn.view = bv
+    bv.parse_type_string = lambda *a, **kw: (_widget_pointer(bridge, new_id), None)
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    monkeypatch.setattr(bridge.mutation_engine.il_format, "_function_text", lambda *a, **kw: "return")
+
+    def send(op, *, params, target, **kwargs):
+        return instance.dispatch({"op": op, "params": params, "target": target})
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    args = ["local", "retype", "--target", "active", "poll", "this", "struct `ns::Widget`*", "--preview"]
+    assert bn.cli.main([*args, "--format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["results"][0]["status"] == "verified"
+    assert result["rolled_back"] and var.type.target.type_id == old_id
+    affected, = result["affected_functions"]
+    assert affected["changed"], affected
+    diff = affected["diff"]
+    assert "this" in diff and diff.index(old_id) < diff.index(new_id)
+    assert bn.cli.main([*args, "--verbose"]) == 0
+    assert diff in capsys.readouterr().out
+    assert var.type.target.type_id == old_id
+
+
 def test_verify_local_retype_uses_identifier_for_register_locals(monkeypatch):
     """A retyped register/HLIL-visible local lives in neither parameter_vars
     nor stack_layout, so storage-only resolution cannot see it and a change
