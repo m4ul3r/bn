@@ -32,6 +32,7 @@ from ._shared import (
     OperationFailure,
     _format_ambiguous_function_error,
     _format_ambiguous_symbol_error,
+    _lookup_named_type,
     _parse_address,
     _placeholder_address,
     _slot_carries_jump_slot_reloc,
@@ -1768,7 +1769,7 @@ class BridgeContext:
     # ---- relocated cycle-breakers (design spec §3.2): both state-free ----
 
     def _find_type(self, bv, type_name: str):
-        type_obj = bv.get_type_by_name(type_name)
+        type_obj = _lookup_named_type(bv, type_name)
         if type_obj is not None:
             return type_name, type_obj
 
@@ -2032,7 +2033,7 @@ class BridgeContext:
         return entry
 
     def _current_type_entry(self, bv, type_name: str):
-        type_obj = bv.get_type_by_name(type_name)
+        type_obj = _lookup_named_type(bv, type_name)
         if type_obj is None:
             return None
         return self._type_entry(type_name, type_obj, bv)

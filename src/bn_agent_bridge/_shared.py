@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import traceback
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -651,26 +652,21 @@ def _type_class_name(t: Any) -> str:
     return str(getattr(tc, "name", None) or (str(tc) if tc is not None else ""))
 
 
-def _named_type_references(type_obj) -> list[str]:
-    """Names of the named types *type_obj* refers to (through pointers, arrays,
-    members, parameters and return values), in first-seen order. A reference is
-    a leaf: the referenced type's own references are not followed.
+def _iter_type_references(type_obj: Any) -> Iterator[Any]:
+    """Named references in type-tree order, without following them.
 
     No visited set: a type tree can only loop back through a named reference,
     which is a leaf here, so the walk is finite without one. The first version
     tracked visited wrappers by `id()`; BN hands out temporary wrappers whose
     ids Python reuses, so later members were skipped and only the first of
     several pointer-reached library types was found (#993 review round 2)."""
-    names: list[str] = []
     stack = [type_obj]
     while stack:
         current = stack.pop()
         if current is None:
             continue
         if "NamedTypeReference" in _type_class_name(current):
-            name = str(getattr(current, "name", "") or "")
-            if name and name not in names:
-                names.append(name)
+            yield current
             continue
         children = []
         for attr in ("target", "element_type", "return_value"):
@@ -684,7 +680,12 @@ def _named_type_references(type_obj) -> list[str]:
             except Exception:
                 continue
         stack.extend(reversed(children))
-    return names
+
+
+def _named_type_references(type_obj: Any) -> list[str]:
+    """Distinct referenced names in first-seen order."""
+    return list(dict.fromkeys(str(ref.name) for ref in _iter_type_references(type_obj)
+                              if getattr(ref, "name", None)))
 
 
 def _parse_address(value: Any) -> int:

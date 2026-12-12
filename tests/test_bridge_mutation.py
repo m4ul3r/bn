@@ -862,6 +862,26 @@ def test_restore_local_var_drift_replays_genuine_user_sibling(monkeypatch):
     assert fn.is_var_user_defined(var) is True  # still a user var
 
 
+def test_restore_local_var_drift_replays_user_alias_with_same_spelling_1100(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    old, new = _widget_pointer(bridge, "old-id"), _widget_pointer(bridge, "new-id")
+    sibling = _FakeVariable(name="alias", storage=2, var_type=old, identifier=20,
+                            source_type="RegisterVariableSourceType")
+    fn = _FakeFunction(0x401000, "poll")
+    fn.stack_layout = [_FakeVariable(name="target", storage=-8, var_type=old, identifier=10)]
+    fn.hlil = types.SimpleNamespace(vars=[sibling])
+    bv = _FakeMutationBV(functions=[fn])
+    fn.view = bv
+    fn.create_user_var(sibling, old, "alias")
+    before = instance._capture_local_var_snapshots(bv, [fn])
+    fn.create_user_var(sibling, new, "alias")
+    assert sibling.type.target.type_id == "new-id"
+    assert instance._restore_local_var_drift(bv, before)
+    assert sibling.type.target.type_id == "old-id"
+    assert fn.is_var_user_defined(sibling)
+
+
 def test_restore_local_var_drift_leaves_reanalyzed_auto_name_alone(monkeypatch):
     """An AUTO local that is STILL auto but whose name BN re-derived differently
     is phantom drift (#581): the mop-up must not touch it (no create_user_var,
@@ -1780,6 +1800,32 @@ def test_verify_local_rename_fails_when_name_truly_missing(monkeypatch):
     assert verified["status"] == "verification_failed"
 
 
+def _widget_pointer(bridge, ident):
+    ty = _FakeType("struct ns::Widget*", width=8, type_class="PointerTypeClass")
+    ty.target = _FakeType("struct ns::Widget", type_class="NamedTypeReferenceClass")
+    ty.target.name = bridge.mutation_engine.bn.QualifiedName(["ns", "Widget"])
+    ty.target.type_id = ident
+    return ty
+
+
+def test_local_retype_checks_reference_identity_even_when_text_matches_1100(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    old = _widget_pointer(bridge, 'demangle:["ns","Widget"]')
+    new = _widget_pointer(bridge, "registered-widget")
+    var = _FakeVariable(name="this", storage=1, var_type=old, identifier=23)
+    fn = _FakeFunction(0x401000, "poll")
+    fn.parameter_vars = [var]
+    bv = _FakeBV(functions=[fn])
+    bv.parse_type_string = lambda *a, **kw: (new, None)
+    op = {"op": "local_retype", "function": "poll", "variable": "this", "new_type": "struct `ns::Widget`*"}
+    result = instance._op_local_retype(bv, op)
+    assert var.type is new
+    assert instance._verify_operation(bv, result)["status"] == "verified"
+    var.type = old
+    assert instance._verify_operation(bv, result)["status"] == "verification_failed"
+
+
 def test_verify_local_retype_uses_identifier_for_register_locals(monkeypatch):
     """A retyped register/HLIL-visible local lives in neither parameter_vars
     nor stack_layout, so storage-only resolution cannot see it and a change
@@ -2642,6 +2688,22 @@ def test_struct_field_offset_rename_targets_right_field_on_duplicate_names(monke
     assert [(m.offset, m.name) for m in builder.members] == [(0, "dup"), (8, "renamed")]
 
 
+def test_struct_field_set_checks_binding_even_when_spelling_is_unchanged_1100(monkeypatch):
+    bridge, instance, builder, bv = _struct_set_instance(monkeypatch, [(0, "widget")])
+    field = bv.get_type_by_name("S").members[0]
+    field.type = _widget_pointer(bridge, "")
+    registered = _widget_pointer(bridge, "registered-widget")
+    bv.parse_type_string = lambda *a, **kw: (registered, None)
+    op = {"op": "struct_field_set", "struct_name": "S", "offset": "0", "field_name": "widget",
+          "field_type": "struct `ns::Widget`*"}
+    result = instance._op_struct_field_set(bv, op)
+    assert instance._verify_operation(bv, result)["status"] == "verification_failed"
+    field.type = registered
+    assert instance._verify_operation(bv, result)["status"] == "verified"
+    again = instance._op_struct_field_set(bv, op)
+    assert instance._verify_operation(bv, again)["status"] == "noop"
+
+
 def test_struct_field_set_no_overwrite_at_occupied_offset_refuses(monkeypatch):
     # --no-overwrite at an occupied offset must REFUSE, not append an overlapping
     # member (BN's add_member_at_offset(overwrite=False) silently overlaps) (#56).
@@ -3252,6 +3314,30 @@ def test_prototype_matches_ignoring_param_names(monkeypatch):
     # so the existing string-compare tests keep their behavior unchanged
     assert not me._prototype_matches_ignoring_param_names(
         bv_returning(fn_type("void", "int32_t")), "void(int32_t arg1)", "void(int32_t)")
+
+
+def test_prototype_accepts_an_import_rename_only_with_identity_proof_1102(monkeypatch):
+    me = _load_bridge(monkeypatch).mutation_engine
+
+    class Reference(_FakeType):
+        def __init__(self, name, ident):
+            super().__init__("class " + name, type_class="NamedTypeReferenceClass")
+            self.name, self.type_id = name, ident
+
+        def with_replaced_named_type_reference(self, old, new):
+            return new if old is self else self
+
+    def proto(name, ident):
+        ref = Reference(name, ident)
+        return types.SimpleNamespace(return_value=ref, parameters=[types.SimpleNamespace(type=ref, name="s")])
+
+    bv = _FakeBV()
+    bv.parse_type_string = lambda *a, **kw: (proto("std::string_1", "string-id"), None)
+    matches = me._prototype_matches_ignoring_param_names
+    assert matches(bv, proto("std::string", "string-id"), "requested")
+    assert not matches(bv, proto("std::string", "other-id"), "requested")
+    assert not matches(bv, proto("std::string_1", "other-id"), "requested")
+
 
 def test_prototype_matches_rejects_named_param_that_did_not_land(monkeypatch):
     """#263 review: the name-insensitive acceptance must only tolerate names the
@@ -5104,6 +5190,23 @@ def test_data_retype_applies_and_verifies_649(monkeypatch):
     # readback, not a claim: the view really carries the type now
     assert str(bv.get_data_var_at(0x460000).type) == "cmd_help_entry[257]"
     assert bv.get_data_var_at(0x460000).auto_discovered is False
+
+
+def test_data_retype_checks_binding_even_when_spelling_is_unchanged_1100(monkeypatch):
+    bv = _DataVarBV(data_vars={0x460000: _FakeDataVar("void")})
+    bridge, instance = _data_retype_instance(monkeypatch, bv)
+    var = bv.get_data_var_at(0x460000)
+    old = _widget_pointer(bridge, "")
+    var.type = old
+    new = _widget_pointer(bridge, "registered-widget")
+    bv.parse_type_string = lambda *a, **kw: (new, None)
+    bv.define_user_data_var = lambda addr, ty: setattr(var, "type", ty)
+    op = {"op": "data_retype", "address": "0x460000", "new_type": "struct `ns::Widget`*"}
+    result = instance._apply_operation(bv, op)
+    assert var.type is new
+    assert instance._verify_operation(bv, result)["status"] == "verified"
+    var.type = old
+    assert instance._verify_operation(bv, result)["status"] == "verification_failed"
 
 
 def test_data_retype_preview_applies_and_reverts_649(monkeypatch):

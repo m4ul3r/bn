@@ -1098,6 +1098,19 @@ class TestTypeStringsAndInheritance:
         probe = shared_bn.run("py", "exec", "--code", "print(bv.get_type_by_name('passwd') is not None)")
         assert probe.stdout.strip().endswith("True"), probe.stdout
 
+    def test_pointer_import_respects_typedef_in_same_declaration_1102(self, shared_bn):
+        shared_bn.load(HELLO_BINARY)
+        decl = "typedef uint32_t __time_t; struct Holder { struct timespec *ts; };"
+        row = shared_bn.json("types", "declare", decl)["results"][0]
+        assert "timespec" in row["imported_from_library"], row
+        check = (
+            "local = bv.get_type_by_name('__time_t')\n"
+            "ts = bv.get_type_by_name('Holder').members[0].type.target.target(bv)\n"
+            "sec = next(m.type for m in ts.members if m.name == 'tv_sec')\n"
+            "result = [local.width, str(sec.name), sec.target(bv).width, "
+            "sec.type_id == bv.get_type_id('__time_t_1') != bv.get_type_id('__time_t')]")
+        assert shared_bn.json("py", "exec", check)["result"] == [4, "__time_t_1", 8, True]
+
     def test_every_pointer_reached_library_type_is_imported(self, shared_bn):
         """#993 review round 2: only the first of several library types
         reached through pointers was imported (the reference walk lost
@@ -1112,6 +1125,156 @@ class TestTypeStringsAndInheritance:
         probe = shared_bn.run("py", "exec", "--code",
                               "print(sorted(n for n in ('tms','passwd','group','tm') if bv.get_type_by_name(n) is None))")
         assert probe.stdout.strip().endswith("[]"), probe.stdout
+
+    def test_declaration_binds_demangled_this_and_member_references_1100(self, shared_bn):
+        shared_bn.load(CLASSES_BINARY)
+        method = "svc::Widget::poll"
+        missing = shared_bn.json("proto", "get", method)["undefined_types"]
+        assert any(entry["name"] == "svc::Widget" for entry in missing)
+        declaration = ("struct `svc::Widget` { void* vptr; int a; long long b; }; "
+                       "struct `ns::Box<int>` { struct `svc::Widget`* w; struct `ns::Box<int>`* next; };")
+        shared_bn.json("types", "declare", declaration)
+        assert "this->b" in shared_bn.json("decompile", method)["text"]
+        shared_bn.json("local", "retype", method, "this", "struct `svc::Widget`*")
+        probe = (
+            "box = bv.get_type_by_name(['ns', 'Box<int>'])\n"
+            "result = [list(m.type.target.target(bv).registered_name.name) for m in box.members]")
+        assert shared_bn.json("py", "exec", probe)["result"] == [["svc", "Widget"], ["ns", "Box<int>"]]
+        again = shared_bn.json("types", "declare", declaration)
+        assert again["results"][0]["status"] == "noop", again
+        shared_bn.json("struct", "field", "rename", "svc::Widget", "b", "count")
+        assert "this->count" in shared_bn.json("decompile", method)["text"]
+
+    def test_template_with_only_a_scoped_argument_remains_one_component_1100(self, shared_bn):
+        shared_bn.load(HELLO_BINARY)
+        decl = "struct `Box<ns::Tag>` { int code; };"
+        shared_bn.json("types", "declare", decl)
+        result = shared_bn.json("types", "declare", decl)
+        assert result["results"][0]["status"] == "noop", result
+        probe = "result = list(bv.get_type_by_name('Box<ns::Tag>').registered_name.name)"
+        assert shared_bn.json("py", "exec", probe)["result"] == ["Box<ns::Tag>"]
+
+    def test_redeclaring_a_flat_legacy_type_repairs_its_binding_1100(self, shared_bn):
+        shared_bn.load(CLASSES_BINARY)
+        declaration = "struct `svc::Widget` { void* vptr; int a; long long b; };"
+        legacy = (f"ty = next(iter(bv.platform.parse_types_from_source({declaration!r}).types.values()))\n"
+                  "bv.define_user_type('svc::Widget', ty)\n"
+                  "result = bv.get_type_id('svc::Widget')")
+        original = shared_bn.json("py", "exec", legacy)["result"]
+        keys = "result = [bv.get_type_id('svc::Widget'), bv.get_type_id(['svc', 'Widget'])]"
+        preview = shared_bn.json("types", "declare", declaration, "--preview")
+        assert preview["results"][0]["status"] == "verified", preview
+        assert shared_bn.json("py", "exec", keys)["result"][0] == original
+        live = shared_bn.json("types", "declare", declaration)
+        assert live["results"][0]["status"] == "verified", live
+        assert shared_bn.json("py", "exec", keys)["result"] == ["", original]
+        edit = shared_bn.json("local", "retype", "svc::Widget::poll", "this", "struct `svc::Widget`*")
+        assert edit["results"][0]["status"] == "verified", edit
+        assert "this->b" in shared_bn.json("decompile", "svc::Widget::poll")["text"]
+
+    def test_missing_data_member_cannot_replace_an_existing_layout_1136(self, shared_bn, tmp_path):
+        shared_bn.load(CLASSES_BINARY)
+        shared_bn.json("types", "declare", "struct Card { int value; };")
+        before = shared_bn.json("types", "show", "Card")["layout"]
+        header = tmp_path / "cards.h"
+        header.write_text("struct Card { int; class `std::string` name; };", encoding="utf-8")
+        for args in [("struct Card { int; };",), ("--file", str(header))]:
+            refused = shared_bn.run("types", "declare", *args, "--format", "json")
+            assert refused.returncode == 3, refused.stdout
+            row = json.loads(refused.stdout)["results"][0]
+            assert row["status"] == "invalid_request", row
+            assert "does not declare anything" in row["message"], row
+            assert shared_bn.json("types", "show", "Card")["layout"] == before
+        shared_bn.json("types", "declare", "struct Card {};")
+        assert "value" not in shared_bn.json("types", "show", "Card")["layout"]
+
+    def test_included_qualified_type_uses_view_without_importing_duplicates_1102(self, shared_bn, tmp_path):
+        shared_bn.load(CLASSES_BINARY)
+        ids = "result = sorted(bv.type_container.type_ids)"
+        before = set(shared_bn.json("py", "exec", ids)["result"])
+        outer = tmp_path / "outer.h"
+        outer.write_text('#include "record.h"\n', encoding="utf-8")
+        (tmp_path / "record.h").write_text(
+            "struct Record { class `std::string` name; int a; };", encoding="utf-8")
+        shared_bn.json("types", "declare", "--file", str(outer))
+        after = set(shared_bn.json("py", "exec", ids)["result"])
+        record = shared_bn.json("py", "exec", "result = bv.get_type_id('Record')")["result"]
+        assert after - before == {record}
+        check = ("result = bv.get_type_by_name('Record').members[0].type.type_id "
+                 "== bv.get_type_id(['std', 'string'])")
+        assert shared_bn.json("py", "exec", check)["result"] is True
+        # A plain included library dependency still uses the importing fallback.
+        (tmp_path / "record.h").write_text("struct Timed { struct timespec stamp; };", encoding="utf-8")
+        shared_bn.json("types", "declare", "--file", str(outer))
+        assert "stamp" in shared_bn.json("types", "show", "Timed")["layout"]
+
+    def test_scoped_library_pointer_binds_import_and_preserves_layout_1102(self, shared_bn):
+        shared_bn.load(VCALLS_BINARY)  # links libstdc++ without using std::string
+        ids = "result = sorted(bv.type_container.type_ids)"
+        before = set(shared_bn.json("py", "exec", ids)["result"])
+        assert not shared_bn.json("py", "exec", "result = bv.get_type_id(['std', 'string'])")["result"]
+        decl = "struct Envelope { class `std::string` *name; class `std::string` *other; };"
+        refused = shared_bn.run("types", "declare", decl, "--preview", "--format", "json")
+        assert refused.returncode == 3, refused.stdout
+        preview = json.loads(refused.stdout)
+        assert preview["results"][0]["status"] == "unsupported", preview
+        assert "std::string" in preview["results"][0]["observed"]["library_types"]
+        assert not preview.get("kept_library_imports")
+        assert set(shared_bn.json("py", "exec", ids)["result"]) == before
+
+        applied = shared_bn.json("types", "declare", decl)["results"][0]
+        assert "std::string" in applied["imported_from_library"], applied
+        assert not applied.get("created_by_reference"), applied
+        imported = set(shared_bn.json("py", "exec", ids)["result"])
+        shared_bn.json("types", "declare", "struct Detail { `std::string` name; int count; };")
+        check = (
+            "key = ['std', 'string']\n"
+            "ty = bv.get_type_by_name(key)\n"
+            "detail = bv.get_type_by_name('Detail')\n"
+            "refs = [m.type.target for m in bv.get_type_by_name('Envelope').members]\n"
+            "result = [ty.width, detail.width, [[m.name, m.offset] for m in detail.members], "
+            "all(r.type_id == bv.get_type_id(key) for r in refs + [detail.members[0].type]), "
+            "bv.get_type_id('std::string'), bv.get_type_id(['std', 'string_1']), bv.get_type_id('Detail')]")
+        width, size, fields, bound, flat, duplicate, detail_id = shared_bn.json("py", "exec", check)["result"]
+        assert width > 0 and size >= width + 4
+        assert fields == [["name", 0], ["count", width]]
+        assert bound and not flat and not duplicate
+        assert set(shared_bn.json("py", "exec", ids)["result"]) - imported == {detail_id}
+
+    def test_existing_empty_scoped_library_stub_cannot_verify_a_value_member_1102(self, shared_bn):
+        shared_bn.load(VCALLS_BINARY)
+        shared_bn.json("py", "exec", "import binaryninja as bn\n"
+                       "bv.define_user_type(['std', 'string'], bn.Type.structure([]))")
+        refused = shared_bn.run("types", "declare", "struct Detail { `std::string` name; int count; };",
+                                "--format", "json")
+        assert refused.returncode == 3, refused.stdout
+        row = json.loads(refused.stdout)["results"][0]
+        assert row["status"] == "invalid_request" and "no layout" in row["message"], row
+        assert shared_bn.json("py", "exec", "result = bv.get_type_by_name('Detail') is None")["result"]
+
+    def test_string_uses_the_registered_library_type_without_importing_duplicates_1102(self, shared_bn):
+        shared_bn.load(CLASSES_BINARY)
+        ids = "result = sorted(bv.type_container.type_ids)"
+        before = set(shared_bn.json("py", "exec", ids)["result"])
+        proto = "int check(void* self, class `std::string`* path)"
+        applied = shared_bn.json("proto", "set", "svc::EchoHandler::handle", proto)
+        assert applied["results"][0]["status"] == "verified", applied
+        assert set(shared_bn.json("py", "exec", ids)["result"]) == before
+        shared_bn.json("types", "declare", "struct Record { class `std::string` name; int a; };")
+        after = set(shared_bn.json("py", "exec", ids)["result"])
+        record = shared_bn.json("py", "exec", "result = bv.get_type_id('Record')")["result"]
+        assert after - before == {record}
+        check = ("result = bv.get_type_by_name('Record').members[0].type.type_id "
+                 "== bv.get_type_id(['std', 'string'])")
+        assert shared_bn.json("py", "exec", check)["result"] is True
+
+    def test_live_local_typedef_does_not_import_a_library_namesake_1058(self, shared_bn):
+        shared_bn.load(HELLO_BINARY)
+        result = shared_bn.json("types", "declare", "typedef int sigset_t; struct Local { sigset_t s; };")
+        assert not result["results"][0].get("imported_from_library"), result
+        check = ("result = [bv.get_type_by_name('sigset_t').width, "
+                 "bv.get_type_by_name('Local').width, bv.get_type_by_name('__sigset_t') is None]")
+        assert shared_bn.json("py", "exec", check)["result"] == [4, 4, True]
 
     def test_typed_vptr_keeps_bn_vtable_and_renders_named_virtual_call(self, shared_bn):
         """#963: BN's parser returns a type a declaration only references as an

@@ -17,21 +17,30 @@ import pytest
 from _bridge_fakes import *  # noqa: F401,F403
 
 
+def _source_result(**groups: dict[str, object]) -> tuple[types.SimpleNamespace, list[str]]:
+    """Platform type containers return named entries and diagnostic messages."""
+    return types.SimpleNamespace(**{
+        key: [types.SimpleNamespace(name=name, type=obj) for name, obj in groups.get(key, {}).items()]
+        for key in ("types", "variables", "functions")
+    }), []
+
+
 def test_parse_declaration_source_uses_platform_parser_with_source_path(monkeypatch, tmp_path):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     recorded = {}
 
-    class _Platform:
-        def parse_types_from_source(self, source, **kwargs):
+    class _Container:
+        def parse_types_from_source(self, source, filename, **kwargs):
+            recorded["filename"] = filename
             recorded["source"] = source
             recorded["kwargs"] = kwargs
-            return _ParseResult(types={"Player": "struct Player"})
+            return _source_result(types={"Player": "struct Player"})
 
     class _SourceBV(_FakeBV):
         def __init__(self):
             super().__init__()
-            self.platform = _Platform()
+            self.platform = types.SimpleNamespace(type_container=_Container())
 
         def parse_types_from_string(self, declaration, **_):
             raise AssertionError("string parser should not be used when source parsing succeeds")
@@ -43,7 +52,7 @@ def test_parse_declaration_source_uses_platform_parser_with_source_path(monkeypa
     parsed = instance._parse_declaration_source(bv, header_path.read_text(encoding="utf-8"), source_path=str(header_path))
 
     assert [name for name, _ in parsed["types"]] == ["Player"]
-    assert recorded["kwargs"]["filename"] == str(header_path)
+    assert recorded["filename"] == str(header_path)
     assert recorded["kwargs"]["include_dirs"] == [str(header_path.parent.resolve())]
 
 
@@ -57,12 +66,12 @@ def test_declaration_fallback_keeps_the_actual_view_error_1012(monkeypatch, view
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
 
-    class _Platform:
-        def parse_types_from_source(self, source, **kwargs):
-            raise SyntaxError("error: source.hpp:1:21 unknown type name 'pid_t'")
+    class _Container:
+        def parse_types_from_source(self, source, filename, **kwargs):
+            return None, ["error: source.hpp:1:21 unknown type name 'pid_t'"]
 
     class _LibraryBV(_FakeBV):
-        platform = _Platform()
+        platform = types.SimpleNamespace(type_container=_Container())
 
         def parse_types_from_string(self, declaration, **_):
             raise view_error
@@ -87,15 +96,15 @@ def test_types_declare_discloses_the_include_root_it_actually_searched_825(
     instance = bridge.BinaryNinjaBridge()
     recorded = {}
 
-    class _Platform:
-        def parse_types_from_source(self, source, **kwargs):
+    class _Container:
+        def parse_types_from_source(self, source, filename, **kwargs):
             recorded["kwargs"] = kwargs
-            return _ParseResult(types={"Player": "struct Player"})
+            return _source_result(types={"Player": "struct Player"})
 
     class _SourceBV(_FakeBV):
         def __init__(self):
             super().__init__()
-            self.platform = _Platform()
+            self.platform = types.SimpleNamespace(type_container=_Container())
 
     nested = tmp_path / "inc"
     nested.mkdir()
@@ -136,9 +145,9 @@ def test_types_declare_refuses_source_without_named_types(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
 
-    class _Platform:
-        def parse_types_from_source(self, source, **kwargs):
-            return _ParseResult(
+    class _Container:
+        def parse_types_from_source(self, source, filename, **kwargs):
+            return _source_result(
                 functions={"DirectInput8Create": "int32_t(void)"},
                 variables={"GUID_SysKeyboard": "GUID"},
             )
@@ -146,7 +155,7 @@ def test_types_declare_refuses_source_without_named_types(monkeypatch):
     class _SourceOnlyBV(_FakeBV):
         def __init__(self):
             super().__init__()
-            self.platform = _Platform()
+            self.platform = types.SimpleNamespace(type_container=_Container())
             self.defined: list[tuple[str, str]] = []
 
         def parse_types_from_string(self, declaration, **_):
@@ -177,6 +186,55 @@ def test_types_declare_refuses_source_without_named_types(monkeypatch):
     assert bv.defined == []
 
 
+@pytest.mark.parametrize("from_file", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_types_declare_refuses_missing_member_before_overwriting_layout(
+        monkeypatch, tmp_path, from_file, legacy):
+    """BN normally accepts `int;` and returns an empty structure on both parsers."""
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    original = _FakeType("struct Card", width=4, members=[_FakeMember(0, "value", "int")])
+    empty = _FakeType("struct Card", width=1, members=[])
+
+    class _Container:
+        def parse_types_from_source(self, source, filename, *, options, **kwargs):
+            if "int;" in source and "-Werror=missing-declarations" in options:
+                return None, ["declaration does not declare anything"]
+            return _source_result(types={"Card": empty})
+
+    class _View(_FakeBV):
+        platform = types.SimpleNamespace(
+            parse_types_from_source=lambda *a, **kw: _ParseResult(types={"Card": empty}),
+        )
+        if not legacy:
+            platform.type_container = _Container()
+
+        def parse_types_from_string(self, source, *, options=(), **kwargs):
+            if from_file:
+                assert kwargs["include_dirs"] == [str(tmp_path.resolve())]
+                assert source.startswith(f'#line 1 {json.dumps(str(tmp_path / "cards.h"))}\n')
+            if "int;" in source and "-Werror=missing-declarations" in options:
+                raise SyntaxError("declaration does not declare anything")
+            return _ParseResult(types={"Card": empty})
+
+        def define_user_type(self, name, type_obj):
+            self.types[str(name)] = type_obj
+
+    bv = _View(types_={"Card": original})
+    op = {"op": "types_declare", "declaration": "struct Card { int; };"}
+    if from_file:
+        op["source_path"] = str(tmp_path / "cards.h")
+    with pytest.raises(bridge.OperationFailure) as exc:
+        instance._op_types_declare(bv, op)
+    assert exc.value.status == "invalid_request"
+    assert "declaration does not declare anything" in exc.value.message
+    assert bv.get_type_by_name("Card") is original
+
+    # Explicit empty definitions, including ones with comments, remain legal.
+    instance._op_types_declare(bv, {**op, "declaration": "struct Card { /* empty */ };"})
+    assert bv.get_type_by_name("Card").members == []
+
+
 def test_types_declare_refuses_a_partially_dropped_declaration_760(monkeypatch):
     """#760: the platform parser discards a declaration whose name collides with a
     built-in type WITHOUT raising, so a multi-declaration string defined one type,
@@ -186,15 +244,15 @@ def test_types_declare_refuses_a_partially_dropped_declaration_760(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
 
-    class _Platform:
-        def parse_types_from_source(self, source, **kwargs):
+    class _Container:
+        def parse_types_from_source(self, source, filename, **kwargs):
             names = [name for name in ("widget_cfg_t",) if name in source]
-            return _ParseResult(types={name: f"struct {name}" for name in names})
+            return _source_result(types={name: f"struct {name}" for name in names})
 
     class _PartialBV(_FakeBV):
         def __init__(self):
             super().__init__()
-            self.platform = _Platform()
+            self.platform = types.SimpleNamespace(type_container=_Container())
             self.defined: list[tuple[str, object]] = []
 
         def get_type_by_name(self, name):
@@ -240,11 +298,11 @@ def _declare_probe_bv(monkeypatch, *, good=("widget_a_t", "widget_b_t"),
     parse on its own.
     """
 
-    class _Platform:
-        def parse_types_from_source(self, source, **kwargs):
+    class _Container:
+        def parse_types_from_source(self, source, filename, **kwargs):
             if raise_when is not None and raise_when(source):
                 raise SyntaxError(f"cannot parse {source!r} alone")
-            return _ParseResult(
+            return _source_result(
                 types={name: _FakeType(name, width=4, members=[])
                        for name in good if name in source},
                 variables={name: "int" for name in variables if name in source},
@@ -254,7 +312,7 @@ def _declare_probe_bv(monkeypatch, *, good=("widget_a_t", "widget_b_t"),
     class _DeclareBV(_FakeBV):
         def __init__(self):
             super().__init__()
-            self.platform = _Platform()
+            self.platform = types.SimpleNamespace(type_container=_Container())
             self.defined: list[str] = []
             self.types_defined: dict[str, object] = {}
 
@@ -450,6 +508,30 @@ def test_types_declare_allows_a_fragment_that_depends_on_an_earlier_one_760(monk
     assert set(result["defined_types"]) == {"widget_inner_t", "widget_outer_t"}
 
 
+@pytest.mark.parametrize("source_path", [None, "/tmp/example.h"])
+def test_live_fragment_probe_does_not_import_a_library_namesake_1058(monkeypatch, source_path):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeBV()
+    declaration = "typedef int sigset_t; struct Local { sigset_t s; };"
+    imports = []
+
+    def parse(source, *, import_dependencies=True, **kwargs):
+        if declaration in source:
+            return _ParseResult(types={"sigset_t": "int32_t", "Local": "struct Local"})
+        if "struct Local" in source:
+            if not import_dependencies:
+                raise SyntaxError("cannot resolve sigset_t in isolation")
+            imports.append("__sigset_t")
+        return _ParseResult(types={"sigset_t": "int32_t"})
+
+    bv.parse_types_from_string = parse
+    result = instance._op_types_declare(
+        bv, {"op": "types_declare", "declaration": declaration, "source_path": source_path})
+    assert set(result["defined_types"]) == {"Local", "sigset_t"}
+    assert not imports
+
+
 def test_declared_types_verifier_rejects_an_empty_apply_result(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
@@ -474,14 +556,14 @@ def test_op_types_declare_uses_canonical_defined_type_text(monkeypatch):
         ],
     )
 
-    class _Platform:
-        def parse_types_from_source(self, source, **kwargs):
-            return _ParseResult(types={"DamageGaugeController": raw_type})
+    class _Container:
+        def parse_types_from_source(self, source, filename, **kwargs):
+            return _source_result(types={"DamageGaugeController": raw_type})
 
     class _CanonicalizingBV(_FakeBV):
         def __init__(self):
             super().__init__()
-            self.platform = _Platform()
+            self.platform = types.SimpleNamespace(type_container=_Container())
 
         def parse_types_from_string(self, declaration, **_):
             raise AssertionError("string parser should not be used when source parsing succeeds")
@@ -809,6 +891,29 @@ def test_parse_type_or_hint_accepts_tag_keyword_and_backticks_on_namespaced_type
     assert "struct `ns::demo::Foo`" in excinfo.value.message
 
 
+def test_demangler_only_library_collision_refuses_before_import_or_override_1102(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x401000, "check")
+    bv = _FakeBV(functions=[fn])
+    bv.get_type_id = lambda key: 'demangle:["std","string"]' if str(key) == "std::string" else ""
+    bv.type_libraries = [types.SimpleNamespace(
+        get_named_type=lambda key: _FakeType("class std::string") if str(key) == "std::string" else None)]
+    imports = []
+
+    def importing_parser(text, **kwargs):
+        imports.append("std::string_1")
+        return "int32_t(class std::string_1* path)", None
+
+    bv.parse_type_string = importing_parser
+    with pytest.raises(bridge.OperationFailure) as exc:
+        instance._op_set_prototype(bv, {"op": "set_prototype", "identifier": "check",
+                                        "prototype": "int check(class `std::string`* path)"})
+    assert exc.value.status == "invalid_request"
+    assert "refusing a duplicate library import" in exc.value.message
+    assert not imports and not fn.has_user_type
+
+
 def test_type_parse_failure_names_the_existing_spelling(monkeypatch):
     """#962: `unknown type name 'mtx_t'` on a view whose `mtx_t` is a UNION tag
     (C does not make a tag a type name) and `undeclared identifier 'ns'` for a
@@ -831,6 +936,111 @@ def test_type_parse_failure_names_the_existing_spelling(monkeypatch):
     assert "count_t" not in hint
     # A diagnostic that names no type yields no hint (the generic advice stays).
     assert me._type_spelling_hint(bv, "struct P { int x }", "error: expected ';'") == ""
+
+
+def test_flat_namesake_cannot_verify_a_scoped_definition_1102(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _FakeBV()
+    name = "ns::Widget"
+    widget = _FakeType("struct Widget", width=4, members=[_FakeMember(0, "a", "int")])
+    bv.parse_types_from_string = lambda *a, **kw: _ParseResult(types={name: widget})
+    row = instance._op_types_declare(
+        bv, {"op": "types_declare", "declaration": f"struct `{name}` {{ int a; }};"})
+    bv.get_type_by_name = lambda key: widget if key == name else None
+    assert instance._verify_operation(bv, row)["status"] == "verification_failed"
+
+
+def test_scoped_library_reference_is_not_defined_as_a_stub_1102(monkeypatch):
+    import ctypes
+
+    me = _load_bridge(monkeypatch).mutation_engine
+    bv = _FakeBV()
+    name = "ns::Box<other::Tag>"
+    parts = ["ns", "Box<other::Tag>"]
+    ty = _FakeType("class Box", width=16)
+    lib = types.SimpleNamespace(get_named_type=lambda key: ty if getattr(key, "name", None) == parts else None)
+    bv.type_libraries = [lib]
+    bv.get_type_id = lambda key: ""
+    ref = _FakeType(name, type_class="NamedTypeReferenceClass")
+    ref.name = me.bn.QualifiedName(name)
+    ref.named_type_class = "class"
+    ref.ntr_handle = ctypes.pointer(ctypes.c_int())
+    holder = _FakeType("struct Holder", width=16, members=[
+        _FakeMember(0, "first", ref), _FakeMember(8, "second", ref)])
+    decl = f"struct Holder {{ class `{name}` *first, *second; }};"
+    kept, referenced, created = me._drop_references_to_existing_types(
+        None, bv, decl, [("Holder", holder), (name, _FakeType("class", members=[]))])
+    assert kept == [("Holder", holder)] and referenced == [name] and not created
+    assert me._import_referenced_library_types(bv, kept, apply=False) == [name]
+    assert not bv._qualified_types
+
+    def import_type(key, library):
+        assert library is lib
+        bv.define_user_type(key, library.get_named_type(key))
+
+    bv.import_library_type = import_type
+    me._import_referenced_library_types(bv, kept)
+    assert bv.get_type_by_name(me.bn.QualifiedName(parts)) is ty
+    assert bv.get_type_by_name(name) is None
+    assert not me._import_referenced_library_types(bv, kept)
+
+    replacements = []
+
+    def replace(old, key):
+        replacements.append(key.name)
+        return holder
+
+    monkeypatch.setattr(me.bn, "Type", types.SimpleNamespace(
+        named_type_reference=lambda kind, key, type_id: key), raising=False)
+    holder.with_replaced_named_type_reference = replace
+    me._scope_type_references(bv, holder)
+    assert replacements == [parts]
+
+
+def test_rollback_clears_only_new_dangling_components_1102(monkeypatch):
+    me = _load_bridge(monkeypatch).mutation_engine
+    bv = _FakeBV()
+    scoped = me.bn.QualifiedName(["ns", "Ghost"])
+    flat = me.bn.QualifiedName(["ns::Ghost"])
+    bv.type_names = {scoped}
+    baseline = me._TypeBaseline(me._view_type_names(bv), {"old"})
+    bv.type_names.add(flat)
+    ids = {scoped: "old", flat: "new"}
+    bv.get_type_id = ids.get
+    bv.get_type_by_id = lambda ident: None
+    monkeypatch.setattr(me.bn, "Type", types.SimpleNamespace(void=object), raising=False)
+    bv.define_type = lambda ident, key, ty: bv.define_user_type(key, ty)
+    bv.undefine_type = lambda ident: bv.type_names.remove(next(k for k in ids if ids[k] == ident))
+    me._clear_dangling_type_names(bv, baseline)
+    assert bv.type_names == {scoped}
+
+
+def test_declare_registers_template_components_and_counts_binding_only_changes_1100(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    me = bridge.mutation_engine
+    name = "ns::Box<other::Tag>"
+    bv = _FakeBV()
+    box = _FakeType(f"struct {name}", width=4, members=[_FakeMember(0, "value", "int32_t")])
+    bv.parse_types_from_string = lambda *a, **kw: _ParseResult(types={name: box})
+    result = instance._op_types_declare(
+        bv, {"op": "types_declare", "declaration": f"struct `{name}` {{ int value; }};"})
+    assert bv.get_type_by_name(me.bn.QualifiedName(["ns", "Box<other::Tag>"])) is box
+    assert bv.get_type_by_name(name) is None
+    assert instance._verify_operation(bv, result)["status"] == "verified"
+    ref = _FakeType(f"struct {name}", type_class="NamedTypeReferenceClass")
+    ref.name = me.bn.QualifiedName(["ns", "Box<other::Tag>"])
+    ref.type_id = "old"
+    member = _FakeMember(0, "value", ref)
+    bv.types["Record"] = _FakeType("struct Record", width=4, members=[member])
+    ops = [{"op": "struct_field_set", "struct_name": "Record"}]
+    before = me._capture_type_snapshots(instance.ctx, bv, ops)
+    ref.type_id = "new"
+    after = me._capture_type_snapshots(instance.ctx, bv, ops)
+    diffs = me._diff_type_snapshots(instance.ctx, before, after)
+    row = {"op": "types_declare", "status": "noop", "defined_types": {"Record": "struct Record"}}
+    assert me._annotate_operation_results(instance.ctx, [row], diffs)[0]["status"] == "verified"
 
 
 def test_declaration_references_to_existing_types_are_not_redefined(monkeypatch):
@@ -878,7 +1088,7 @@ def test_function_pointer_parameter_tags_are_references_not_void_types(monkeypat
     forward_stub = _FakeType("struct", width=0, members=[])
     parses = []
 
-    def parse_types_from_string(text):
+    def parse_types_from_string(text, **kwargs):
         parses.append(text)
         return types.SimpleNamespace(types={"Leaf": forward_stub}, variables={}, functions={})
 
@@ -1652,7 +1862,7 @@ def test_preview_parse_imports_nothing_and_names_what_bn_refused_1012(monkeypatc
     bv.type_libraries = [_Library()]
     calls = []
 
-    def parse_types_from_string(text, **kwargs):
+    def parse_types_from_string(text, *, options=None, include_dirs=None, **kwargs):
         calls.append(kwargs)
         if kwargs.get("import_dependencies") is False:
             raise SyntaxError("warning: <unknown>: Parse succeeded, but parsed types reference "
