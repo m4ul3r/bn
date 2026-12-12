@@ -266,6 +266,49 @@ def test_exports_text_states_the_collapsed_duplicate_records(fake_transport, cap
         "Total exports: 1 (3 duplicate symbol record(s) collapsed)")
 
 
+@pytest.mark.parametrize("mode", [["--count"], ["list", "--limit", "1"]])
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_exports_refuses_legacy_totals(fake_transport, capsys, mode, fmt):
+    # Two copies of the same definition can straddle a page boundary.
+    payload = {"count": 2} if "--count" in mode else {
+        "items": [{"name": "on_packet", "raw_name": "on_packet",
+                   "address": "0x1000", "kind": "function"}],
+        "offset": 0, "limit": 1, "returned": 1, "has_more": True,
+    }
+    fake_transport({"list_exports": {"ok": True, "result": {
+        "kind": "exports", "total": 2, **payload}}})
+
+    assert bn.cli.main(["exports", *mode, "-t", "sample", "--format", fmt]) == 2
+    captured = capsys.readouterr()
+    if fmt == "json":
+        envelope = json.loads(captured.out)
+        assert not {"count", "total", "items"} & envelope.keys()
+        error = envelope["error"]
+    else:
+        assert not captured.out
+        error = captured.err
+    assert "unique exports" in error and "session restart" in error
+
+
+def test_exports_fanout_rejects_only_legacy_counts(monkeypatch, capsys):
+    def reply(op, *, target=None, **kwargs):
+        if op == "list_targets":
+            return {"result": [{"target_id": "old"}, {"target_id": "current"}]}
+        assert op == "list_exports"
+        result = {"kind": "exports", "count": 2, "total": 2}
+        if target == "current":
+            result["duplicates_collapsed"] = 0
+        return {"ok": True, "result": result}
+
+    monkeypatch.setattr(bn.cli, "send_request", reply)
+    assert bn.cli.main(["exports", "--count", "--all-targets", "--format", "json"]) == 0
+    survey = json.loads(capsys.readouterr().out)
+    assert survey["ok_count"] == 1
+    old, current = survey["instances"]
+    assert not old["ok"] and "result" not in old and "session restart" in old["error"]
+    assert current["ok"] and current["result"]["count"] == 2
+
+
 def test_exports_list_alias_routes_to_export_enumerator(fake_transport, capsys):
     calls = fake_transport(
         {
@@ -273,6 +316,7 @@ def test_exports_list_alias_routes_to_export_enumerator(fake_transport, capsys):
                 "ok": True,
                 "result": {
                     "items": [],
+                    "duplicates_collapsed": 0,
                     "offset": 0,
                     "returned": 0,
                     "total": 0,
@@ -1497,7 +1541,10 @@ def test_count_siblings_alone_still_count_872(fake_transport, argv, label, op):
     # a slice flag, so a bare --count must still reach the bridge with
     # count_only set. A guard that broke the feature it protects is worse
     # than the silent drop it replaced.
-    calls = fake_transport({op: {"ok": True, "result": {"count": 3, "total": 3}}})
+    result = {"count": 3, "total": 3}
+    if op == "list_exports":
+        result["duplicates_collapsed"] = 0
+    calls = fake_transport({op: {"ok": True, "result": result}})
 
     bn.cli.main(["-i", "fake", "-t", "t.bndb", *argv])
 
@@ -2379,7 +2426,10 @@ def test_estimate_output_preflights_a_large_read_796(fake_transport, capsys):
 ])
 def test_aggregate_estimate_omits_slice_advice(argv, op, fake_transport, capsys):
     """#1125: an aggregate refuses paging and has no smaller window."""
-    fake_transport({op: {"ok": True, "result": {"count": 3, "total": 3}}})
+    result = {"count": 3, "total": 3}
+    if op == "list_exports":
+        result["duplicates_collapsed"] = 0
+    fake_transport({op: {"ok": True, "result": result}})
     assert bn.cli.main([*argv, "--estimate-output", "--format", "json",
                         "--target", "active"]) == 0
     estimate = json.loads(capsys.readouterr().out)
@@ -2453,6 +2503,7 @@ _ESTIMATE_ARG_VALUES = {
 _ESTIMATE_STUB = {"ok": True, "result": {
     "kind": "probe", "items": [], "total": 0, "offset": 0, "limit": 10,
     "returned": 0, "has_more": False, "count": 0, "hex": "41414141",
+    "duplicates_collapsed": 0,
     "text": "probe\n", "name": "probe", "address": "0x401000",
 }}
 

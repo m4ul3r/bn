@@ -1488,9 +1488,12 @@ def test_fanout_keeps_eligible_group_and_child_surveys(
         command, child, op, flag, fake_transport, monkeypatch, capsys):
     monkeypatch.setattr(bn.cli, "list_instances", lambda: [types.SimpleNamespace(instance_id="a")])
     monkeypatch.setattr(bn.cli, "instance_selector", lambda inst: inst.instance_id)
+    page = {"items": [], "total": 0}
+    if op == "list_exports":
+        page["duplicates_collapsed"] = 0
     fake_transport({
         "list_targets": {"result": [{"target_id": "one"}, {"target_id": "two"}]},
-        op: {"result": {"items": [], "total": 0}},
+        op: {"result": page},
     })
 
     assert bn.cli.main([command, flag, *child, "--format", "json"]) == 0

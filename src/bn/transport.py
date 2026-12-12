@@ -1919,6 +1919,16 @@ def unwrap_result(response: Any, op: str) -> Any:
             f"determined. Compare the bridge and CLI builds with `bn doctor`."
         )
     result = response["result"]
+    if op == "list_exports":
+        # Older bridges count symbol records. Neither a page nor a scalar
+        # count lets the CLI reconstruct the number of unique definitions.
+        collapsed = result.get("duplicates_collapsed") if isinstance(result, dict) else None
+        if type(collapsed) is not int or collapsed < 0:
+            raise BridgeError(
+                "Cannot verify unique exports: the bridge returned no valid "
+                "`duplicates_collapsed` count. Restart the bridge with "
+                "`bn session restart <instance>` or restart Binary Ninja for the GUI."
+            )
     # Normalize only known target slots, before rendering text, JSON or
     # recovery commands (#1115). Never rewrite arbitrary data from py exec.
     if op == "list_targets":
