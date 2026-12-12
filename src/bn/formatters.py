@@ -6153,6 +6153,31 @@ def _overlap_listing(overlaps: Sequence[dict[str, Any]]) -> str:
     return ", ".join(_one(o) for o in overlaps)
 
 
+def _mutation_failure_banner(value: dict[str, Any], failed: Sequence[dict[str, Any]],
+                             *, preview: bool) -> str:
+    """Report the failed phase without assuming a rollback took place."""
+    reverted = _flag_field(value, "rolled_back")
+    prefix = "preview " if preview else ""
+    if reverted is False or any(row["status"] == "rollback_failed" for row in failed):
+        return f"{prefix}rollback failed: the view may be left modified"
+    if reverted is None:
+        return "preview failed" if preview else "mutation failed"
+
+    head = f"{prefix}rolled back"
+    phase = _text_value(value, "failure_phase")
+    if phase is None and _field_list(value, "kept_library_imports"):
+        # An import alone can fail a preview without an apply or readback
+        # failure, and those imports survive even a successful undo.
+        return "preview failed: library imports retained" if preview else "mutation failed: library imports retained"
+    if phase is None and failed:
+        # Standalone function creation and older bridges only have statuses.
+        phase = ("verification" if any(row["status"] == "verification_failed" for row in failed)
+                 else "apply")
+    if phase == "verification":
+        return f"{head}: verification failed" if preview else f"{head}: live verification failed"
+    return f"{head}: apply failed" if phase == "apply" else head
+
+
 @_discloses
 def _render_mutation_text(value: Any, *, full_diffs: bool = False) -> str:
     if not isinstance(value, dict):
@@ -6168,14 +6193,7 @@ def _render_mutation_text(value: Any, *, full_diffs: bool = False) -> str:
 
     if not success or failed:
         if not committed:
-            # Only claim a rollback we actually performed. When rolled_back is
-            # explicitly False the revert failed and the view may be modified --
-            # saying "rolled back" there contradicts the honest message and
-            # re-states the very symptom #117 set out to fix.
-            if value.get("rolled_back") is False:
-                lines.append("rollback failed: the view may be left modified")
-            else:
-                lines.append("rolled back: live verification failed")
+            lines.append(_mutation_failure_banner(value, failed, preview=preview))
         # A non-string `message` (a dict/list from a malformed or future bridge
         # result) reached `"\n".join` and raised, so one wrong-typed field cost
         # every line of the failure report above it. Dump it instead (#619).

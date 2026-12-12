@@ -2904,6 +2904,7 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
                 "preview": preview,
                 "success": False,
                 "committed": False,
+                "failure_phase": "apply",
                 "rolled_back": reverted,
                 "message": message,
                 "results": _mark_unverified_results(ctx, results, result_note, status=result_status)
@@ -3080,6 +3081,10 @@ def _apply_batch(ctx, selector: str | None, preview: bool, operations: list[dict
                 # present regardless of outcome.
                 "rolled_back": restored if (preview or failed) else False,
             }
+            if failed:
+                # A verifier can raise any OperationFailure, including an
+                # unsupported request. Its status alone cannot name the phase.
+                result["failure_phase"] = "verification"
             if proto_residue:
                 # Structured disclosure of the unclearable has_user_type override, in
                 # addition to success:false / rolled_back:false (#630).

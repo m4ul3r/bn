@@ -1266,7 +1266,11 @@ def test_symbol_rename_verification_failure_returns_nonzero(monkeypatch, capsys)
 
     assert rc == 3
     output = capsys.readouterr().out
-    assert "rolled back" in output
+    # A legacy reply has a message but no structured rollback outcome.
+    # Preserve its explanation without inventing a successful revert.
+    assert output.splitlines()[:2] == [
+        "mutation failed", "Rolled back because live-session verification failed.",
+    ]
     assert "failed: rename_symbol" in output
     assert "[verification_failed]" in output
     assert 'requested: {"identifier": "sub_401000"' in output
@@ -3522,6 +3526,54 @@ def test_render_mutation_text_does_not_claim_rollback_when_revert_failed():
     # the op renders under 'failed:', not as a bare '[verified]'
     assert "failed: " in out
     assert "[verified]" not in out
+
+
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("status", ["unsupported", "invalid_request", "internal_error"])
+def test_verbose_refusal_names_apply_before_verification(fake_transport, capsys, status, preview):
+    message = "Rolled back before post-state verification because an operation failed to apply."
+    fake_transport({"rename_symbol": {"ok": True, "result": {
+        "success": False, "preview": preview, "committed": False, "rolled_back": True,
+        "message": message, "results": [{"op": "rename_symbol", "status": status}],
+    }}})
+    args = ["symbol", "rename", "-t", "sample", "entry", "load_record", "--verbose"]
+    if preview:
+        args.append("--preview")
+    assert bn.cli.main(args) == 3
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:2] == [("preview " if preview else "") + "rolled back: apply failed", message]
+
+
+def test_preview_verification_failure_does_not_claim_live_change():
+    from bn import formatters
+    value = {
+        "success": False, "preview": True, "committed": False, "rolled_back": True,
+        "failure_phase": "verification",
+        "results": [{"op": "rename_symbol", "status": "unsupported"}],
+    }
+    assert formatters._render_mutation_text(value).splitlines()[0] == (
+        "preview rolled back: verification failed")
+
+
+def test_retained_import_only_preview_failure_does_not_blame_apply_or_readback():
+    from bn import formatters
+    value = {
+        "success": False, "preview": True, "committed": False, "rolled_back": True,
+        "kept_library_imports": ["Count"],
+        "results": [{"op": "types_declare", "status": "unsupported"}],
+    }
+    assert formatters._render_mutation_text(value).splitlines()[0] == (
+        "preview failed: library imports retained")
+
+
+@pytest.mark.parametrize(("status", "banner"), [
+    ("rollback_failed", "rollback failed: the view may be left modified"),
+    ("unsupported", "mutation failed"),
+])
+def test_missing_rollback_outcome_never_implies_clean_revert(status, banner):
+    from bn import formatters
+    value = {"success": False, "results": [{"op": "rename_symbol", "status": status}]}
+    assert formatters._render_mutation_text(value).splitlines()[0] == banner
 
 
 def test_render_mutation_text_still_reports_clean_rollback():
