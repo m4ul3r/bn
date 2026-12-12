@@ -2543,13 +2543,19 @@ def _instance_clear(args: argparse.Namespace) -> int:
 
 
 @command("instance", "gc",
-         help="Reap dead instances' cache files (use -i ID to limit cleanup to one instance)", fmt="text")
+         help="Reap dead instances' cache files (preview with --dry-run; limit to one with -i ID)",
+         fmt="text",
+         args=[arg("--dry-run", action="store_true",
+                   help="List the cache files that would be removed without deleting anything")])
 def _instance_gc(args: argparse.Namespace) -> int:
     # CLI-side maintenance: purge cache litter left by crashed/long-gone bridges
     # (the lazy liveness sweep keeps .log breadcrumbs forever) without touching
     # any live instance or the shared spawn lock (#80).
-    result: Any = cli.gc_instances(getattr(args, "instance", None))
-    cli._emit_result(args, result, text_renderer=_render_instance_gc_text, stem="instance-gc")
+    result = cli.gc_instances(args.instance, dry_run=args.dry_run)
+    cli._emit_result(
+        args, result, text_renderer=_render_instance_gc_text, stem="instance-gc",
+        allow_spill=not args.dry_run,
+    )
     return 0
 
 

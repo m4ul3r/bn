@@ -441,13 +441,36 @@ def test_gc_instances_removes_dead_logs_and_orphans_keeps_live(tmp_path, monkeyp
         "pid": os.getpid(), "socket_path": str(live_sock), "instance_id": "live",
         "plugin_name": "bn_agent_bridge", "plugin_version": "0",
     }), encoding="utf-8")
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: path == live_sock)
 
     # The active spawn lock must never be reaped.
     spawn_lock = inst_dir / ".spawn.lock"
-    spawn_lock.write_text("", encoding="utf-8")
+    spawn_lock.write_text("do not truncate", encoding="utf-8")
 
     try:
+        def snapshot():
+            return {p: (st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+                    for p in inst_dir.iterdir() for st in (p.lstat(),)}
+
+        before = snapshot()
+        preview = gc_instances(dry_run=True)
+        assert preview["dry_run"] is True
+        assert preview["live_instances"] == 1
+        assert preview["removed"] == []
+        assert all(preview[key] == 0 for key in (
+            "registries_purged", "logs_removed", "sockets_removed", "last_used_removed",
+        ))
+        assert preview["candidate_count"] == 6
+        assert set(preview["candidates"]) == {
+            str(p) for p in (dead_reg, dead_log, dead_sock, dead_last_used, orphan_log, orphan_sock)
+        }
+        assert snapshot() == before
+        live_server.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            live_server.accept()
+        assert spawn_lock.read_text() == "do not truncate"
         result = gc_instances()
+        assert result["removed"] == preview["candidates"]
     finally:
         live_server.close()
 
@@ -467,15 +490,18 @@ def test_gc_instances_removes_dead_logs_and_orphans_keeps_live(tmp_path, monkeyp
     assert result["live_instances"] == 1
     assert result["registries_purged"] == 1          # dead.json
     assert result["logs_removed"] == 2               # dead.log + longgone.log
-    assert result["sockets_removed"] == 1            # longgone.sock (dead.sock swept by liveness)
+    assert result["sockets_removed"] == 2            # dead.sock + longgone.sock
     assert result["last_used_removed"] == 1           # dead.last_used
 
 
 def test_gc_instances_on_empty_or_missing_dir_is_noop(tmp_path, monkeypatch):
     monkeypatch.setenv("BN_CACHE_DIR", str(tmp_path / "fresh"))
+    preview = gc_instances(dry_run=True)
+    assert preview["candidates"] == [] and preview["removed"] == []
+    assert not (tmp_path / "fresh").exists()
     result = gc_instances()
     assert result == {
-        "live_instances": 0, "registries_purged": 0, "logs_removed": 0,
+        "dry_run": False, "live_instances": 0, "registries_purged": 0, "logs_removed": 0,
         "sockets_removed": 0, "last_used_removed": 0, "removed": [],
     }
 
@@ -496,12 +522,210 @@ def test_gc_instances_keeps_siblings_of_unparseable_registry(tmp_path, monkeypat
     bad_last_used = inst_dir / "weird.last_used"
     bad_last_used.write_text("1700000000.0", encoding="utf-8")
 
+    assert gc_instances(dry_run=True)["candidates"] == []
+    assert not (inst_dir / ".spawn.lock").exists()
     result = gc_instances()
 
     assert bad_reg.exists() and bad_log.exists() and bad_sock.exists()
     assert bad_last_used.exists()
     assert result["logs_removed"] == 0 and result["sockets_removed"] == 0
     assert result["last_used_removed"] == 0
+
+
+def test_gc_dry_run_unknown_binding_does_not_connect_to_another_listener(tmp_path, monkeypatch):
+    monkeypatch.setenv("BN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: None)
+    directory = instances_dir()
+    directory.mkdir()
+    registry = directory / "old.json"
+    log = directory / "old.log"
+    log.write_text("keep")
+    sock = directory / "other.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(sock))
+        listener.listen(1)
+        listener.setblocking(False)
+        registry.write_text(json.dumps({
+            "pid": 123, "instance_id": "old", "socket_path": str(sock),
+        }))
+        preview = gc_instances("old", dry_run=True)
+        assert preview["uncertain_registries"] == [str(registry)]
+        assert preview["live_instances"] == 0
+        assert preview["candidates"] == [] and preview["removed"] == []
+        assert registry.exists() and log.read_text() == "keep"
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux requires write access to connect")
+def test_gc_dry_run_unwritable_stale_socket_keeps_siblings(tmp_path, monkeypatch):
+    if os.geteuid() == 0:
+        refuse_silent_skip("root bypasses socket permissions; run as a non-root user")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BN_CACHE_DIR", "c")
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    # A missing or inconclusive kernel listing would mask the permission check.
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: False)
+    directory = instances_dir()
+    directory.mkdir(parents=True)
+    registry = directory / "old.json"
+    sock = directory / "old.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+        stale.bind(str(sock))
+    sock.chmod(0o400)
+    registry.write_text(json.dumps({
+        "pid": 123, "instance_id": "old", "socket_path": str(sock),
+    }))
+    log = directory / "old.log"
+    log.write_text("keep")
+    last_used = directory / "old.last_used"
+    last_used.write_text("1700000000.0")
+
+    with monkeypatch.context() as passive:
+        passive.setattr(socket.socket, "connect", lambda *_: pytest.fail("preview connected"))
+        preview = gc_instances("old", dry_run=True)
+    assert preview["uncertain_registries"] == [str(registry)]
+    assert preview["candidates"] == [] and preview["removed"] == []
+    assert gc_instances("old")["removed"] == preview["candidates"]
+    assert registry.exists() and sock.is_socket()
+    assert log.read_text() == "keep" and last_used.read_text() == "1700000000.0"
+
+
+def test_gc_dry_run_long_alias_cannot_predict_connection_refusal(tmp_path, monkeypatch):
+    from bn.paths import socket_path_budget
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: False)
+    directory = Path("c/instances")
+    directory.mkdir(parents=True)
+    sock = directory / "old.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+        stale.bind(str(sock))
+    (directory / "old.log").write_text("diagnostic")
+    (directory / "old.json").write_text(json.dumps({
+        "pid": 123, "instance_id": "old", "socket_path": str(sock),
+    }))
+    # The bridge used a short relative spelling. GC sees a spelling too
+    # long to connect to, so no refused connection can establish staleness.
+    alias = tmp_path / ("a" * socket_path_budget())
+    alias.symlink_to(tmp_path / "c", target_is_directory=True)
+    monkeypatch.setenv("BN_CACHE_DIR", str(alias))
+    preview = gc_instances(dry_run=True)
+    assert preview["uncertain_registries"] == [str(bridge_registry_path("old"))]
+    assert preview["candidates"] == []
+    assert gc_instances()["removed"] == []
+    assert {p.name for p in directory.glob("old.*")} == {"old.json", "old.log", "old.sock"}
+
+
+def test_gc_dry_run_unbound_symlink_may_reach_a_listener(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BN_CACHE_DIR", "c")
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    directory = instances_dir()
+    directory.mkdir(parents=True)
+    registry = bridge_registry_path("old")
+    endpoint = directory / "other.sock"
+    alias = directory / "old.sock"
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: path == endpoint)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(endpoint))
+        listener.listen(1)
+        listener.setblocking(False)
+        alias.symlink_to(endpoint.name)
+        registry.write_text(json.dumps({
+            "pid": 123, "instance_id": "old", "socket_path": str(alias),
+        }))
+        preview = gc_instances("old", dry_run=True)
+        assert preview["uncertain_registries"] == [str(registry)]
+        assert preview["candidates"] == []
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+        assert gc_instances("old")["removed"] == []
+        assert registry.exists() and alias.is_symlink()
+
+
+def test_gc_dry_run_no_kernel_listing_keeps_fixed_pair_uncertain(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BN_CACHE_DIR", "c")
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    monkeypatch.setattr("bn.socket_evidence._LISTING", tmp_path / "unavailable")
+    registry = bridge_registry_path()
+    registry.parent.mkdir()
+    sock = registry.with_suffix(".sock")
+    sock.touch()
+    registry.write_text(json.dumps({"pid": 123, "socket_path": str(sock)}))
+    preview = gc_instances(dry_run=True)
+    assert preview["uncertain_registries"] == [str(registry)]
+    assert preview["candidates"] == []
+    assert registry.exists() and sock.exists()
+
+
+@pytest.mark.parametrize("alias", ["relative", "symlink"])
+def test_gc_recognizes_fixed_socket_under_cache_alias(tmp_path, monkeypatch, alias):
+    cache = tmp_path / "c"
+    cache.mkdir()
+    monkeypatch.setenv("BN_CACHE_DIR", str(cache))
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: False)
+    registry = bridge_registry_path()
+    sock = registry.with_suffix(".sock")
+    sock.touch()
+    registry.write_text(json.dumps({"pid": 123, "socket_path": str(sock)}))
+    monkeypatch.chdir(tmp_path)
+    if alias == "symlink":
+        link = tmp_path / "alias"
+        link.symlink_to(cache, target_is_directory=True)
+        monkeypatch.setenv("BN_CACHE_DIR", str(link))
+    else:
+        monkeypatch.setenv("BN_CACHE_DIR", cache.name)
+
+    preview = gc_instances(dry_run=True)
+    assert {Path(p).resolve() for p in preview["candidates"]} == {registry, sock}
+    assert registry.exists() and sock.exists()
+    assert gc_instances()["removed"] == preview["candidates"]
+    assert not registry.exists() and not sock.exists()
+
+
+@pytest.mark.parametrize("other_parent", [False, True])
+def test_gc_does_not_adopt_symlink_to_fixed_socket(tmp_path, monkeypatch, other_parent):
+    monkeypatch.setenv("BN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: False)
+    registry = bridge_registry_path()
+    sock = registry.with_suffix(".sock")
+    sock.touch()
+    foreign = tmp_path / "other" / sock.name if other_parent else tmp_path / "other.sock"
+    foreign.parent.mkdir(exist_ok=True)
+    foreign.symlink_to(sock)
+    registry.write_text(json.dumps({"pid": 123, "socket_path": str(foreign)}))
+
+    preview = gc_instances(dry_run=True)
+    assert preview["uncertain_registries"] == [str(registry)]
+    assert preview["candidates"] == []
+    assert gc_instances()["removed"] == [str(registry)]
+    assert sock.exists() and foreign.is_symlink()
+
+
+def test_gc_dry_run_includes_stale_fixed_pair_without_lazy_purge(tmp_path, monkeypatch):
+    monkeypatch.setenv("BN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: False)
+    registry = bridge_registry_path()
+    sock = registry.with_suffix(".sock")
+    sock.touch()
+    document = json.dumps({"pid": 123, "socket_path": str(sock)})
+    registry.write_text(document)
+
+    preview = gc_instances(dry_run=True)
+    assert preview["candidates"] == [str(registry), str(sock)]
+    assert registry.read_text() == document and sock.exists()
+    assert not instances_dir().exists()
+    report = gc_instances()
+    assert report["removed"] == preview["candidates"]
+    assert report["registries_purged"] == report["sockets_removed"] == 1
+    assert not registry.exists() and not sock.exists()
 
 
 def test_gc_holds_spawn_lock_so_it_cannot_reap_an_in_flight_spawn(tmp_path, monkeypatch):

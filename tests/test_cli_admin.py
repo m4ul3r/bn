@@ -3962,6 +3962,7 @@ def test_instance_gc_never_sweeps_another_instances_files(tmp_session, monkeypat
     directory = transport.instances_dir()
     directory.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(transport, "_process_running", lambda pid: False)
+    monkeypatch.setattr(transport, "path_has_bound_socket", lambda path: False)
     other_socket = directory / "second.sock"
     other_socket.touch()
     for name in ("first", "second"):
@@ -3978,9 +3979,20 @@ def test_instance_gc_never_sweeps_another_instances_files(tmp_session, monkeypat
         monkeypatch.setenv("BN_INSTANCE", "first")
     else:
         bn.session_state.update(instance_id="first")
+    before = _install_disk_snapshot(directory)
+    assert bn.cli.main([*argv, "--dry-run"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["dry_run"] is True
+    assert preview["instance_id"] == "first"
+    assert preview["candidate_count"] == 3
+    assert preview["removed"] == []
+    assert _install_disk_snapshot(directory) == before
+
     assert bn.cli.main(argv) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["instance_id"] == "first"
+    assert report["dry_run"] is False
+    assert report["removed"] == preview["candidates"]
     assert set(report["removed"]) == {
         str(directory / f"first.{ext}") for ext in ("json", "log", "last_used")
     }
@@ -3988,6 +4000,68 @@ def test_instance_gc_never_sweeps_another_instances_files(tmp_session, monkeypat
     assert {p.name for p in directory.glob("second.*")} == {
         "second.json", "second.sock", "second.log", "second.last_used",
     }
+
+
+def test_instance_gc_dry_run_text_names_candidates_without_reaping(tmp_session, capsys):
+    directory = tmp_session / "instances"
+    directory.mkdir(exist_ok=True)
+    log = directory / "worker.log"
+    log.write_text("diagnostic")
+    assert bn.cli.main(["-i", "worker", "instance", "gc", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "gc (worker): dry run, would remove 1 file" in out
+    assert str(log) in out and "reaped" not in out
+    assert log.read_text() == "diagnostic"
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("explicit_out", [False, True])
+def test_instance_gc_dry_run_never_spills_or_prunes(
+    tmp_session, monkeypatch, capsys, fmt, explicit_out,
+):
+    monkeypatch.setenv("BN_SPILL_TOKENS", "1")
+    monkeypatch.setenv("BN_SPILL_RETENTION_DAYS", "1")
+    monkeypatch.setattr("bn.output._spill_pruned", False)
+    spills = tmp_session / "spills"
+    expired = spills / "20000101" / "report.txt"
+    expired.parent.mkdir(parents=True)
+    expired.write_text("previous report")
+    before = _install_disk_snapshot(spills)
+    log = tmp_session / "instances" / "worker.log"
+    log.parent.mkdir(exist_ok=True)
+    log.write_text("diagnostic")
+    argv = ["-i", "worker", "instance", "gc", "--dry-run", "--format", fmt]
+    destination = tmp_session / "preview"
+    if explicit_out:
+        argv.extend(["--out", str(destination)])
+
+    assert bn.cli.main(argv) == 0
+    assert _install_disk_snapshot(spills) == before
+    stdout = capsys.readouterr().out
+    if explicit_out:
+        assert str(destination) in stdout
+    report = destination.read_text() if explicit_out else stdout
+    if fmt == "json":
+        assert json.loads(report)["candidates"] == [str(log)]
+    else:
+        assert "dry run" in report and str(log) in report
+
+
+def test_instance_gc_dry_run_reports_unknown_socket_binding(tmp_session, monkeypatch, capsys):
+    directory = tmp_session / "instances"
+    directory.mkdir(exist_ok=True)
+    registry = directory / "worker.json"
+    sock = directory / "worker.sock"
+    sock.touch()
+    registry.write_text(json.dumps({
+        "pid": 123, "instance_id": "worker", "socket_path": str(sock),
+    }))
+    monkeypatch.setattr("bn.transport._process_running", lambda pid: False)
+    monkeypatch.setattr("bn.transport.path_has_bound_socket", lambda path: None)
+    assert bn.cli.main(["instance", "gc", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "incomplete preview" in out and "socket binding unknown" in out
+    assert str(registry) in out and registry.exists() and sock.exists()
 
 
 def test_instance_gc_empty_selector_does_not_widen_cleanup(tmp_session, capsys):
@@ -4006,7 +4080,7 @@ def test_instance_gc_json_carries_counts(monkeypatch, capsys):
         "logs_removed": 0, "sockets_removed": 0, "last_used_removed": 0,
         "removed": [],
     }
-    monkeypatch.setattr(bn.cli, "gc_instances", lambda instance_id: summary)
+    monkeypatch.setattr(bn.cli, "gc_instances", lambda instance_id, *, dry_run: summary)
 
     rc = bn.cli.main(["instance", "gc", "--format", "json"])
 
@@ -4018,7 +4092,7 @@ def test_instance_gc_json_carries_counts(monkeypatch, capsys):
 
 def test_instance_gc_reports_summary_text(monkeypatch, capsys):
     # #80: `bn instance gc` reaps dead-instance cache litter and reports counts.
-    monkeypatch.setattr(bn.cli, "gc_instances", lambda instance_id: {
+    monkeypatch.setattr(bn.cli, "gc_instances", lambda instance_id, *, dry_run: {
         "live_instances": 2, "registries_purged": 1,
         "logs_removed": 147, "sockets_removed": 3, "last_used_removed": 2,
         "removed": ["x"],
