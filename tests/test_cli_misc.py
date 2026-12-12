@@ -21,8 +21,8 @@ from _cli_helpers import *  # noqa: F401,F403
 from test_cli_types import _must_not_hang
 
 
-NOTE = ("no library attributed: bn names a library only from a symbol-version "
-        "requirement it could match; the loader picks it at run time from DT_NEEDED")
+NOTE = ("no library attributed: bn could not match a namespace, symbol-version "
+        "requirement or unambiguous BN link; the loader picks it at run time from DT_NEEDED")
 
 
 def test_py_exec_accepts_inline_code(fake_transport):
@@ -2773,7 +2773,7 @@ def test_imports_text_names_callers_and_discloses_unversioned_imports_1037(fake_
         "items": [
             {"name": "Registry::get", "raw_name": "_ZN8Registry3getEv", "address": "0x401140",
              "kind": "function", "library": None, "namespace": "",
-             "library_note": "no library attributed: bn names a library only from a symbol-version requirement it could match; the loader picks it at run time from DT_NEEDED",
+             "library_note": NOTE,
              "code_ref_count": 9, "caller_count": 9,
              "callers": [{"address": hex(0x401200 + i * 0x10), "name": f"start_{i}",
                           "display_name": f"start_{i}"} for i in range(8)]},
@@ -2787,7 +2787,7 @@ def test_imports_text_names_callers_and_discloses_unversioned_imports_1037(fake_
         ],
         "total": 3, "offset": 0, "limit": 100, "returned": 3, "has_more": False,
         "library_unattributed": 1, "needed_libraries": ["libreg.so", "libc.so.6"],
-        "unattributed_note": "no library attributed: bn names a library only from a symbol-version requirement it could match; the loader picks it at run time from DT_NEEDED",
+        "unattributed_note": NOTE,
         "callers_cap": 8,
     }}})
     assert bn.cli.main(["imports", "--target", "active", "--with-callers"]) == 0
@@ -2839,7 +2839,7 @@ def test_imports_summary_text_states_why_imports_are_unattributed_1037(fake_tran
         "kind": "imports_summary", "total_symbols": 1,
         "needed_libraries": ["libA.so", "libc.so.6"],
         "by_library": {"(unattributed)": 1},
-        "unattributed_note": "no library attributed: bn names a library only from a symbol-version requirement it could match; the loader picks it at run time from DT_NEEDED",
+        "unattributed_note": NOTE,
         "namespaces": {"(none)": 1}, "by_kind": {"function": 1},
     }}})
     assert bn.cli.main(["imports", "--target", "active", "--summary"]) == 0

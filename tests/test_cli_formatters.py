@@ -4483,10 +4483,27 @@ def test_save_text_says_an_export_is_complete_but_not_the_targets_database():
     })
     assert out.splitlines()[0] == "saved: /out/demod.bndb"
     assert "note: a complete copy of this analysis with every change so far" in out
-    assert "a plain `bn save` writes /ro/demod.bndb" in out
+    assert "a plain `bn save` tries /ro/demod.bndb" in out
     assert "reopens /ro/demod (the raw file, without this analysis)" in out
     plain = _render_save_text({"ok": True, "saved": True, "path": "/ro/demod.bndb"})
     assert plain == "saved: /ro/demod.bndb"
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_export_text_distinguishes_the_copy_from_target_state_1058(dirty):
+    from bn.formatters import _render_save_text
+
+    out = _render_save_text({
+        "saved": True, "path": "/out/copy.bndb", "export": True,
+        "default_save_path": "/work/app.bndb", "restart_path": "/work/app.bndb",
+        "restart_path_is_database": True, "unsaved": dirty,
+    })
+    assert "complete copy" in out
+    if dirty:
+        assert "restart path is /work/app.bndb" in out
+        assert "\nunsaved: yes (`session restart` refuses" in out
+    else:
+        assert "reopens /work/app.bndb" in out and "\nunsaved: no" in out
 
 
 def test_render_session_start_text_malformed_notes_do_not_hide_link_error():
@@ -7338,6 +7355,17 @@ def test_imports_text_points_unattributed_rows_at_needed_libraries_969():
     # Nothing attributed: the section would only restate the total.
     assert "by library" not in _render_imports_summary_text(
         {"total_symbols": 3, "by_library": {"(unattributed)": 3}})
+
+
+@pytest.mark.parametrize("source", ["project_link", "external-location"])
+def test_imports_summary_only_credits_reported_links(source):
+    from bn.formatters import _render_imports_summary_text
+
+    summary = {"total_symbols": 1, "by_library": {"libwidget.so": 1},
+               "by_library_source": {source: None}}
+    assert "BN link" not in _render_imports_summary_text(summary)
+    summary["by_library_source"][source] = 1
+    assert "BN link" in _render_imports_summary_text(summary)
 
 
 def _c_unescape(text: str) -> bytes:

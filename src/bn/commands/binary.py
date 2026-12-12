@@ -378,9 +378,10 @@ def _target_close(args: argparse.Namespace) -> int:
          args=[
              arg("path", nargs="?",
                  help="Output path; a relative path resolves against the invoking shell's "
-                      "cwd, not the bridge's. Default: <binary path>.bndb (a target opened "
-                      "from a .bndb saves back to it). When that default cannot be written "
-                      "(e.g. a read-only mount) the save falls back to "
+                      "cwd, not the bridge's. Exporting a complete copy elsewhere leaves "
+                      "the target's unsaved state unchanged. Default: <binary path>.bndb "
+                      "(a target opened from a .bndb saves back to it). When that default "
+                      "cannot be written (e.g. a read-only mount) the save falls back to "
                       "<cache>/bndb/<name>.<first 16 hex of the binary's sha256>.bndb -- "
                       "<cache> is $BN_CACHE_DIR, else the user cache dir (~/.cache/bn on "
                       "Linux) -- which a later `bn load` of the same bytes restores; an "

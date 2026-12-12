@@ -15,13 +15,14 @@ from pathlib import Path
 import pytest
 
 from _bridge_fakes import *  # noqa: F401,F403
+from _project_fakes import FakeProjectFile
 
 
 # --- I2: strings filtering ---
 
 
-NOTE = ("no library attributed: bn names a library only from a symbol-version "
-        "requirement it could match; the loader picks it at run time from DT_NEEDED")
+NOTE = ("no library attributed: bn could not match a namespace, symbol-version "
+        "requirement or unambiguous BN link; the loader picks it at run time from DT_NEEDED")
 
 
 def test_list_envelopes_carry_kind(monkeypatch):
@@ -1014,6 +1015,142 @@ def test_imports_attribute_library_from_symbol_versions_969(monkeypatch):
     assert summary["by_library"] == {"(unattributed)": 1, "libc.so.6": 1, "libstdc++.so.6": 1}
 
 
+def test_imports_fall_back_to_live_project_links_1058(monkeypatch):
+    from bn.formatters import _render_imports_summary_text, _render_name_address_list_text
+    from test_elf_dynamic import _build_elf
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    image = _build_elf(needed=("libc.so.6", "libstdc++.so.6"), symbols=(
+        ("printf", "libc.so.6"), ("_ZNSo3putEc", None), ("__gmon_start__", None)))
+    bv = _versioned_import_bv(sys.modules["binaryninja"], image=image)
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    sys.modules["binaryninja"].ProjectFile = FakeProjectFile
+    bv.project_file = FakeProjectFile("app", None, "/project/data/app")
+    ns = types.SimpleNamespace
+    # BN links the external, not necessarily the displayed PLT entry.
+    linked = ns(source_symbol=ns(raw_name="_ZNSo3putEc", name="put", address=0x5000),
+                library=ns(name="libstdc++.so.6"))
+    bv.get_external_locations = lambda: [
+        linked, ns(source_symbol=ns(raw_name="printf"), library=ns(name="libother.so"))]
+    listing = instance._imports(None)
+    rows = {item["raw_name"]: item for item in listing["items"]}
+    row = rows["_ZNSo3putEc"]
+    assert row["library"] == "libstdc++.so.6"
+    assert row["library_source"] == row["provenance"] == "project_link"
+    assert "library_note" not in row
+    assert rows["printf"]["library"] == "libc.so.6"
+    assert rows["__gmon_start__"]["library"] is None
+    assert listing["library_unattributed"] == 1
+    assert instance._imports(None, query="libstdc", count_only=True)["count"] == 1
+    summary = instance._imports(None, summary=True)
+    assert summary["by_library_source"] == {"project_link": 1, "symbol-version": 1}
+    assert "[libstdc++.so.6] (BN link)" in _render_name_address_list_text(listing)
+    assert "BN link" in _render_imports_summary_text(summary)
+
+
+@pytest.mark.parametrize("other", ["libsecond.so", None, "BNINTERNALNAMESPACE"])
+def test_imports_do_not_guess_from_conflicting_or_partial_links_1058(monkeypatch, other):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    bv = _FakeBV(symbols=[bn.Symbol(bn.SymbolType.ImportedFunctionSymbol, 0x1000, "run")])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    ns = types.SimpleNamespace
+    loc = ns(source_symbol=ns(raw_name="run"), library=ns(name="libfirst.so"))
+    conflict = ns(source_symbol=ns(raw_name="run"), library=ns(name=other) if other else None)
+    bv.get_external_locations = lambda: [loc, conflict, loc]
+    row = instance._imports(None)["items"][0]
+    assert row["library"] is None and "library_note" in row
+
+
+@pytest.mark.parametrize("missing", ["location", "import", "relocation"])
+def test_imports_never_bind_a_display_name_to_an_unrelated_raw_name_1058(monkeypatch, missing):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    sym = bn.Symbol(bn.SymbolType.ImportedFunctionSymbol, 0x1000, "put")
+    source = bn.Symbol(bn.SymbolType.ExternalSymbol, 0x2000, "put")
+    # A demangled C++ display name collides with a literal C import.
+    if missing == "location":
+        del source.raw_name
+    else:
+        del sym.raw_name
+    if missing == "relocation":
+        bv = _FakeBV()
+        bv.relocations = [_FakeReloc(bn.RelocationType.ELFJumpSlotRelocationType, sym)]
+    else:
+        bv = _FakeBV(symbols=[sym])
+    bv.get_external_locations = lambda: [types.SimpleNamespace(
+        source_symbol=source, library=types.SimpleNamespace(name="libother.so"))]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    row = instance._imports(None)["items"][0]
+    assert row["name"] == "put" and row["library"] is None
+    assert "library_note" in row and "library_source" not in row
+
+
+def test_imports_do_not_credit_a_standalone_wrappers_link_to_a_project_1058(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    bn.ProjectFile = FakeProjectFile
+
+    class Standalone(_FakeBV):
+        def __getattr__(self, name):
+            if name == "project_file":
+                return types.SimpleNamespace(id="unrelated")
+            raise AttributeError(name)
+
+    sym = bn.Symbol(bn.SymbolType.ImportedFunctionSymbol, 0x1000, "put")
+    bv = Standalone(symbols=[sym])
+    bv.get_external_locations = lambda: [types.SimpleNamespace(
+        source_symbol=sym, library=types.SimpleNamespace(name="librecord.so"))]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    row = instance._imports(None)["items"][0]
+    assert row["library"] == "librecord.so" and row["library_source"] == "external-location"
+    assert "provenance" not in row
+
+
+def test_imports_never_transfer_a_link_across_versions_or_a_partial_walk_1058(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    bv = _FakeBV(symbols=[bn.Symbol(bn.SymbolType.ImportedFunctionSymbol, 0x1000, "run")])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    ns = types.SimpleNamespace
+    link = ns(source_symbol=ns(raw_name="run@V2", name="run"), target_symbol="run",
+              library=ns(name="libsecond.so"))
+    bv.get_external_locations = lambda: [link]
+    assert instance._imports(None)["items"][0]["library"] is None
+
+    def incomplete():
+        yield ns(source_symbol=ns(raw_name="run"), library=ns(name="libfirst.so"))
+        raise RuntimeError("external locations unavailable")
+
+    bv.get_external_locations = incomplete
+    assert instance._imports(None)["items"][0]["library"] is None
+
+
+def test_imports_keep_relocation_origin_and_never_guess_a_project_1058(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    symbol = bn.Symbol(bn.SymbolType.ExternalSymbol, 0, "run")
+    bv = _FakeBV()
+    bv.relocations = [_FakeReloc(bn.RelocationType.ELFJumpSlotRelocationType, symbol)]
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    ns = types.SimpleNamespace
+    link = ns(source_symbol=symbol, library=ns(name="librecord.so"))
+    bv.get_external_locations = lambda: [link]
+    row = instance._imports(None)["items"][0]
+    assert row["library"] == "librecord.so" and row["library_source"] == "external-location"
+    assert row["provenance"] == "relocation"
+    bn.ProjectFile = FakeProjectFile
+    bv.project_file = FakeProjectFile("app", None, "/project/data/app")
+    row = instance._imports(None)["items"][0]
+    assert row["library_source"] == "project_link" and row["provenance"] == "relocation"
+
+
 def test_imports_without_raw_parent_keep_null_library_969(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
@@ -1071,9 +1208,7 @@ def test_imports_unversioned_rows_disclose_why_library_is_null_1037(monkeypatch,
     assert "library_note" not in rows["printf"]
     for name in ("_ZNSo3putEc", "__gmon_start__"):
         assert rows[name]["library"] is None and "library_source" not in rows[name]
-        assert rows[name]["library_note"] == (
-            "no library attributed: bn names a library only from a symbol-version "
-            "requirement it could match; the loader picks it at run time from DT_NEEDED")
+        assert rows[name]["library_note"] == NOTE
     assert listed["needed_libraries"] == ["libc.so.6", "libstdc++.so.6"]
     assert not {"needed_library_files", "library_unattributed_reasons"} & set(listed)
     assert summary["unattributed_note"] == rows["__gmon_start__"]["library_note"]
@@ -2451,8 +2586,8 @@ def test_unattributed_imports_on_a_target_with_no_dt_needed_say_so_1037(monkeypa
         start=0, length=len(image), read=lambda offset, size: image[offset:offset + size])
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
 
-    expected = ("no library attributed: bn names a library only from a symbol-version "
-                "requirement it could match; this target lists no DT_NEEDED libraries")
+    expected = NOTE.replace("the loader picks it at run time from DT_NEEDED",
+                            "this target lists no DT_NEEDED libraries")
     listed = instance._imports(None)
     assert listed["items"][0]["library"] is None
     assert listed["items"][0]["library_note"] == expected

@@ -775,15 +775,6 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
     needed_libraries = _needed_libraries(bv, elf_info)
     versioned = elf_info.import_libraries if elf_info is not None else {}
 
-    def _library_for(namespace: str, raw_name: str) -> str | None:
-        # A real per-library BN namespace wins; BN's sentinels are not a
-        # dependency. Otherwise the loader's own binding: the verneed library
-        # the symbol's version names (#969). An unversioned import stays None
-        # rather than being guessed from the DT_NEEDED list.
-        if namespace and namespace not in _BN_SENTINEL_NAMESPACES:
-            return namespace
-        return versioned.get(raw_name) or versioned.get(raw_name.split("@", 1)[0])
-
     defined_names = _defined_symbol_names(bv)
     items = []
     self_defined_excluded = 0
@@ -796,7 +787,10 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
             continue
         for sym in list(bv.get_symbols_of_type(sym_type)):
             name = read_xrefs._import_symbol_name(sym)
-            raw_name = str(getattr(sym, "raw_name", sym.name))
+            # Display spellings can still deduplicate rows, but must not
+            # masquerade as raw names when attributing a library.
+            raw = _raw_import_name(sym)
+            raw_name = raw or str(sym.name)
             # On a PIC shared object BN models the library's OWN defined+exported
             # symbols as import veneers (ImportedFunctionSymbol) plus GOT/GLOB_DAT
             # slots (ImportAddressSymbol) -- internal self-references, not genuine
@@ -837,17 +831,13 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
                     and _slot_carries_jump_slot_reloc(bv, sym.address)):
                 entry_kind = "function"
             namespace = str(getattr(sym, "namespace", "") or "")
-            # A real per-library namespace, else the verneed binding (#969);
-            # BN's sentinels never surface as a dependency. `namespace` keeps
-            # the raw value under an honest name.
-            library = _library_for(namespace, raw_name)
             items.append(
                 {
                     "name": name,
                     "address": hex(sym.address),
-                    "library": library,
+                    "library": None,
                     "namespace": namespace,
-                    "raw_name": raw_name,
+                    "raw_name": raw,
                     "kind": entry_kind,
                 }
             )
@@ -868,10 +858,8 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
         symbol = getattr(relocation, "symbol", None)
         if symbol is None:
             continue
-        raw_name = str(
-            getattr(symbol, "raw_name", "")
-            or getattr(symbol, "name", "")
-        )
+        raw = _raw_import_name(symbol)
+        raw_name = raw or str(getattr(symbol, "name", ""))
         if not raw_name or raw_name in defined_names or raw_name in emitted_names:
             continue
         info = getattr(relocation, "info", None)
@@ -893,9 +881,9 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
             {
                 "name": read_xrefs._import_symbol_name(symbol),
                 "address": hex(address),
-                "library": _library_for(namespace, raw_name),
+                "library": None,
                 "namespace": namespace,
-                "raw_name": raw_name,
+                "raw_name": raw,
                 "kind": entry_kind,
                 "provenance": "relocation",
             }
@@ -905,7 +893,8 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
     # #1037 item 6: say where every attributed library came from, and why an
     # import has none.
     unattributed_note = _unattributed_note(elf_info, needed_libraries)
-    _note_unversioned_imports(items, needed_libraries, unattributed_note)
+    if not count_only or query:
+        _attribute_import_libraries(bv, items, versioned, unattributed_note)
     # #450: filter the survey to matching imports so a sink/source sweep
     # (`--query 'system|execve|popen' --regex`) doesn't need full paging + external
     # jq. Matches name / raw_name / library / namespace, mirroring strings/sections.
@@ -989,27 +978,68 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
     return result
 
 
-def _note_unversioned_imports(items: list[dict[str, Any]], needed_libraries: list[str],
-                               note: str) -> None:
-    """Stamp `library_source` on attributed rows, and say why the rest are null
-    (#1037 item 6).
+def _raw_import_name(symbol: Any) -> str:
+    """Only BN's raw spelling identifies an import on either side of a link."""
+    raw = getattr(symbol, "raw_name", None)
+    return raw if isinstance(raw, str) else ""
 
-    Sources: `namespace` (BN's own per-library namespace) and `symbol-version`
-    (the verneed entry the symbol's version names, #969). An import with no
-    version names no library in this file: the dynamic loader chooses one at
-    run time from the DT_NEEDED list (and what those libraries load), which bn
-    does not model -- two review rounds of reading the needed libraries'
-    export tables each found new loader rules that named the wrong file. Such
-    a row keeps `library: null` with `library_note` (*note*, from
-    `_unattributed_note`); bn reads no file other than the target."""
+
+def _linked_import_libraries(bv: Any) -> tuple[dict[str, str | None], bool]:
+    """Read BN's existing links, not a prediction of dynamic loader behavior.
+
+    A PLT/GOT row can stand for an ExternalSymbol at a different address.
+    Match the exact raw *source* name used to collapse those rows, never a
+    demangled name, a version-stripped alias or the remote target symbol.
+    All locations for that name must agree, including unassigned locations.
+    """
+    getter = getattr(bv, "get_external_locations", None)
+    if not callable(getter):
+        return {}, False
+    from ._shared import _project_file_of
+
+    linked: dict[str, str | None] = {}
+    try:
+        for location in getter() or ():
+            raw = _raw_import_name(getattr(location, "source_symbol", None))
+            if not raw:
+                continue
+            library = getattr(location, "library", None)
+            name = getattr(library, "name", library)
+            if not isinstance(name, str) or name in _BN_SENTINEL_NAMESPACES:
+                name = None
+            if linked.setdefault(raw, name) != name:
+                linked[raw] = None
+        return linked, bool(linked) and _project_file_of(bv) is not None
+    except (RuntimeError, OSError, ValueError):
+        # An incomplete walk cannot establish agreement.
+        return {}, False
+
+
+def _attribute_import_libraries(bv: Any, items: list[dict[str, Any]],
+                                versioned: dict[str, str], note: str) -> None:
+    """Prefer native namespaces and ELF requirements over editable BN links."""
+    links: dict[str, str | None] | None = None
+    project = False
     for item in items:
-        namespace = item.get("namespace") or ""
-        if item.get("library"):
-            item["library_source"] = ("namespace" if namespace
-                                      and namespace not in _BN_SENTINEL_NAMESPACES
-                                      else "symbol-version")
+        namespace = item["namespace"]
+        raw = item["raw_name"]
+        if namespace not in _BN_SENTINEL_NAMESPACES:
+            item["library"] = namespace
+            item["library_source"] = "namespace"
+        elif library := versioned.get(raw) or versioned.get(raw.split("@", 1)[0]):
+            item["library"] = library
+            item["library_source"] = "symbol-version"
         else:
-            item["library_note"] = note
+            if links is None:
+                links, project = _linked_import_libraries(bv)
+            if library := links.get(raw):
+                item["library"] = library
+                item["library_source"] = "project_link" if project else "external-location"
+                if project:
+                    # A relocation-only row already says how it was recovered.
+                    item.setdefault("provenance", "project_link")
+            else:
+                item["library_note"] = note
 
 
 # Why a null-library import has no library (#1037 item 6). A statement about
@@ -1017,16 +1047,14 @@ def _note_unversioned_imports(items: list[dict[str, Any]], needed_libraries: lis
 # a row "unversioned" predicts what the version metadata means (an index that
 # names no requirement, one name required from two libraries, a DT_VERSYM with
 # no DT_VERNEED all leave a row unattributed without making it unversioned).
-UNATTRIBUTED_IMPORT_NOTE = ("no library attributed: bn names a library only from a "
-                            "symbol-version requirement it could match; the loader "
-                            "picks it at run time from DT_NEEDED")
+_NO_LIBRARY = ("no library attributed: bn could not match a namespace, symbol-version "
+               "requirement or unambiguous BN link; ")
+UNATTRIBUTED_IMPORT_NOTE = _NO_LIBRARY + "the loader picks it at run time from DT_NEEDED"
 
 
 # The same note for a target with no DT_NEEDED entry, where "the loader picks
 # it from DT_NEEDED" would point at a list that is empty (#1037 review round 5).
-NO_NEEDED_IMPORT_NOTE = ("no library attributed: bn names a library only from a "
-                         "symbol-version requirement it could match; this target "
-                         "lists no DT_NEEDED libraries")
+NO_NEEDED_IMPORT_NOTE = _NO_LIBRARY + "this target lists no DT_NEEDED libraries"
 
 
 def _unattributed_note(elf_info: ElfDynamicInfo | None, needed_libraries: list[str]) -> str:

@@ -227,7 +227,9 @@ def _sections_count_text(value: Any) -> str:
 @command("imports", help="List imports", target=True, paged=True,
          fanout=True,
          args=[arg("--summary", action="store_true", default=False,
-                   help="Show aggregate counts by namespace and kind instead of the full list"),
+                   help="Show counts by library, namespace and kind. Library attribution "
+                        "prefers namespaces and symbol versions, then existing BN links "
+                        "(not a prediction of runtime resolution)"),
                arg("--count", action="store_true", default=False,
                    help="Show the total import count instead of listing"),
                *query_args("Filter to imports matching this substring (or regex with --regex) "

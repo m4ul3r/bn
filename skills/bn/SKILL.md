@@ -41,7 +41,7 @@ Keep passing `-i <id>`. With several targets, use `-t <selector>` from `session 
 - `--preview` applies a change, captures the diff, then attempts to revert it. Add `--verbose` for diffs; `--out FILE` keeps complete diffs. The default is compact status. Check for retained types or `rollback_failed` before continuing.
 - Changing a first user prototype and deleting a function cannot be previewed safely. Read back live edits before saving.
 - For `data retype`, use the variable's start, not an interior address. Rename or delete a field by unique name or offset; use names for union members sharing an offset. `struct field set` replaces all overlapping members unless you pass `--no-overwrite`.
-- `bn save` writes `<binary>.bndb` beside the binary; `bn save <path>` writes a complete copy, with every change, to `<path>`. `session stop` refuses while changes are unsaved unless you pass `--discard-unsaved`.
+- `bn save` updates the database (default `<binary>.bndb`). `bn save <path>` elsewhere exports a full copy with edits, preserving unsaved status. `session stop`/`session restart` refuse unsaved edits without `--discard-unsaved`.
 
 ## No command for it
 

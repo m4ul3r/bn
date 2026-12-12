@@ -6484,7 +6484,8 @@ def test_save_path_preserves_target_identity(monkeypatch, tmp_path):
                       "export": True, "default_save_path": orig + ".bndb",
                       "default_cache_fallback": str(bridge._cache_bndb_path(orig)),
                       "default_cache_fallback_refused": False,
-                      "restart_path": orig, "restart_path_is_database": False}
+                      "restart_path": orig, "restart_path_is_database": False,
+                      "backing_database": None, "unsaved": False}
     assert out.exists()
     assert bv.created_with == str(out.resolve())   # the copy WAS written
     assert bv.file.filename == orig                # ...but identity is preserved
@@ -8094,7 +8095,18 @@ def test_row_fields_promise_only_keys_every_row_carries_1037():
     probe = _annotate_row_fields({"kind": "imports", "items": [
         dict(base, provenance="relocation")]})
     assert "provenance" not in probe["row_fields"]
-    assert probe["row_fields_optional"]["provenance"].startswith("imports recovered")
+    reason = probe["row_fields_optional"]["provenance"]
+    assert "relocation for imports recovered only from relocations" in reason
+    assert "project_link for project-linked libraries" in reason
+
+    linked = _annotate_row_fields({"kind": "imports", "items": [
+        dict(base, library="libwidget.so", library_source="project_link",
+             provenance="project_link")]})
+    assert "provenance" not in linked["row_fields"]
+    assert linked["row_fields_optional"]["provenance"] == reason
+    assert "library_source" not in linked["row_fields"]
+    sources = linked["row_fields_optional"]["library_source"]
+    assert "project_link" in sources and "external-location" in sources
 
     page = _annotate_row_fields({"kind": "imports", "items": [
         dict(base, extra=1), dict(base)]})
@@ -8335,6 +8347,48 @@ def test_a_save_with_no_other_target_on_that_file_discloses_nothing_857(monkeypa
     assert "collides_with_open_target" not in result
     assert "note" not in result
     assert "also open as target" not in formatters._render_save_text(result)
+
+
+@pytest.mark.parametrize("home", ["raw", "sibling", "database"])
+def test_exports_preserve_unsaved_changes_until_a_backing_save_1058(monkeypatch, tmp_path, home):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    filename = tmp_path / ("svc.bndb" if home == "database" else "svc")
+    filename.write_bytes(b"original")
+    bv = _RehomingSaveBV(str(filename))
+    monkeypatch.setattr(bridge, "_collect_open_views_state", lambda strict=False: ([bv], True))
+    instance.targets.refresh()
+    if home == "sibling":
+        instance._save_database(None)
+    backing = None if home == "raw" else str(tmp_path / "svc.bndb")
+    instance.targets.mark_dirty(bv)
+    for copy in ("first.bndb", "svc.bndb.bndb"):
+        result = instance._save_database(None, str(tmp_path / copy))
+        assert result["export"] and result["unsaved"]
+        assert result["backing_database"] == backing
+        assert result["restart_path"] == (backing or str(filename))
+        row = instance.targets.refresh()[0]
+        assert row["unsaved"] is True
+        assert (row["database_path"] or row["filename"]) == result["restart_path"]
+
+    instance._save_database(None, backing)
+    assert instance.targets.refresh()[0]["unsaved"] is False
+
+
+def test_rehomed_target_does_not_restart_from_an_older_database_1058(monkeypatch, tmp_path):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv = _RestoreFailSaveBV(str(tmp_path / "svc"))
+    monkeypatch.setattr(bridge, "_collect_open_views_state", lambda strict=False: ([bv], True))
+    instance.targets.refresh()
+    instance.targets.note_database(bv, str(tmp_path / "svc.bndb"))
+    instance.targets.mark_dirty(bv)
+    copy = tmp_path / "other.bndb"
+    result = instance._save_database(None, str(copy))
+    assert result["rehomed"] and copy.exists()
+    row = instance.targets.refresh()[0]
+    assert not row["unsaved"]
+    assert (row["database_path"] or row["filename"]) == str(copy)
 
 
 def test_an_explicit_path_save_is_an_export_not_a_new_home_857(monkeypatch, tmp_path):

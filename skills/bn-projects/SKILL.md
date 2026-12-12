@@ -79,7 +79,9 @@ bn project link -t <selector> --relink
 bn -i <owner-instance-id> -t <selector> save
 ```
 
-`project link` is a mutation. Preview the plan, inspect candidate providers, apply, read back, and save. `--preview` does not write; `--relink` permits reassigning locations already linked. Verification checks each assignment's resolved library. Inspect **`locations[]`** from `bn project link -t <selector> --preview --format json`: `action: already_linked` reports an existing assignment, while `linked` or `relinked` describes a proposed write, not proof it was applied. `bn imports` reports import namespace/version attribution, **not persisted project-library links**. Unresolved imports remain investigation leads, not evidence of a missing library by themselves.
+`project link` is a mutation. Preview the plan, inspect candidate providers, apply, read back, and save. `--preview` does not write; `--relink` permits reassigning locations already linked. Verification checks each assignment's resolved library. Inspect **`locations[]`** from `bn project link -t <selector> --preview --format json`: `action: already_linked` reports an existing assignment, while `linked` or `relinked` describes a proposed write, not proof it was applied.
+
+`bn imports` reports live attribution, **not persisted project-library links**. It prefers the namespace and symbol-version requirement, then uses an unambiguous live link (`library_source: project_link`) for the exact raw import name. A link does not prove runtime resolution. An unattributed import does not prove a library is missing.
 
 An unreadable mutation counter produces an unmeasured summary (`op_count: null`, exit 4), not a fabricated zero; a reported mutation failure takes precedence at exit 3. Rebinding a library's project-file association counts as a change even when no external location is newly linked. Unresolved imports remain visible investigation leads but are excluded from the mutation `op_count`: no mutation was attempted for them.
 
