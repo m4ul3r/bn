@@ -2570,8 +2570,9 @@ def _target_list(args: argparse.Namespace) -> int:
         params={},
         instance_id=getattr(args, "instance", None),
     )
-    result = unwrap_result(response, "list_targets")
-    rows = result if isinstance(result, list) else []
+    rows = unwrap_result(response, "list_targets")
+    if not isinstance(rows, list):
+        raise BridgeError("malformed list_targets result: expected a list")
     sticky = cli.session_state.read().get("target")
     if sticky:
         for item in rows:

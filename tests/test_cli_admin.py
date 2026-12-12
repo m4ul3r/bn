@@ -3736,6 +3736,21 @@ def test_session_list_marks_sticky(tmp_session, monkeypatch, capsys):
     assert "sticky" not in by_id["bbbb2222"]
 
 
+@pytest.mark.parametrize("result", [None, {"items": [{"selector": "demo"}]}])
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_target_list_rejects_non_list_result(fake_transport, capsys, result, fmt):
+    fake_transport({"list_targets": {"ok": True, "result": result}})
+    assert bn.cli.main(["target", "list", "--format", fmt]) == 2
+    captured = capsys.readouterr()
+    assert "malformed list_targets result" in captured.err
+    if fmt == "json":
+        error = json.loads(captured.out)
+        assert error["error"] == captured.err.strip()
+        assert "items" not in error and "total" not in error
+    else:
+        assert not captured.out
+
+
 def test_target_list_marks_sticky(tmp_session, fake_transport, capsys):
     fake_transport({
         "list_targets": {
