@@ -671,6 +671,21 @@ def test_project_load_quick_skips_analysis_for_a_raw_file(world):
     assert world.module._headless_views[0] in world.module._quick_loaded_views
 
 
+def test_project_load_reports_elf_mismatch_on_open_and_reuse(world):
+    from test_elf_dynamic import _build_elf
+
+    pf = world.files.loader
+    bv = FakeView(pf.path_on_disk, pf)
+    bv.parent_view = _RawView(_build_elf())
+    bv.arch = types.SimpleNamespace(name="x86")
+    _install_load(world, lambda pf: bv)
+    for expected_reuse in (False, True):
+        result = world.instance._project_load("loader")
+        assert bool(result.get("already_open")) is expected_reuse
+        assert any("arch mismatch: ELF machine 183, view arch x86" in note
+                   for note in result["notes"])
+
+
 def test_project_load_dedups_by_file_id(world):
     f = world.files
     already = FakeView(f.app_db.path_on_disk, f.app_db, has_database=True)

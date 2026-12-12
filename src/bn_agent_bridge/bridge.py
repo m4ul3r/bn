@@ -2976,6 +2976,7 @@ class BinaryNinjaBridge:
         with self._target_lock.write():
             targets = self.targets.refresh()
             analysis_state = _view_analysis_state(existing)
+            notes.extend(read_misc._elf_load_notes(existing))
         notes.append(
             f"{load_path} is already open; returned the existing target "
             "instead of opening a duplicate (use `bn close` first to reload)"
@@ -3357,6 +3358,7 @@ class BinaryNinjaBridge:
                     "intended (or pass the correct file)."
                 )
 
+            notes.extend(read_misc._elf_load_notes(bv))
             quick_effective = quick and load_path.suffix != ".bndb"
             if quick and not quick_effective:
                 # --quick applies to raw files, not databases (#316). Don't
@@ -3529,6 +3531,7 @@ class BinaryNinjaBridge:
                         source = (_opened_project_sources.get(view_session_key(existing))
                                   or _recorded_source_identity(existing))
                         _verify_project_sibling(existing, source, raw_blob, requested_path, project_path)
+                    notes.extend(read_misc._elf_load_notes(existing))
                     return {
                         "loaded": False,
                         "already_open": True,
@@ -3579,6 +3582,7 @@ class BinaryNinjaBridge:
                 stamp_note = _stamp_opened_view(bv, None)
                 if stamp_note:
                     notes.append(stamp_note)
+            notes.extend(read_misc._elf_load_notes(bv))
             quick_effective = bool(quick) and not has_database
             if quick_effective:
                 notes.append(
@@ -4430,6 +4434,7 @@ class BinaryNinjaBridge:
                 "import_symbol_count": "rows returned by imports",
                 "imported_function_count": "callable imported function targets",
             },
+            **read_misc._elf_load_info(bv),
             # #969: the dependency answer an agent asks `target info` for first
             # (DT_NEEDED, plus DT_SONAME / DT_RPATH / DT_RUNPATH), which used
             # to live only in `imports --summary`.
@@ -6919,6 +6924,8 @@ def _preload_binary(path: str, quick: bool, prefer_bndb: bool = True,
             stamp_note = _stamp_opened_view(bv, identity)
             if stamp_note:
                 bn.log_warn(stamp_note)
+        for note in read_misc._elf_load_notes(bv):
+            bn.log_warn(f"{load_path}: {note}")
         quick_effective = quick and load_path.suffix != ".bndb"
         if quick_effective:
             _quick_loaded_views.add(bv)

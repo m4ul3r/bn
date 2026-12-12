@@ -185,6 +185,8 @@ Loading an adjacent `<binary>.bndb` reports inherited comments, function documen
 
 For databases, `bn target info` shows up to eight inherited entries per category (20 in JSON). `possibly inherited` means only current samples were available. Comment and function documentation samples show the first 160 characters; longer entries end in `…` in text and carry `comment_truncated: true` in JSON.
 
+For ELF views, load and `bn target info` warn when the file's machine and the selected architecture are a known mismatch (`arch_mismatch` in target info JSON). Check the architecture before trusting code analysis, even with `analysis_state: full`. `elf_load_notes` also flags relocation data in unusual layouts, such as an executable or shared object without `PT_DYNAMIC`. Pointer slots may still be zero or hold link-time values. These checks do not verify which relocations Binary Ninja applied; no warning is not proof of a correct load.
+
 ### Detecting a quick view programmatically
 
 `bn target list` / `bn target info --format json` carry an `analysis_state` field (and the matching `analyzed` boolean), so automation can branch on it instead of inferring the state from a `strings` error or a short function list:

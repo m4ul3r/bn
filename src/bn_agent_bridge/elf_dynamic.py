@@ -9,9 +9,9 @@ whose ``.gnu.version`` index names a ``.gnu.version_r`` (verneed) entry is bound
 to that entry's library (``printf@GLIBC_2.17`` -> ``libc.so.6``).
 
 The parser reads the ORIGINAL file bytes through a ``read(offset, size)``
-callable (the view's raw parent), and walks program headers rather than section
-headers, so a section-stripped binary answers the same way. It is pure -- no
-BinaryNinja import.
+callable (the view's raw parent). Load diagnostics also work without a dynamic
+segment; dynamic linking facts use program headers so a section-stripped
+binary answers the same way. It is pure -- no BinaryNinja import.
 
 Every size and count in an ELF file is attacker-controlled, and the reader is
 BN's ``BinaryView.read``, which SEGFAULTS the whole process on a large enough
@@ -31,9 +31,10 @@ from __future__ import annotations
 import os
 import stat
 import struct
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Literal
+from itertools import islice
+from typing import Any, Literal
 
 _PT_LOAD = 1
 _PT_DYNAMIC = 2
@@ -56,6 +57,7 @@ _DT_VERNEED = 0x6FFFFFFE
 _DT_VERNEEDNUM = 0x6FFFFFFF
 
 _SHT_DYNSYM = 11
+_SHF_ALLOC = 2
 
 # Sanity bounds on counts read from the file, independent of its size.
 _MAX_PROGRAM_HEADERS = 4096
@@ -121,7 +123,8 @@ class _Elf:
         self.file_size = file_size
         self.is64 = is64
         self.endian = endian
-        self.loads: list[tuple[int, int, int]] = []  # (vaddr, filesz, offset)
+        self.loads: list[tuple[int, int, int, int]] = []  # vaddr, filesz, offset, memsz
+        self.dynamic: tuple[int, int] | None = None
         self.notes: list[str] = []
         self.check = check
 
@@ -148,7 +151,7 @@ class _Elf:
         return struct.unpack(fmt, data) if data is not None else None
 
     def file_offset(self, vaddr: int) -> int | None:
-        for start, size, offset in self.loads:
+        for start, size, offset, _ in self.loads:
             if start <= vaddr < start + size:
                 at = offset + (vaddr - start)
                 return at if at < self.file_size else None
@@ -207,50 +210,161 @@ def parse_elf_file(path: str, *,
             os.close(fd)
 
 
-def _parse(read: Reader, file_size: int, *,
-           check: Callable[[], None] | None = None) -> ElfDynamicInfo | None:
+def _header(read: Reader, file_size: int, *,
+            check: Callable[[], None] | None = None) -> tuple[_Elf, int, int] | None:
     probe = _Elf(read, file_size, False, "<", check)
     ident = probe.bytes_at(0, 16)
     if ident is None or ident[:4] != b"\x7fELF" or ident[4] not in (1, 2) or ident[5] not in (1, 2):
         return None
     elf = _Elf(read, file_size, ident[4] == 2, "<" if ident[5] == 1 else ">", check)
-    # e_type, e_machine; e_phoff, then (past e_shoff/e_flags/e_ehsize)
-    # e_phentsize and e_phnum.
+    # The machine check needs neither a program table nor a dynamic segment.
     kinds = elf.unpack("HH", 0x10)
+    if kinds is None or file_size < (64 if elf.is64 else 52):
+        return None
+    return elf, kinds[0], kinds[1]
+
+
+def _program_headers(elf: _Elf) -> bool:
+    """Populate loads and dynamic; a malformed table cannot prove PT_DYNAMIC absent."""
     phoff = elf.unpack("Q" if elf.is64 else "I", 0x20 if elf.is64 else 0x1C)
     counts = elf.unpack("HH", 0x36 if elf.is64 else 0x2A)
-    if kinds is None or phoff is None or counts is None:
-        return None
+    if phoff is None or counts is None:
+        return False
     phoff, (phentsize, phnum) = phoff[0], counts
-    info = ElfDynamicInfo(e_machine=kinds[1], elf_class=64 if elf.is64 else 32,
-                          e_type=kinds[0], notes=elf.notes)
-    if not phoff or not phnum:
-        return None
+    if not phnum:
+        return True
     # The entry size is fixed by the ABI; anything else is a file this parser
     # cannot read the program headers of, not one to stride through.
-    if phentsize != (56 if elf.is64 else 32) or phnum > _MAX_PROGRAM_HEADERS \
+    if not phoff or phentsize != (56 if elf.is64 else 32) or phnum > _MAX_PROGRAM_HEADERS \
             or not elf.fits(phoff, phentsize * phnum):
-        return None
-    dynamic: tuple[int, int] | None = None
+        return False
     for index in range(phnum):
         at = phoff + index * phentsize
         if elf.is64:
-            ph = elf.unpack("IIQQQQ", at)  # type, flags, offset, vaddr, paddr, filesz
+            ph = elf.unpack("IIQQQQQ", at)
             if ph is None:
-                return None
-            p_type, p_offset, p_vaddr, p_filesz = ph[0], ph[2], ph[3], ph[5]
+                return False
+            p_type, p_offset, p_vaddr, p_filesz, p_memsz = ph[0], ph[2], ph[3], ph[5], ph[6]
         else:
-            ph = elf.unpack("IIIII", at)  # type, offset, vaddr, paddr, filesz
+            ph = elf.unpack("IIIIII", at)
             if ph is None:
-                return None
-            p_type, p_offset, p_vaddr, p_filesz = ph[0], ph[1], ph[2], ph[4]
+                return False
+            p_type, p_offset, p_vaddr, p_filesz, p_memsz = ph[0], ph[1], ph[2], ph[4], ph[5]
         if p_type == _PT_LOAD:
-            elf.loads.append((p_vaddr, p_filesz, p_offset))
+            elf.loads.append((p_vaddr, p_filesz, p_offset, p_memsz))
         elif p_type == _PT_DYNAMIC:
-            dynamic = (p_offset, p_filesz)
-    if dynamic is None:
+            elf.dynamic = (p_offset, p_filesz)
+    return True
+
+
+# Compare only known pairs, never treating an unlisted machine or a custom
+# plugin name as evidence of a mismatch. In particular EM_HEXAGON (164) is
+# known even on builds whose loader selects a different architecture for it.
+_PPC_ARCHES = {"ppc", "ppc_le", "ppc64", "ppc64_le"}
+_MACHINE_ARCHES = {
+    3: {"x86"},
+    8: {"mips32", "mips32el", "mips64", "mips64el", "mips3", "mips3el"},
+    20: _PPC_ARCHES,
+    21: _PPC_ARCHES,
+    40: {"armv7", "armv7eb", "thumb2", "thumb2eb"},
+    62: {"x86_64"},
+    164: {"hexagon", "qdsp6"},
+    183: {"aarch64", "aarch64_be"},
+    243: {"rv32", "rv64", "riscv32", "riscv64"},
+}
+_KNOWN_ARCHES = frozenset().union(*_MACHINE_ARCHES.values())
+
+
+def _relocation_region(elf: _Elf, machine: int) -> str | None:
+    """Describe evidence, not what the engine did with it (#1105)."""
+    # SHT_RELA, SHT_REL, SHT_RELR. Skip empty, partial and out-of-file tables.
+    word = 8 if elf.is64 else 4
+    kinds = {4: ("RELA", 3 * word), 9: ("REL", 2 * word), 19: ("RELR", word)}
+    # A static executable can retain relocations solely for debug data.
+    # Only a runtime table (SHF_ALLOC) or a REL/RELA section targeting an
+    # allocated section via sh_info says anything about in-memory slots.
+    allocated: bytearray | None = None
+    for sh in _section_headers(elf):
+        if sh[1] not in kinds:
+            continue
+        kind, stride = kinds[sh[1]]
+        offset, size = sh[4], sh[5]
+        if sh[9] != stride or not size or size % stride or not offset or offset + size > elf.file_size:
+            continue
+        if not sh[2] & _SHF_ALLOC:
+            target = sh[7]  # sh_info
+            if not target or kind == "RELR":
+                continue
+            if allocated is None:
+                # One bounded pass, not a lookup per relocation section.
+                allocated = bytearray(header[2] & _SHF_ALLOC for header in _section_headers(elf))
+            if target >= len(allocated) or not allocated[target]:
+                continue
+        return f"{kind} section at file offset {offset:#x}"
+
+    # A stripped AArch64 image can instead put an unlabelled RELA table
+    # in its own PT_LOAD. Sample only the beginning of separate segments;
+    # require two distinct mapped slots and the exact symbol-free r_info.
+    # Even then this is a pattern, not a proven table or a relocation count.
+    if machine != 183 or not elf.is64 or elf.dynamic is not None:
         return None
-    entries = _dynamic_entries(elf, *dynamic)
+    for _, size, offset, memsz in islice(elf.loads, 64):
+        if not offset or size < 48 or size > memsz or offset + size > elf.file_size:
+            continue
+        pair = elf.unpack("QQqQQq", offset)
+        if pair is None or pair[1] != 1027 or pair[4] != 1027 or pair[0] == pair[3]:
+            continue
+        if all(slot % 8 == 0 and any(start <= slot and slot + 8 <= start + length
+                                    for start, _, _, length in elf.loads)
+               for slot in (pair[0], pair[3])):
+            return f"possible R_AARCH64_RELATIVE records at file offset {offset:#x}"
+    return None
+
+
+def elf_load_info(read: Reader, file_size: int, view_arch: str) -> dict[str, Any]:
+    """Warnings for load and target info, independent of the analysis state."""
+    header = _header(read, file_size)
+    if header is None:
+        return {}
+    elf, e_type, machine = header
+    arches = _MACHINE_ARCHES.get(machine)
+    arch = view_arch.lower()
+    mismatch = arches is not None and arch in _KNOWN_ARCHES and arch not in arches
+    result: dict[str, Any] = {}
+    notes = []
+    if mismatch:
+        result["arch_mismatch"] = {
+            "e_machine": machine, "elf_class": 64 if elf.is64 else 32, "view_arch": view_arch,
+        }
+        notes.append(f"arch mismatch: ELF machine {machine}, view arch {view_arch}. "
+                     "Verify the architecture before trusting code analysis.")
+    if _program_headers(elf):
+        reason = None
+        if elf.dynamic is None and e_type in (2, 3):  # ET_EXEC or ET_DYN
+            reason = "no PT_DYNAMIC"
+        elif mismatch:
+            reason = "architecture mismatch"
+        elif arches is None:
+            reason = f"no architecture check for ELF machine {machine}"
+        if reason and (region := _relocation_region(elf, machine)):
+            notes.append(f"ELF relocations: {region}, {reason}. Whether Binary Ninja applied "
+                         "relocations is unknown; pointer slots may contain zero or link-time values.")
+    if notes:
+        result["elf_load_notes"] = notes
+    return result
+
+
+def _parse(read: Reader, file_size: int, *,
+           check: Callable[[], None] | None = None) -> ElfDynamicInfo | None:
+    header = _header(read, file_size, check=check)
+    if header is None:
+        return None
+    elf, e_type, machine = header
+    if not _program_headers(elf) or elf.dynamic is None:
+        return None
+    info = ElfDynamicInfo(e_machine=machine, elf_class=64 if elf.is64 else 32,
+                          e_type=e_type, notes=elf.notes)
+    entries = _dynamic_entries(elf, *elf.dynamic)
     if entries is None:
         return info
     tags: dict[int, int] = {}
@@ -360,23 +474,28 @@ def _gnu_hash_symbol_count(elf: _Elf, vaddr: int) -> int | None:
     return None
 
 
-def _dynsym_section_count(elf: _Elf) -> int | None:
-    """Entries in the SHT_DYNSYM section, or None when the file has no usable
-    section header table (a section-stripped binary)."""
+def _section_headers(elf: _Elf) -> Iterator[tuple[int, ...]]:
     shoff = elf.unpack("Q" if elf.is64 else "I", 0x28 if elf.is64 else 0x20)
     counts = elf.unpack("HH", 0x3A if elf.is64 else 0x2E)
     if shoff is None or counts is None or not shoff[0]:
-        return None
+        return
     shentsize, shnum = counts
     if shentsize != (64 if elf.is64 else 40) or shnum > _MAX_SECTIONS \
             or not elf.fits(shoff[0], shentsize * shnum):
-        return None
-    # Elf64_Shdr / Elf32_Shdr: sh_type, sh_size and sh_entsize are fields 1, 5, 9.
+        return
     fmt = "IIQQQQIIQQ" if elf.is64 else "IIIIIIIIII"
-    for index in range(shnum):
-        header = elf.unpack(fmt, shoff[0] + index * shentsize)
-        if header is None:
-            return None
+    # Bound both the number of raw-view calls and the allocation per call.
+    for index in range(0, shnum, 128):
+        count = min(128, shnum - index)
+        data = elf.bytes_at(shoff[0] + index * shentsize, count * shentsize)
+        if data is None:
+            return
+        yield from struct.iter_unpack(elf.endian + fmt, data)
+
+
+def _dynsym_section_count(elf: _Elf) -> int | None:
+    """Entries in SHT_DYNSYM, or None for a section-stripped binary."""
+    for header in _section_headers(elf):
         sh_type, sh_size, sh_entsize = header[1], header[5], header[9]
         if sh_type == _SHT_DYNSYM:
             return sh_size // sh_entsize if sh_entsize == (24 if elf.is64 else 16) else None

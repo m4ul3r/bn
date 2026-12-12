@@ -2387,6 +2387,68 @@ def test_load_binary_recognized_view_does_not_warn(monkeypatch, tmp_path):
     bridge._headless_views.clear()
 
 
+@pytest.mark.parametrize("machine,arch", [(164, "x86"), (164, "mips32"), (183, "aarch64")])
+def test_elf_machine_disclosure_on_load_and_target_info(monkeypatch, tmp_path, machine, arch):
+    import struct
+    from test_elf_dynamic import _build_elf
+    from bn.formatters import _render_target_info_text, _render_session_start_text
+
+    bridge, instance, _ = _setup_load_test(monkeypatch)
+    is64 = machine == 183
+    image = bytearray(_build_elf(is64=is64, endian=">"))
+    struct.pack_into(">H", image, 18, machine)
+    struct.pack_into(">H", image, 56 if is64 else 44, 0)  # no program headers
+    raw = tmp_path / "widget"
+    raw.write_bytes(image)
+    bv = _LoadBV(filename=str(raw), functions=[], raw_bytes=bytes(image))
+    bv.arch = types.SimpleNamespace(name=arch)
+    monkeypatch.setattr(bridge.bn, "load", lambda *a, **kw: bv)
+    monkeypatch.setattr(instance.targets, "resolve_with_snapshot", lambda selector: (bv, []))
+
+    result = instance._load_binary(str(raw), prefer_bndb=False)
+    info = instance._target_info("active")
+    assert result["analysis_state"] == info["analysis_state"] == "full"
+    if machine == 164:
+        warning = f"arch mismatch: ELF machine {machine}, view arch {arch}"
+        assert info["arch_mismatch"] == {"e_machine": machine, "elf_class": 32, "view_arch": arch}
+        assert f"! {warning}" in _render_target_info_text(info)
+        assert warning in _render_session_start_text({"loaded": [result]})
+        again = instance._load_binary(str(raw), prefer_bndb=False)
+        assert again["already_open"] and any(warning in n for n in again["notes"])
+    else:
+        assert "arch_mismatch" not in info and "elf_load_notes" not in info
+        assert not result["notes"]
+    bridge._headless_views.clear()
+
+
+def test_quick_elf_relocation_notes_use_the_view_and_reach_preload(monkeypatch, tmp_path):
+    from test_elf_dynamic import _rela_image
+    from bn.formatters import _render_target_info_text, _render_session_status_text
+
+    bridge, instance, _ = _setup_load_test(monkeypatch)
+    raw = tmp_path / "widget"
+    raw.write_bytes(b"not the bytes the view holds")
+    image = _rela_image()
+    bv = _LoadBV(filename=str(raw), functions=[])
+    bv.arch = types.SimpleNamespace(name="aarch64")
+    bv.parent_view = types.SimpleNamespace(
+        start=256, length=len(image), read=lambda a, n: image[a - 256:a - 256 + n])
+    monkeypatch.setattr(bridge.bn, "load", lambda *a, **kw: bv)
+    monkeypatch.setattr(instance.targets, "resolve_with_snapshot", lambda selector: (bv, []))
+    result = instance._load_binary(str(raw), quick=True)
+    info = instance._target_info("active")
+    warning, = info["elf_load_notes"]
+    assert "possible R_AARCH64_RELATIVE" in warning
+    assert warning in _render_target_info_text(info)
+    assert warning in _render_session_status_text({"items": [{"result": result}]})
+    bridge._headless_views.clear()
+    warnings = []
+    monkeypatch.setattr(bridge.bn, "log_warn", warnings.append)
+    bridge._preload_binary(str(raw), quick=True)
+    assert any(warning in text for text in warnings)
+    bridge._headless_views.clear()
+
+
 def test_load_binary_quick_with_sibling_bndb_notes_quick_ignored(monkeypatch, tmp_path):
     # #316: `load <raw> --quick` when an adjacent .bndb is substituted opened the
     # already-analyzed database and silently dropped --quick. Say so explicitly.
