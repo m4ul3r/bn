@@ -23,6 +23,13 @@ def _index(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return rows
 
 
+def _unstarted(row: dict[str, Any]) -> bool:
+    # Legacy graders marked prepared tasks as misses. Missing metrics alone
+    # don't establish that a run never started.
+    return (row['found'] is False and 'seconds' in row and row['seconds'] is None
+            and row.get('calls') == 0 and row.get('tokens') == 0)
+
+
 def compare(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
     left, right = _index(baseline), _index(candidate)
     outcomes: dict[str, list[str]] = {name: [] for name in ('both_pass', 'gain', 'loss', 'both_fail')}
@@ -34,7 +41,8 @@ def compare(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, An
         pair = left[key], right[key]
         if left[key]['kind'] != right[key]['kind']:
             raise ValueError(f'task kind changed: {key}')
-        if any(r.get('refused') or r.get('provider_error') or r['found'] is None for r in pair):
+        if any(r.get('refused') or r.get('provider_error') or r['found'] is None
+               or _unstarted(r) for r in pair):
             excluded[key] = 'interrupted'
             continue
         a, b = (r['found'] for r in pair)

@@ -27,6 +27,33 @@ def test_pair_by_id_and_measure_only_shared_successes():
     assert metrics['seconds'] == {'pairs': 0, 'median_delta': None}
 
 
+def test_unstarted_tasks_are_neither_gains_nor_losses():
+    a = _run(('rename', False, 0), ('comment', True, 2))
+    b = _run(('rename', True, 3), ('comment', False, 0))
+    a['rows'][0].update(seconds=None, tokens=0)
+    b['rows'][1].update(seconds=None, tokens=0)
+    report = compare(a, b)
+    assert report['paired'] == 0
+    assert report['excluded'] == {'rename': 'interrupted', 'comment': 'interrupted'}
+
+
+@pytest.mark.parametrize('metrics', [
+    {'seconds': 0, 'calls': 0, 'tokens': 0},
+    {'seconds': None, 'calls': 1, 'tokens': 0},
+    {'seconds': None, 'calls': 0, 'tokens': 25},
+    {'calls': 0, 'tokens': 0},
+    {'seconds': None, 'calls': 0},
+    {'seconds': None, 'tokens': 0},
+    {'calls': 0},
+])
+def test_misses_without_the_full_unstarted_signature_still_count(metrics):
+    miss = _run()
+    miss['rows'].append({'id': 'rename', 'kind': 'annotate', 'found': False, **metrics})
+    success = _run(('rename', True, 2))
+    assert compare(miss, success)['outcomes']['gain'] == ['rename']
+    assert compare(success, miss)['outcomes']['loss'] == ['rename']
+
+
 def test_no_comparable_outcomes_and_duplicate_identity():
     a = _run(('a', True, 1))
     b = _run(('a', None, 3))
