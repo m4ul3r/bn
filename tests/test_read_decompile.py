@@ -4346,11 +4346,8 @@ def _assert_runs_as_printed(command: str) -> None:
 
 
 def test_the_select_warning_prints_a_disasm_command_that_runs_1058(monkeypatch):
-    """The command names the FUNCTION ENTRY, not a select site: `bn disasm`
-    resolves an interior address by containment and refuses one that lies in a
-    block two functions share (exit 2), which is where a select in a shared
-    tail sits. The entry always resolves and lists the same code; the sites
-    are the addresses to look for in it (#1058 review)."""
+    """A select in a shared tail needs a linear window, not an ambiguous
+    function lookup. The entry still gives the full function context."""
     from bn_agent_bridge import il_format, read_decompile
 
     listing = ["add x0, x1, x2", "csel x0, x1, x2, lt", "ret", "ccmp x0, x1, #0, ge"]
@@ -4365,9 +4362,64 @@ def test_the_select_warning_prints_a_disasm_command_that_runs_1058(monkeypatch):
     # Text mode lists at most three sites; the detail says where all of them are.
     assert "--format json" in note["detail"] and "addresses" in note["detail"]
     commands = _printed_commands(note["summary"], note["detail"])
-    assert commands and all(c.endswith(" disasm 0x0") for c in commands), commands
+    assert set(commands) == {"bn -i w1 -t app disasm 0x0",
+                             "bn -i w1 -t app disasm 0x4 --linear 16"}
     for command in commands:
         _assert_runs_as_printed(command)
+
+
+def test_select_warning_opens_a_window_at_the_first_distant_site_1096(monkeypatch):
+    from bn_agent_bridge import il_format, read_decompile
+
+    func = _GuardFunc()
+    func.start = 0x401000
+    func.basic_blocks = [_GuardBlock(0x490000, 0x490004), _GuardBlock(0x401000, 0x401004),
+                         _GuardBlock(0x480000, 0x480004)]
+    listing = {0x401000: "b 0x480000", 0x480000: "csel x0, x1, x2, lt",
+               0x490000: "ccmp x0, x1, #0, ge"}
+    monkeypatch.setattr(il_format, "_disasm_instruction", lambda bv, addr, arch: (listing[addr], 4))
+    note = read_decompile._flattened_guard_warning(object(), func)
+    assert note["addresses"] == ["0x480000", "0x490000"]
+    for text in (note["summary"], note["detail"]):
+        assert "`bn disasm 0x480000 --linear 16`" in text
+        assert "`bn disasm 0x401000`" in text
+
+
+@pytest.mark.parametrize("suffix", ["", "eb"])
+def test_select_window_keeps_thumb_mode_in_overlapping_arm_function_1096(
+        monkeypatch, capsys, suffix):
+    import shlex
+
+    import bn.cli
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    arm = _FakeArch(name="armv7" + suffix)
+    thumb = _FakeArch(name="thumb2" + suffix)
+    arm.get_instruction_text = lambda data, address: (["mov r0, r0"], 4)
+    thumb.get_instruction_text = lambda data, address: (
+        ["it eq" if address == 0x1002 else "movs r0, #0"], 2)
+    outer = _FakeFunction(0x1000, "outer", arch=arm)
+    outer.basic_blocks = [_FakeBasicBlock(0x1000, 0x1008)]
+    guard = _FakeFunction(0x1002, "guard", arch=thumb)
+    guard.basic_blocks = [_FakeBasicBlock(0x1002, 0x1006)]
+    bv = _FakeBV(functions=[outer, guard], arch=arm, memory={0x1000: bytes(8)})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    monkeypatch.setattr(bridge.read_decompile.bn, "Architecture",
+                        {arm.name: arm, thumb.name: thumb}, raising=False)
+
+    def send(op, *, target, params, **kwargs):
+        assert op == "disasm"
+        return {"ok": True, "result": instance._disasm(target, **params)}
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    note = bridge.read_decompile._flattened_guard_warning(bv, guard)
+    [window] = [cmd for cmd in _printed_commands(note["summary"]) if "--linear" in cmd]
+    assert window in _printed_commands(note["detail"])
+    assert bn.cli.main(shlex.split(window)[1:]) == 0
+    output = capsys.readouterr().out
+    assert "decoded as " + thumb.name in output and "it eq" in output
+    assert "inside guard" in output and "NOT a recovered instruction" not in output
 
 
 def test_split_and_jump_warnings_print_commands_that_run_1058():
@@ -5228,20 +5280,20 @@ def _string_view(memory: bytes, *, semantics="ReadOnlyDataSectionSemantics", str
     return bv, func
 
 
-def test_raw_string_pointer_note_names_an_undefined_short_literal_970():
+def test_raw_string_pointer_note_previews_an_undefined_short_literal_970():
     bv, func = _string_view(b" -n\0\x01\x02")
     text = "    std::__ostream_insert<char>(x0, 0x402ae0);"
     note = read_decompile._raw_string_pointer_note(bv, func, text)
     assert note is not None
-    assert '0x402ae0 = " -n" (call at 0x4023dc)' in note["detail"]
-    assert "bn data retype 0x402ae0 'char[4]'" in note["detail"]
+    assert '0x402ae0: " -n" + NUL (call at 0x4023dc)' in note["detail"]
+    assert "`bn read 0x402ae0 64`" in note["detail"]
 
 
 @pytest.mark.parametrize("param_type", ["char const*", "const char*", "char*"])
 def test_raw_string_pointer_note_takes_a_short_run_passed_as_char_pointer_970(param_type):
     bv, func = _string_view(b"/\0\0\0", param_type=param_type)
     note = read_decompile._raw_string_pointer_note(bv, func, "    put(x0, 0x402ae0);")
-    assert note is not None and '0x402ae0 = "/"' in note["detail"]
+    assert note is not None and '0x402ae0: "/" + NUL' in note["detail"]
 
 
 @pytest.mark.parametrize("memory,kwargs,text", [
@@ -5775,7 +5827,11 @@ _TABLE = _hop("HLIL_CONST_PTR", "&tbl", constant=0x420010)
     _var("arg2"),
     # `goto *tbl[op & 3]`.
     _load(_plus(_TABLE, _hop("HLIL_LSL", "(op & 3) << 3"))),
-], ids=["vtable-shape", "parameter", "computed-goto"])
+    # A global filled earlier from a label table, and a method accessed
+    # through an indexed object. Neither expression establishes call vs goto.
+    _load(_hop("HLIL_CONST_PTR", "&current", constant=0x420020)),
+    _load(_load(_plus(_var("objects"), _hop("HLIL_LSL", "i << 3")))),
+], ids=["vtable-shape", "parameter", "computed-goto", "global", "indexed-object"])
 def test_every_unresolved_exit_jump_gets_one_neutral_warning_1000(dest):
     # Three review rounds could not tell a tail call from a computed goto by
     # the IL; every shape gets the same row, naming both and claiming neither.
@@ -5787,6 +5843,9 @@ def test_every_unresolved_exit_jump_gets_one_neutral_warning_1000(dest):
     detail = warning["detail"]
     assert f"to `{row['target']}`" in detail and "❓ marks control flow" in detail
     assert "argument registers (x0, x1, x2)" in detail and "bn proto set" in detail
+    # A site listing now starts at the jump, after the argument setup.
+    assert "`bn disasm 0x400570`" in detail and "`bn disasm 0x40058c`" not in detail
+    assert "Neither clue alone proves" in detail
     assert "computed goto or jump table" in detail
     for claim in ("virtual", "slot", "through the function pointer", "is an indirect tail call"):
         assert claim not in detail and claim not in warning["summary"]
@@ -5954,7 +6013,7 @@ def _libc_string_view(memory, *, name, kind="ImportedFunctionSymbol", params=(),
         get_string_at=lambda a: None,
         get_data_var_at=lambda a: None,
         get_sections_at=lambda a: [section],
-        read=lambda a, n: memory[:n],
+        read=lambda a, n: memory[:n] if a == 0x661bd8 else b"",
         get_function_at=lambda a: callee if a == 0x401100 else None,
         get_symbol_at=lambda a: symbol if a == 0x401100 else None,
         platform=types.SimpleNamespace(type_libraries=libraries),
@@ -5985,9 +6044,9 @@ def test_a_short_literal_to_an_untyped_libc_import_is_named_994(kwargs):
     # rendering showed `strcmp(arg2, "C")`, the untyped one a bare address.
     bv, func = _libc_string_view(b"C\0", **kwargs)
     note = read_decompile._raw_string_pointer_note(bv, func, _LIBC_TEXT)
-    assert note is not None and '0x661bd8 = "C" (call at 0x51c884)' in note["detail"]
+    assert note is not None and '0x661bd8: "C" + NUL (call at 0x51c884)' in note["detail"]
     assert note["strings"] == [{"address": "0x661bd8", "value": "C", "call": "0x51c884",
-                                "inline": False}]
+                                "evidence": "printable_bytes_before_nul", "inline": False}]
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -6030,8 +6089,34 @@ def test_a_data_placeholder_is_not_named_without_a_char_pointer_994():
     bv, func = _libc_string_view(b"ABC\0", name="memcmp", params=("void const*", "void const*"))
     assert read_decompile._raw_string_pointer_note(
         bv, func, "    return memcmp(arg1, &data_661bd8, 0x10);") is None
-    assert read_decompile._raw_string_pointer_note(
-        bv, func, "    return memcmp(arg1, 0x661bd8, 0x10);") is not None
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"name": "memcmp", "params": ("void const*", "void const*", "size_t")},
+    {"name": "hash_bytes", "kind": "FunctionSymbol", "params": ("int", "char*")},
+    {"name": "strcmp", "kind": "FunctionSymbol"},
+    {"name": "strcmp@FAKE_1.0", "params": ("char const*", "char const*")},
+])
+def test_printable_prefix_of_integer_array_is_only_a_byte_preview_1019(kwargs):
+    bv, func = _libc_string_view(b"ABC\0\x07\0\0\0\x08\0\0\0\x09\0\0\0", **kwargs)
+    array = types.SimpleNamespace(type="int32_t[4]")
+    bv.get_data_var_at = lambda a: array if a == 0x661bd8 else None
+    if kwargs["name"] == "memcmp":
+        func.mlil.instructions[0].params.append(_op("MLIL_CONST", constant=16))
+        text = "    return memcmp(arg1, 0x661bd8, 0x10);"
+    else:
+        text = f"    return {kwargs['name']}(arg1, 0x661bd8);"
+    found = read_decompile._raw_string_pointer_findings(bv, func, text)
+    noted, inline = read_decompile._place_string_notes(
+        func, text, [0x51c884], [(text, "")], found)
+    assert noted.endswith('/* bn: bytes at 0x661bd8: "ABC" + NUL */')
+    note = read_decompile._raw_string_pointer_note(bv, func, noted, found, inline)
+    assert note["strings"][0]["evidence"] == "printable_bytes_before_nul"
+    assert "printable bytes" in note["summary"] and "integer array" in note["detail"]
+    for message in (note["summary"], note["detail"]):
+        assert "data retype" not in message and "undefined string" not in message
+        assert "`bn read 0x661bd8 64`" in message
+    assert "bn -i w1 -t app read 0x661bd8 64" in _printed_commands(note["detail"])
 
 
 def test_offset_types_resolve_by_rendered_name_like_types_show_1000():
@@ -6292,15 +6377,16 @@ def test_raw_string_notes_go_on_each_call_line_that_shows_the_address_1038():
     noted, inline = read_decompile._place_string_notes(
         func, text, [0x400af8, 0x400af8, 0x400b10, 0x400b2c], parts, found)
     lines = noted.split("\n")
-    assert lines[0] == '    if (strcmp(arg1, 0x400c98))  /* bn: 0x400c98 = "a" */'
+    assert lines[0] == '    if (strcmp(arg1, 0x400c98))  /* bn: bytes at 0x400c98: "a" + NUL */'
     # Before a trailing `//` comment, so annotation redaction still matches it.
-    assert lines[2] == '        if (strcmp(arg1, 0x400ca0))  /* bn: 0x400ca0 = "c" */  // checked'
+    assert lines[2] == ('        if (strcmp(arg1, 0x400ca0))  '
+                        '/* bn: bytes at 0x400ca0: "c" + NUL */  // checked')
     assert lines[3] == "        x1 = 3;"
     assert inline == {0x400c98, 0x400ca0}
     note = read_decompile._raw_string_pointer_note(None, func, noted, found, inline)
     assert "2 marked inline" in note["summary"] and "+1 more (--explain lists all)" in note["summary"]
     # Every value is in the detail, not two and a count.
-    assert all(f'= "{v}"' in note["detail"] for v in "acd")
+    assert all(f': "{v}" + NUL' in note["detail"] for v in "acd")
     assert [s["inline"] for s in note["strings"]] == [True, True, False]
 
 
