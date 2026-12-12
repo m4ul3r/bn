@@ -147,7 +147,8 @@ class _RecordExplicitOption(argparse.Action):
         setattr(namespace, f"_{self.dest}_explicit", True)
 
 
-_OUTPUT_PLACEMENT = "place {} after the command and any subcommands"
+def _output_placement(option: str | None) -> str:
+    return f"place {option} after the command and any subcommands"
 
 
 class _MisplacedOutputOption(argparse.Action):
@@ -155,7 +156,7 @@ class _MisplacedOutputOption(argparse.Action):
 
     def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
                  values: Any, option_string: str | None = None) -> None:
-        parser.error(_OUTPUT_PLACEMENT.format(option_string))
+        parser.error(_output_placement(option_string))
 
 
 class _DualRoleSubparsers(argparse._SubParsersAction):
@@ -164,9 +165,9 @@ class _DualRoleSubparsers(argparse._SubParsersAction):
     def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
                  values: Any, option_string: str | None = None) -> None:
         if namespace.out is not None:
-            parser.error(_OUTPUT_PLACEMENT.format("--out"))
+            parser.error(_output_placement("--out"))
         if getattr(namespace, "_format_explicit", False):
-            parser.error(_OUTPUT_PLACEMENT.format("--format"))
+            parser.error(_output_placement("--format"))
         super().__call__(parser, namespace, values, option_string)
 
 
