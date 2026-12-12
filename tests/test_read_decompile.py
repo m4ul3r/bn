@@ -7054,19 +7054,34 @@ def test_the_values_refusal_prints_an_il_command_that_parses_1033(monkeypatch):
 # --- #1042 item 3: function_info_batch --------------------------------------
 
 
-def test_function_info_batch_keeps_a_miss_in_place_at_the_bridge_1042(monkeypatch):
+@pytest.mark.parametrize(("selector", "blocks"), [(None, False), ("sample", True)])
+def test_function_info_batch_keeps_a_miss_in_place_at_the_bridge_1042(monkeypatch, selector, blocks):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
-    bv = _FakeBV(functions=[_FakeFunction(0x401000, "handle"),
-                            _FakeFunction(0x402000, "parse_file")])
-    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    handle = _FakeFunction(0x401000, "handle")
+    handle.basic_blocks = [_FakeBasicBlock(0x401000, 0x401008)]
+    bv = _FakeBV(functions=[handle, _FakeFunction(0x402000, "parse_file")])
+    calls = []
 
-    result = instance._function_info_batch(None, ["handle", "nosuchfn", "0x402000"])
+    def resolve(target):
+        calls.append(target)
+        return bv
+
+    monkeypatch.setattr(instance.ctx, "_resolve_view", resolve)
+    result = instance._function_info_batch(
+        selector, ["handle", "nosuchfn", "0x402000"], blocks=blocks)
+
+    assert calls == [selector]  # #1058 item 14: reuse the view even across a miss.
 
     assert result["kind"] == "function_info_batch"
     assert [row["identifier"] for row in result["functions"]] == [
         "handle", "nosuchfn", "0x402000"]
     assert [row["ok"] for row in result["functions"]] == [True, False, True]
+    first = result["functions"][0]["info"]
+    if blocks:
+        assert first["blocks"][0]["start"] == "0x401000"
+    else:
+        assert "blocks" not in first
     assert result["functions"][2]["info"]["function"]["name"] == "parse_file"
     assert "nosuchfn" in result["functions"][1]["error"]
     assert (result["requested"], result["resolved"]) == (3, 2)

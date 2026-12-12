@@ -2133,7 +2133,10 @@ def _basic_block_ranges(func) -> list[dict[str, Any]]:
 
 
 def _function_info(ctx, selector: str | None, identifier, *, blocks: bool = False):
-    bv = ctx._resolve_view(selector)
+    return _function_info_in_view(ctx, ctx._resolve_view(selector), identifier, blocks=blocks)
+
+
+def _function_info_in_view(ctx, bv, identifier, *, blocks: bool) -> dict[str, Any]:
     require_analysis(bv, "Function info")
     func = ctx._find_function(bv, identifier, contained=True)
     metadata = il_format._function_metadata(func)
@@ -2178,14 +2181,14 @@ def _function_info_batch(ctx, selector: str | None, identifiers, *, blocks: bool
     # As in `_decompile_batch`: the target is not per identifier, so a refusal
     # (several targets open, an unknown selector) fails the request once with
     # its listing instead of repeating it in every row (#1058 item 14).
-    ctx._resolve_view(selector)
+    bv = ctx._resolve_view(selector)
     rows: list[dict[str, Any]] = []
     for identifier in identifiers:
         try:
             rows.append({
                 "identifier": identifier,
                 "ok": True,
-                "info": _function_info(ctx, selector, identifier, blocks=blocks),
+                "info": _function_info_in_view(ctx, bv, identifier, blocks=blocks),
             })
         except Exception as exc:  # noqa: BLE001 - one miss must not sink the batch
             rows.append({
