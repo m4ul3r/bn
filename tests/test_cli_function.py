@@ -364,6 +364,149 @@ def test_disasm_count_exact_start_no_linear_steer(fake_transport, capsys):
     assert "--linear" not in out
 
 
+def _disasm_row(identifier: str, text: str = "0x401000  ret", **metadata) -> dict:
+    return {"identifier": identifier, "ok": True, "disassembly": {"text": text, **metadata}}
+
+
+def _disasm_batch(*rows: dict) -> dict:
+    return {"kind": "disasm_batch", "target_id": "1:1:1", "functions": list(rows),
+            "requested": len(rows), "resolved": sum(row["ok"] for row in rows)}
+
+
+def test_disasm_batch_preserves_order_duplicates_notes_and_failures(fake_transport, capsys):
+    inside = _disasm_row(
+        "0x401010", "0x401010  nop",
+        function={"name": "parse", "address": "0x401000"},
+        resolved_from={"requested_address": "0x401010", "offset": "+0x10"},
+        from_address="0x401010", line_range={"start": 5, "end": 5}, total_lines=5,
+        continues_into={"from": "0x401010", "note": "falls through into finish"},
+    )
+    result = _disasm_batch(
+        inside, {"identifier": "missing", "ok": False, "error": "Function not found: missing"},
+        {"identifier": "long", "ok": False,
+         "error": "Over 200 lines; use `bn disasm long --lines 1:200`"}, inside,
+    )
+    calls = fake_transport({"disasm_batch": {"ok": True, "result": result}})
+    ids = ["0x401010", "missing", "long", "0x401010"]
+    assert bn.cli.main(["-i", "demo", "-t", "app", "disasm", *ids]) == 2
+    assert [call["op"] for call in calls] == ["disasm_batch"]
+    assert calls[0]["target"] == "app" and calls[0]["instance_id"] == "demo"
+    assert calls[0]["params"] == {"identifiers": ids}
+    out = capsys.readouterr().out
+    assert out.count("0x401010 is inside parse @ 0x401000 (+0x10); listing from 0x401010") == 2
+    assert out.count("// lines 5-5 of 5\n0x401010  nop\n// falls through into finish") == 2
+    assert out.index("0x401010  nop") < out.index("error: Function not found: missing") \
+        < out.index("`bn -i demo -t app disasm long --lines 1:200`") < out.rindex("0x401010  nop")
+    assert out.rstrip().endswith("2 of 4 resolved")
+
+
+@pytest.mark.parametrize("size", [1, 2, 8])
+def test_disasm_json_keeps_single_shape_and_accepts_batch_bounds(fake_transport, capsys, size):
+    ids = [f"fn{i}" for i in range(size)]
+    rows = [_disasm_row(name, f"{hex(0x401000 + i)}  ret") for i, name in enumerate(ids)]
+    if size == 1:
+        op, params, result = "disasm", {"identifier": ids[0]}, rows[0]["disassembly"]
+    else:
+        op, params, result = "disasm_batch", {"identifiers": ids}, _disasm_batch(*rows)
+    calls = fake_transport({op: {"ok": True, "result": result}})
+    assert bn.cli.main(["disasm", *ids, "-t", "app", "--format", "json"]) == 0
+    assert [call["params"] for call in calls] == [params]
+    assert json.loads(capsys.readouterr().out) == result
+
+
+@pytest.mark.parametrize("extra", [
+    ["--linear"], ["--linear", "4"], ["--mode", "arm"], ["--snap-to-instruction"],
+    ["--count", "2"], ["--limit", "2"], ["--lines", "1:2", "--lines", "5"],
+])
+def test_disasm_batch_refuses_single_only_options_before_target_lookup(fake_transport, capsys, extra):
+    calls = fake_transport()
+    assert bn.cli.main(["disasm", "parse", "finish", *extra]) == 2
+    assert not calls
+    assert extra[0] in capsys.readouterr().err
+
+
+def test_disasm_batch_counts_duplicate_ids_toward_limit(fake_transport, capsys):
+    calls = fake_transport()
+    assert bn.cli.main(["disasm", *(["parse"] * 9), "--format", "json"]) == 2
+    assert not calls
+    assert "at most 8" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("change", [
+    {"functions": None}, {"functions": []}, {"functions": [_disasm_row("a")]},
+    {"functions": [_disasm_row("b"), _disasm_row("a")]},
+    {"functions": [_disasm_row("a"), {**_disasm_row("b"), "ok": "false"}]},
+    {"functions": [_disasm_row("a"), {"identifier": "b", "ok": True}]},
+    {"functions": [_disasm_row("a"), _disasm_row("b", text=None)]},
+    {"requested": 1}, {"resolved": 1},
+])
+def test_disasm_batch_rejects_incomplete_or_malformed_reply(fake_transport, capsys, change):
+    result = {**_disasm_batch(_disasm_row("a"), _disasm_row("b")), **change}
+    fake_transport({"disasm_batch": {"ok": True, "result": result}})
+    assert bn.cli.main(["disasm", "a", "b", "-t", "app", "--format", "json"]) == 2
+    error = json.loads(capsys.readouterr().out)
+    assert error["ok"] is False and "Malformed disasm_batch" in error["error"]
+
+
+def test_disasm_batch_target_refusal_replays_all_identifiers(monkeypatch, capsys):
+    from bn.target_hint import format_multi_target_hint
+    from shlex import split
+
+    targets = [{"selector": "app", "target_id": "1:1:1", "view_id": "1"},
+               {"selector": "lib", "target_id": "1:2:2", "view_id": "2"}]
+    calls = []
+
+    def refuse(op, *, target, **kwargs):
+        calls.append((op, target))
+        raise bn.cli.BridgeError(format_multi_target_hint("Unknown target.", targets))
+
+    monkeypatch.setattr(bn.cli, "send_request", refuse)
+    ids = ["entry one", "-other"]
+    assert bn.cli.main(["disasm", "-t", "missing", "--", *ids]) == 2
+    out, err = capsys.readouterr()
+    assert not out and calls == [("disasm_batch", "missing")]
+    commands = [split(line, comments=True) for line in err.splitlines() if line.startswith("  bn ")]
+    assert len(commands) == 2
+    for command, target in zip(commands, ("app", "lib"), strict=True):
+        parsed = bn.cli.build_parser().parse_args(command[1:])
+        assert parsed.target == target and parsed.identifier == ids
+
+
+@pytest.mark.parametrize("destination", ["stdout", "out", "spill"])
+def test_disasm_batch_ndjson_keeps_mixed_rows_and_status(
+        fake_transport, tmp_session, monkeypatch, capsys, destination):
+    result = _disasm_batch(_disasm_row("a"), {"identifier": "b", "ok": False, "error": "missing"})
+    fake_transport({"disasm_batch": {"ok": True, "result": result}})
+    argv = ["disasm", "a", "b", "-t", "app", "--format", "ndjson"]
+    if destination == "out":
+        argv.extend(["--out", str(tmp_session / "listings.ndjson")])
+    elif destination == "spill":
+        monkeypatch.setenv("BN_SPILL_TOKENS", "1")
+    assert bn.cli.main(argv) == 2
+    out, err = capsys.readouterr()
+    if destination != "stdout":
+        envelope = json.loads(out)
+        assert envelope["result_ok"] is False
+        if destination == "spill":
+            assert "--out" in envelope["rerun"] and "--count" not in err
+        out = (tmp_session / envelope["artifact_path"]).read_text()
+    assert [json.loads(line) for line in out.splitlines()] == [
+        *result["functions"], {"_meta": True, "kind": "disasm_batch", "target_id": "1:1:1",
+                               "requested": 2, "resolved": 1}]
+
+
+def test_disasm_batch_estimate_measures_the_batch_not_a_single_window(fake_transport, capsys):
+    result = _disasm_batch(_disasm_row("a"), _disasm_row("b"))
+    fake_transport({"disasm_batch": {"ok": True, "result": result}})
+    argv = ["disasm", "a", "b", "-t", "app", "--format", "json"]
+    assert bn.cli.main(argv) == 0
+    size = len(capsys.readouterr().out.encode())
+    assert bn.cli.main([*argv, "--estimate-output"]) == 0
+    estimate = json.loads(capsys.readouterr().out)
+    assert estimate["estimated"] is True and estimate["bytes"] == size
+    assert "--out" in estimate["rerun"] and "functions" not in estimate
+
+
 # #626 review (Finding 2): the function-scoped reads that gained
 # mid-function-address tolerance (structured-il, dataflow defuse/callgraph/values)
 # must surface `resolved_from` in TEXT mode exactly like the
@@ -1527,13 +1670,14 @@ def test_disasm_lines_disjoint_no_phantom_rows(fake_transport, capsys, start, en
 
 
 @pytest.mark.parametrize("anchor", ["0x1010", "0x1014"])
-def test_disasm_lines_disjoint_interior_window(fake_transport, capsys, anchor):
+@pytest.mark.parametrize("ranges", [["--lines", "4:8,2:2"], ["--lines", "4:8", "--lines", "2:2"]])
+def test_disasm_lines_disjoint_interior_window(fake_transport, capsys, anchor, ranges):
     calls = fake_transport({"disasm": {"ok": True, "result": {
         "text": "0x1010 nop\n0x1014 nop\n0x1018 ret", "total_lines": 7,
         "line_range": {"start": 5, "end": 7},
         "continues_into": {"from": anchor, "note": "continuation"},
     }}})
-    rc = bn.cli.main(["disasm", "0x100c", "-t", "active", "--lines", "4:8,2:2"])
+    rc = bn.cli.main(["disasm", "0x100c", "-t", "active", *ranges])
     assert rc == 0
     assert len(calls) == 1
     assert calls[0]["params"]["line_start"] == 2

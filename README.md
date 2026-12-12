@@ -392,6 +392,12 @@ bn imports
 
 `bn decompile --addresses` shows Binary Ninja's address for each statement. Several calls can be folded into one statement; use `bn disasm` for exact instruction addresses. In `bn function structured-il --format json`, `operands_summary` contains display strings, including `name#version` for SSA variables and bracketed lists for call arguments.
 
+`bn disasm <fn> [<fn> ...]` lists functions on one target in input order, including duplicates. For both single and batch reads, a name or entry address shows the whole function. An interior address starts the listing at the instruction containing that address.
+
+With 2–8 identifiers, the 200-line cap applies to each listing from its starting instruction, not to the size of the containing function. A missing function or a listing over the cap produces an error for that entry, not a truncated listing. The command keeps successful results and exits 2. A target error fails the whole request.
+
+Use a single identifier for `--linear`, `--mode`, `--snap-to-instruction`, `--count`, `--limit` or `--lines`. For a long function, try `bn disasm <fn> --lines 1:200` or `bn disasm <address> --count 20`. More than eight identifiers or a batch with any of these options is rejected before dispatch.
+
 `bn proto get` shows object-parameter and first-argument notes in text when Binary Ninja's demangler describes a leading object. JSON retains the caller observations even without that evidence.
 
 `bn function search` stays case-insensitive substring matching by default. Add `--regex` when you need regular expressions. `bn function list` and `bn function search` both accept `--min-address` and `--max-address` to filter by function start address.
@@ -453,35 +459,21 @@ Declarative checks cover persisted file hashes/ranges, saved loaded function ana
 
 ## Python
 
-`bn decompile` is the HLIL-text convenience lane. It is useful for quick function reading, but typed layouts remain authoritative in `bn types show` and `bn struct show`.
+Start with native commands for common reads. For example, `bn decompile` shows how a function uses a value; `bn struct show` shows the declared layout. When the answer needs repeated reads or a calculation across objects, use `bn py exec` to compute it inside the live Binary Ninja process and return just the result.
 
-Run Python inside the Binary Ninja process for one-off inspection and BN-native scripting:
+Use `--code` for a one-liner, or `--stdin` with a quoted heredoc (or `--script`) for multiline Python:
 
 ```bash
-bn py exec --code "print(hex(bv.entry_point)); result = {'functions': len(list(bv.functions))}"
+bn py exec --code "print(hex(bv.entry_point))"
 
 bn py exec --stdin <<'PY'
-print(hex(bv.entry_point))
-result = {"functions": len(list(bv.functions))}
+# Count functions by number of basic blocks without transferring each function.
+from collections import Counter
+result = dict(Counter(len(f.basic_blocks) for f in bv.functions))
 PY
 ```
 
-Use `--stdin` or `--script` for multiline Python snippets. Use `--code` for true one-liners only.
-
-```bash
-bn py exec --stdin <<'PY'
-out = []
-for f in bv.functions:
-    if 0x416000 <= f.start < 0x41C000:
-        out.append((f.start, f.symbol.short_name))
-out.sort()
-print("\n".join(f"{addr:#x} {name}" for addr, name in out))
-PY
-```
-
-Use a quoted heredoc for multiline Python snippets.
-
-When you need counts from BN iterators such as `f.hlil.instructions`, materialize them explicitly with `list(...)` or consume them with `sum(1 for ...)` instead of assuming sequence semantics.
+For iterators such as `f.hlil.instructions`, count with `sum(1 for _ in ...)` rather than assuming sequence semantics. Use native commands to check the facts behind a result, apply verified edits and save the database.
 
 The `py exec` environment includes:
 
@@ -491,6 +483,47 @@ The `py exec` environment includes:
 - `result`
 
 Stdout and `result` are both returned. If `result` is not JSON-serializable, `bn` returns `repr(result)` and includes a warning instead of silently stringifying the whole response.
+
+## Verify a type layout
+
+`bn struct verify NAME` checks the live layout without saving or reanalyzing. Use the exact registered name, including case and namespace (for example, `game::Player`). `Player` won't match `PLAYER`. A registered typedef is followed to its underlying aggregate. Supply exactly one of `--expect` (inline JSON) or `--file` (a path to the same JSON object):
+
+```bash
+bn struct verify Player --expect '{"members":{"hp":{"offset":0,"width":4,"signed":true}}}'
+bn struct verify Player --file player.json --format json
+```
+
+For example, `player.json` could check both an integer and an embedded type:
+
+```json
+{
+  "kind": "struct",
+  "alignment": 4,
+  "members": {
+    "hp": {"offset": 0, "width": 4, "signed": true},
+    "position": {"offset": 4, "embedded": "Point"}
+  }
+}
+```
+
+Only requested facts are checked. Extra members are fine. Use a nonempty subset of these fields; omit facts you don't need rather than supplying `null`. Unknown or duplicate keys are rejected.
+
+- `size` and `alignment` are integer byte counts (`size` ≥ 0, `alignment` ≥ 1). `kind` is `struct`, `union` or `class`.
+- `members` maps one or more member names to nonempty objects. Each can specify `offset` and `width` (nonnegative integer byte counts), `signed` (boolean, integers only) and `kind` (`integer`, `struct`, `union`, `class`, `pointer`, `array` or `other`). Bitfield width is unknown.
+- For an aggregate member, `anonymous` (boolean) describes the type, not the field name. Use `embedded` (registered name) or `type_id` (registration ID) to check the member's own by-value reference. Both are nonempty strings and require a matching live registration. A matching display name, pointer or inline lookalike isn't enough.
+- `embedded: "game::Point"` means `Point` in namespace `game`, not a single name containing a literal `::`. If the spelling is ambiguous or the registration uses a literal `::`, check `type_id` instead of `embedded`.
+
+Missing or ambiguous members and unknown (`null`) observations never satisfy a check. Text is the default. `--format json` returns `kind: "struct_verification"`, `name`, `ok`, a `checks` count and `mismatches` with `field`, `expected`, `observed` and `reason`. Exit `0` means a match; `2` means a mismatch, invalid input or a read failure, including a bridge without layout verification support.
+
+A live match doesn't prove persistence. In a headless session named `work` with one target, check before saving, then reopen the database and repeat the same check. Use the path reported by `save` (here `./prog.bndb`):
+
+```bash
+bn -i work struct verify Player --file player.json &&
+bn -i work save &&
+bn session stop work &&
+bn session start ./prog.bndb --instance-id work &&
+bn -i work struct verify Player --file player.json
+```
 
 ## Mutation Commands
 

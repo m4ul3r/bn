@@ -4771,6 +4771,9 @@ class BinaryNinjaBridge:
     def _disasm(self, *a, **k):
         return read_decompile._disasm(self.ctx, *a, **k)
 
+    def _disasm_batch(self, *a, **k):
+        return read_decompile._disasm_batch(self.ctx, *a, **k)
+
     def _cfg(self, *a, **k):
         return read_decompile._cfg(self.ctx, *a, **k)
 
@@ -5705,6 +5708,24 @@ def _bind_disasm(bridge, params, target):
     )
 
 
+@op("disasm_batch", lock="read")
+def _bind_disasm_batch(bridge, params, target):
+    extra = params.keys() - {"identifiers"}
+    if extra:
+        raise OperationFailure(
+            "invalid_request",
+            f"disasm_batch accepts only `identifiers`; unexpected: {', '.join(sorted(extra))}",
+        )
+    identifiers = params.get("identifiers")
+    if (not isinstance(identifiers, list) or not 2 <= len(identifiers) <= 8
+            or not all(isinstance(item, str) and item.strip() for item in identifiers)):
+        raise OperationFailure(
+            "invalid_request",
+            "disasm_batch requires `identifiers` to be a list of 2 to 8 non-empty strings",
+        )
+    return bridge._disasm_batch(target, identifiers)
+
+
 @op("xrefs", lock="read")
 def _bind_xrefs(bridge, params, target):
     return bridge._xrefs(
@@ -5752,6 +5773,7 @@ def _bind_type_info(bridge, params, target):
         target,
         str(params["type_name"]),
         require_struct=_validate_bool(params.get("require_struct"), label="require_struct", default=False),
+        verify_layout=_validate_bool(params.get("verify_layout"), label="verify_layout", default=False),
     )
 
 

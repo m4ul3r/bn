@@ -20,13 +20,15 @@ Import direction is one-way: this module imports ``_shared`` (plus
 """
 from __future__ import annotations
 
+from typing import Any
+
 try:
-    import binaryninja as bn  # noqa: F401  (kept for parity with sibling read modules)
+    import binaryninja as bn
 except ModuleNotFoundError:  # importable without the Binary Ninja runtime (tests, tooling)
     bn = None  # type: ignore[assignment]
 
 from . import read_misc
-from ._shared import _validate_count
+from ._shared import _split_qualified_name, _type_class_name, _validate_count
 from .read_listing import _analysis_state_fields
 
 
@@ -119,10 +121,111 @@ def _follow_typedef(bv, resolved_name: str, type_obj):
     return resolved_name, type_obj, None
 
 
-def _type_info(ctx, selector: str | None, type_name: str, *, require_struct: bool = False):
+_STRUCTURE_KINDS = {
+    "StructStructureType": "struct",
+    "UnionStructureType": "union",
+    "ClassStructureType": "class",
+}
+_MEMBER_KINDS = {
+    "IntegerTypeClass": "integer",
+    "PointerTypeClass": "pointer",
+    "ArrayTypeClass": "array",
+}
+
+
+def _structure_kind(type_obj: Any) -> str | None:
+    variant = getattr(type_obj, "type", None)
+    return _STRUCTURE_KINDS.get(getattr(variant, "name", variant))
+
+
+def _layout_key(name: str) -> Any:
+    # A flat key containing literal colons can coexist with a scoped key
+    # printed identically. Verification must not retry one as the other.
+    if "::" in name:
+        parts = _split_qualified_name(name)
+        if len(parts) > 1:
+            return bn.QualifiedName(parts)
+    return name
+
+
+def _embedded_identity(bv: Any, ref: Any) -> tuple[str | None, str | None]:
+    """The member's own reference, not a pointee, a typedef target or a printed tag."""
+    type_id = getattr(ref, "type_id", None)
+    name = getattr(ref, "name", None)
+    if not isinstance(type_id, str) or not type_id or not name:
+        return None, None
+    # The native components identify the registration even when the printed
+    # spelling would select a different type (e.g. ["ui::Point"] vs ["ui", "Point"]).
+    key = _layout_key(name) if isinstance(name, str) else name
+    try:
+        if bv.get_type_id(key) != type_id:
+            return None, None
+    except (AttributeError, KeyError, RuntimeError):
+        return None, None  # No readable registration is not evidence of an identity.
+    text = str(name)
+    if not isinstance(name, str) and name.name != _split_qualified_name(text):
+        return None, type_id
+    return text, type_id
+
+
+def _byte_count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _verification_member(bv: Any, member: Any) -> dict[str, Any]:
+    name = getattr(member, "name", None) or ""
+    original = getattr(member, "type", None)
+    terminal = original
+    named = _is_named_type_ref(original)
+    if named:
+        _, terminal, error = _follow_typedef(bv, name, original)
+        if error:
+            terminal = None
+
+    tc = _type_class_name(terminal)
+    kind = signed = embedded = type_id = anonymous = None
+    if tc == "StructureTypeClass":
+        kind = _structure_kind(terminal)
+        if named:
+            embedded, type_id = _embedded_identity(bv, original)
+            anonymous = False
+        else:
+            # An inline aggregate is a concrete StructureType without a
+            # registration. Its field can still have a perfectly ordinary name.
+            registration = getattr(original, "registered_name", ...)
+            if registration is not ...:
+                anonymous = registration is None
+    elif tc:
+        kind = _MEMBER_KINDS.get(tc, "other")
+        if kind == "integer":
+            flag = getattr(terminal, "signed", None)
+            value = getattr(flag, "value", flag)
+            if isinstance(value, bool) and getattr(flag, "confidence", 1):
+                signed = value
+
+    # The member's stored width, not the size of a possibly redeclared
+    # target. A bitfield's storage unit is not its byte width.
+    width = None if getattr(member, "bit_width", 0) else _byte_count(getattr(original, "width", None))
+    return {
+        "name": name, "offset": _byte_count(getattr(member, "offset", None)), "width": width,
+        "signed": signed, "kind": kind, "embedded": embedded, "type_id": type_id,
+        "anonymous": anonymous,
+    }
+
+
+def _type_info(ctx, selector: str | None, type_name: str, *, require_struct: bool = False,
+               verify_layout: bool = False):
     bv = ctx._resolve_view(selector)
-    resolved_name, type_obj = ctx._find_type(bv, type_name)
-    if require_struct:
+    if verify_layout:
+        # Show's case-insensitive fallback could verify a different registration
+        # after a reload (e.g. POINT survived but Point did not).
+        resolved_name = type_name
+        type_obj = bv.get_type_by_name(_layout_key(type_name))
+        if type_obj is None:
+            raise RuntimeError(f"Type not found: {type_name} (exact registration required)")
+    else:
+        resolved_name, type_obj = ctx._find_type(bv, type_name)
+    if require_struct or verify_layout:
         resolved_name, type_obj, follow_error = _follow_typedef(bv, resolved_name, type_obj)
         if follow_error is not None:
             # The alias could not be followed at all: reporting "not a struct-like
@@ -131,6 +234,15 @@ def _type_info(ctx, selector: str | None, type_name: str, *, require_struct: boo
             raise RuntimeError(
                 f"Could not resolve typedef {resolved_name!r} to a struct: {follow_error}"
             )
-        if getattr(type_obj, "members", None) is None:
+        members = getattr(type_obj, "members", None)
+        if members is None or (verify_layout and _type_class_name(type_obj) != "StructureTypeClass"):
             raise RuntimeError(f"Type is not a struct-like type: {resolved_name}")
-    return ctx._type_entry(resolved_name, type_obj, bv)
+    entry = ctx._type_entry(resolved_name, type_obj, bv)
+    if verify_layout:
+        entry["verification_layout"] = {
+            "size": _byte_count(getattr(type_obj, "width", None)),
+            "alignment": _byte_count(getattr(type_obj, "alignment", None)),
+            "kind": _structure_kind(type_obj),
+            "members": [_verification_member(bv, member) for member in members],
+        }
+    return entry

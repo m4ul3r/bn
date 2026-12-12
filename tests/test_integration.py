@@ -638,6 +638,73 @@ class TestLocalMutationProvenance:
         assert after == before
 
 
+def test_struct_verify_preserves_embedded_identity_after_reopen(tmp_path: Path) -> None:
+    # A fresh bridge must read the explicit export, not the live view or a sidecar.
+    prog = shutil.copy2(HELLO_BINARY, tmp_path / "prog")
+    database = tmp_path / "layout.bndb"
+    contract = tmp_path / "layout.json"
+    verify = ("struct", "verify", "LayoutSample", "--format", "json")
+    inst = _session_start(str(prog))["instance_id"]
+    try:
+        # All three point-shaped fields have the same width on this fixture.
+        declared = _bn(
+            "--instance", inst, "types", "declare",
+            "typedef short LayoutDelta; "
+            "struct LayoutPoint { int x; int y; }; "
+            "struct LayoutSample { unsigned short count; LayoutDelta delta; "
+            "struct LayoutPoint point; struct { int x; int y; } mirror; "
+            "struct LayoutPoint *source; };")
+        assert declared.returncode == 0, (declared.stdout, declared.stderr)
+        probe = _bn("--instance", inst, "py", "exec", "--code",
+                    "result = bv.get_type_id('LayoutPoint')", "--format", "json")
+        assert probe.returncode == 0, (probe.stdout, probe.stderr)
+        point_id = json.loads(probe.stdout)["result"]
+        assert point_id
+        identity = {"embedded": "LayoutPoint", "type_id": point_id}
+
+        wrong = {"size": 28, "alignment": 4, "members": {
+            "delta": {"signed": False, "width": 4},
+            "point": {"offset": 8},
+            "mirror": identity,
+            "source": identity,
+        }}
+        refused = _bn("--instance", inst, *verify, "--expect", json.dumps(wrong))
+        assert refused.returncode == 2, (refused.stdout, refused.stderr)
+        mismatch = json.loads(refused.stdout)
+        assert mismatch["ok"] is False and mismatch["checks"] == 9, mismatch
+        assert {m["field"]: m["observed"] for m in mismatch["mismatches"]} == {
+            "size": 32, "alignment": 8, "members.delta.signed": True,
+            "members.delta.width": 2, "members.point.offset": 4,
+            "members.mirror.embedded": None, "members.mirror.type_id": None,
+            "members.source.embedded": None, "members.source.type_id": None,
+        }
+
+        expected = {"kind": "struct", "size": 32, "alignment": 8, "members": {
+            "count": {"width": 2, "signed": False},
+            "delta": {"kind": "integer", "width": 2, "signed": True},
+            "point": {"kind": "struct", "offset": 4, "width": 8, "anonymous": False, **identity},
+            "mirror": {"kind": "struct", "width": 8, "anonymous": True},
+            "source": {"kind": "pointer", "width": 8},
+        }}
+        contract.write_text(json.dumps(expected), encoding="utf-8")
+        live = _bn("--instance", inst, *verify, "--file", str(contract))
+        assert live.returncode == 0, (live.stdout, live.stderr)
+        result = json.loads(live.stdout)
+        assert result["ok"] is True and result["checks"] == 19 and not result["mismatches"], result
+        saved = _bn("--instance", inst, "save", str(database))
+        assert saved.returncode == 0, (saved.stdout, saved.stderr)
+    finally:
+        _session_stop(inst)
+
+    inst = _session_start(str(database))["instance_id"]
+    try:
+        reopened = _bn("--instance", inst, *verify, "--file", str(contract))
+        assert reopened.returncode == 0, (reopened.stdout, reopened.stderr)
+        assert json.loads(reopened.stdout) == result
+    finally:
+        _session_stop(inst)
+
+
 class TestStructFieldTypedef:
     """Regression for #246: field ops on a typedef'd (NamedTypeReference) struct
     must follow the alias to the underlying tag instead of crashing in
@@ -1528,6 +1595,41 @@ class TestPrototypeRecovery:
         committed = shared_bn.json("proto", "set", "reg::Registry::get", prototype)
         assert committed["results"][0]["status"] == "verified", committed
         assert "undefined_types" not in shared_bn.json("proto", "get", "reg::Registry::get")
+
+
+def test_disasm_batch_preserves_single_listings_across_a_missing_function(shared_bn):
+    shared_bn.load(HELLO_BINARY)
+    [target] = shared_bn.json("target", "list")["items"]
+    names = ["greet", "main"]
+    batch = shared_bn.json("disasm", *names)
+    assert batch["kind"] == "disasm_batch"
+    assert batch["target_id"] == target["target_id"]
+    assert batch["requested"] == batch["resolved"] == 2
+    assert [row["identifier"] for row in batch["functions"]] == names
+
+    rendered = shared_bn.run("disasm", *names)
+    assert rendered.returncode == 0, rendered.stderr
+    remaining = rendered.stdout
+    for row in batch["functions"]:
+        assert row["ok"] is True, row
+        listing = row["disassembly"]
+        assert listing["function"]["name"] == row["identifier"]
+        single = shared_bn.run("disasm", row["identifier"])
+        assert single.returncode == 0, single.stderr
+        text = single.stdout.rstrip("\n")
+        assert text and text == listing["text"].rstrip("\n")
+        assert text in remaining, rendered.stdout
+        remaining = remaining.partition(text)[2]
+
+    mixed = shared_bn.run("disasm", "greet", "no_such_function", "main", "--format", "json")
+    assert mixed.returncode == 2, mixed
+    partial = json.loads(mixed.stdout)
+    assert partial["target_id"] == target["target_id"]
+    assert partial["requested"] == 3 and partial["resolved"] == 2
+    first, missing, last = partial["functions"]
+    assert [first, last] == batch["functions"]
+    assert missing["identifier"] == "no_such_function"
+    assert missing["ok"] is False and missing["error"]
 
 
 class TestDisasmLinear:

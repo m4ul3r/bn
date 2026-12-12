@@ -411,6 +411,95 @@ def test_disasm_at_an_interior_address_lists_from_that_instruction(monkeypatch):
     assert start["line_range"] == {"start": 1, "end": 1}
 
 
+def test_disasm_batch_pins_one_view_and_preserves_order_across_misses(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bv, function, _ = _thumb_it_disasm_bv_741()
+    bv.file = types.SimpleNamespace(filename="/proj/sample", session_id="11")
+    other = _FakeFileBV("/proj/other", session_id="22")
+    snapshots = []
+
+    def collect(*, strict):
+        snapshots.append(strict)
+        return [other, bv], True
+
+    monkeypatch.setattr(bridge, "_collect_open_views_state", collect)
+    identifiers = [function.name, "nosuchfn", "0x1006", function.name]
+    response = instance.dispatch({
+        "op": "disasm_batch", "target": "sample", "params": {"identifiers": identifiers},
+    })
+    assert response["ok"], response["error"]
+    assert len(snapshots) == 1
+    result = response["result"]
+    assert result["kind"] == "disasm_batch"
+    assert result["target_id"] == instance.targets.target_id_for_view(bv)
+    assert isinstance(result["target_id"], str)
+    assert (result["requested"], result["resolved"]) == (4, 3)
+    rows = result["functions"]
+    assert [row["identifier"] for row in rows] == identifiers
+    assert [row["ok"] for row in rows] == [True, False, True, True]
+    assert rows[0]["disassembly"] == instance._disasm("sample", function.name)
+    assert "nosuchfn" in rows[1]["error"] and "disassembly" not in rows[1]
+    assert rows[2]["disassembly"]["from_address"] == "0x1006"
+    assert rows[3] == rows[0]
+
+
+def test_disasm_batch_rejects_oversize_listing_but_keeps_200_line_tail(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    function = _FakeFunction(0x1000, "long_loop")
+    function.basic_blocks = [_FakeBasicBlock(0x1000, 0x1000 + 201)]
+    bv = _FakeBV(functions=[function], memory={0x1000: b"\x90" * 201})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    response = instance.dispatch({
+        "op": "disasm_batch", "params": {"identifiers": ["long_loop"] + ["0x1001"] * 7},
+    })
+    assert response["ok"], response["error"]
+    result = response["result"]
+    assert "target_id" not in result
+    assert (result["requested"], result["resolved"]) == (8, 7)
+    failure, *tails = result["functions"]
+    assert not failure["ok"] and "disassembly" not in failure
+    assert "bn disasm long_loop --lines 1:200" in failure["error"]
+    assert "--count" in failure["error"]
+    tail = tails[0]["disassembly"]
+    assert tail["total_lines"] == 201 and tail["returned_lines"] == 200
+    assert tail["text"].splitlines()[-1].startswith("0x10c8 ")
+    assert instance._disasm(None, "long_loop")["returned_lines"] == 201
+
+
+def test_disasm_batch_target_refusal_is_one_request_error(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    calls = []
+
+    def refuse(selector):
+        calls.append(selector)
+        raise RuntimeError("Several targets are open")
+
+    monkeypatch.setattr(instance.ctx, "_resolve_view", refuse)
+    response = instance.dispatch({"op": "disasm_batch", "params": {"identifiers": ["a", "b"]}})
+    assert calls == [None]
+    assert not response["ok"] and "Several targets are open" in response["error"]
+    assert response["result"] is None
+
+
+@pytest.mark.parametrize("params", [
+    {}, {"identifiers": "ab"}, {"identifiers": []}, {"identifiers": ["a"]},
+    {"identifiers": ["a"] * 9}, {"identifiers": ["a", 123]}, {"identifiers": ["a", "  "]},
+    {"identifiers": ["a", "b"], "line_start": 1},
+    {"identifiers": ["a", "b"], "linear": None},
+    {"identifiers": ["a", "b"], "unknown": False},
+])
+def test_disasm_batch_rejects_malformed_wire_requests_before_resolution(monkeypatch, params):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: pytest.fail("resolved view"))
+    response = instance.dispatch({"op": "disasm_batch", "params": params})
+    assert not response["ok"] and response["status"] == "invalid_request"
+    assert "identifiers" in response["error"]
+
+
 def test_structured_disasm_thumb_it_keeps_predicated_rows_741(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     bv, function, rows = _thumb_it_disasm_bv_741()

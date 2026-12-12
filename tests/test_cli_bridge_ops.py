@@ -45,22 +45,24 @@ from _bridge_fakes import _load_bridge
 CLI_SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "bn"
 
 # 0-based positional index of the wire-op argument for each call shape this
-# extractor understands, also accepted as an `op=` keyword. Verified against
-# the actual current signatures (re-check this table if a signature moves):
+# extractor understands (None for keyword-only), also accepted as `op=`.
+# Re-check this table if a signature moves:
 #   cli.py:    def _call(args, op, params=None, *, ...)
 #   cli.py:    def _mutate(args, op, params, *, ...)
+#   commands/function.py: def _decompile_many(..., *, op=..., ...)
 #   transport.py: def send_request(op, *, params=None, ...)
 #   transport.py: def _send_request_to_instance(instance, op, *, ...)
-_OP_ARG_INDEX = {
+_OP_ARG_INDEX: dict[str, int | None] = {
+    "_decompile_many": None,
     "_call": 1,
     "_mutate": 1,
     "send_request": 0,
     "_send_request_to_instance": 1,
 }
 
-# The extractor's fifth shape: a hand-built request envelope dict literal.
+# The extractor's other shape: a hand-built request envelope dict literal.
 # Named like the call shapes above so per-shape attribution below can talk
-# about all five uniformly.
+# about all shapes uniformly.
 _DICT_LITERAL_SHAPE = 'dict literal {"id", "op", "params"}'
 
 # Catch-all floor, checked last (the per-shape sentinels below diagnose a
@@ -78,6 +80,7 @@ _MIN_PLAUSIBLE_OP_COUNT = 40
 # leave every mutation op string unchecked and still green. Losing a
 # sentinel names the exact broken shape.
 _SHAPE_SENTINELS = {
+    "_decompile_many": "disasm_batch",  # commands/function.py
     "_call": "decompile",  # commands/function.py
     "_mutate": "set_prototype",  # commands/mutation.py
     "send_request": "load_status",  # commands/admin.py
@@ -111,11 +114,11 @@ def _string_constants(node: ast.expr) -> set[str]:
     return set()
 
 
-def _op_arg_strings(call: ast.Call, index: int) -> set[str]:
+def _op_arg_strings(call: ast.Call, index: int | None) -> set[str]:
     for kw in call.keywords:
         if kw.arg == "op":
             return _string_constants(kw.value)
-    if index < len(call.args):
+    if index is not None and index < len(call.args):
         return _string_constants(call.args[index])
     return set()
 
@@ -127,6 +130,7 @@ def extract_cli_wire_ops_by_shape(root: Path) -> dict[str, set[str]]:
     constants from:
 
     - the 2nd positional (or `op=`) argument of `_call` / `_mutate`
+    - explicit `op=` overrides of `_decompile_many`
     - the 1st positional (or `op=`) argument of `send_request` /
       `_send_request_to_instance`
     - `"op": "<literal>"` entries in a hand-built request *envelope* dict
@@ -152,9 +156,8 @@ def extract_cli_wire_ops_by_shape(root: Path) -> dict[str, set[str]]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 shape = _callee_name(node.func) or ""
-                index = _OP_ARG_INDEX.get(shape)
-                if index is not None:
-                    by_shape[shape] |= _op_arg_strings(node, index)
+                if shape in _OP_ARG_INDEX:
+                    by_shape[shape] |= _op_arg_strings(node, _OP_ARG_INDEX[shape])
             elif isinstance(node, ast.Dict):
                 keys = {
                     key.value

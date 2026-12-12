@@ -27,7 +27,7 @@ EXPECTED_READ = {
     # like `decompile_batch` for the same reason.
     "function_info_batch",
     "il", "structured_il", "defuse", "resolved_calls", "possible_values",
-    "disasm", "xrefs", "xrefs_any", "field_xrefs",
+    "disasm", "disasm_batch", "xrefs", "xrefs_any", "field_xrefs",
     "types", "type_info",
     "strings", "imports", "list_exports", "get_comment", "list_comments",
     "sections", "read",
