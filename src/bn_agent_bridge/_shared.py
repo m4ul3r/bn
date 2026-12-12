@@ -14,6 +14,8 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from .row_fields import annotate_row_fields
+
 # The directories whose code counts as "ours" for error attribution (#825
 # item 1). Both packages, because `bn/` supplies symlinked modules (paths,
 # version, proc_identity, socket_evidence, target_hint) that execute under
@@ -116,6 +118,14 @@ _DECLARED_ROW_FIELDS: dict[str, tuple[str, ...]] = {
         "callee_variadic", "call_index", "within_query", "decompile_excerpt",
         "also_in", "arity",
     ),
+    "locals": (
+        "name", "storage", "type", "is_parameter", "index", "identifier",
+        "source_type", "local_id", "distance_to_next_slot", "span_to_next",
+    ),
+    "frame": (
+        "storage", "kind", "names", "types", "distance_to_next_slot",
+        "to_canary", "variables",
+    ),
 }
 
 # #1037 item 3: the declared keys a row carries only under a condition, with
@@ -161,30 +171,18 @@ _OPTIONAL_ROW_FIELDS: dict[str, dict[str, str]] = {
         "callee_variadic": "variadic callees",
         "decompile_excerpt": "rows whose HLIL statement is null",
     },
+    "locals": {
+        "distance_to_next_slot": "stack variables with negative storage",
+        "span_to_next": "stack variables with negative storage",
+    },
 }
-
-# Condition named for a key some rows of a populated page carry and others do
-# not, when no declaration says why.
-_OBSERVED_OPTIONAL = "present on some rows of this page only"
 
 
 def _annotate_row_fields(result: Any) -> Any:
     """Attach `row_fields` (and `row_fields_optional`) to a collection envelope.
 
-    Applied once at the dispatch boundary so every collection read -- current and
-    future, CLI and native -- carries the hint without a second catalog for the
-    CLI or the kernel to re-declare. Non-collection results are returned
-    untouched: a row hint on `decompile` text would be a lie.
-
-    `row_fields` names keys EVERY row of the page carries, so `row[f]` cannot
-    raise for any of them (#1037 item 3). A populated page derives that from its
-    own rows -- declared order first, then any other key -- so the claim is a
-    check of the rows actually returned, not a prediction. An empty page has no
-    rows to check, so it falls back to the declaration minus its conditional
-    keys. `row_fields_optional` maps every other key the kind can carry to the
-    condition that sets it: the declared conditional keys, plus any key that a
-    populated page carries on some rows and not others. It is omitted when
-    there is none.
+    Apply at dispatch so every bridge collection read carries the hint.
+    Non-collection results are returned untouched.
     """
     if not isinstance(result, dict) or "row_fields" in result:
         return result
@@ -192,41 +190,9 @@ def _annotate_row_fields(result: Any) -> Any:
     items = result.get("items")
     if not isinstance(kind, str) or not isinstance(items, list):
         return result
-    declared = list(_DECLARED_ROW_FIELDS.get(kind, ()))
-    conditions = dict(_OPTIONAL_ROW_FIELDS.get(kind, {}))
-    if not items:
-        fields = [key for key in declared if key not in conditions]
-        optional = {key: conditions[key] for key in declared if key in conditions}
-    else:
-        seen = list(declared)
-        known = set(seen)
-        counts: dict[str, int] = {}
-        for row in items:
-            if not isinstance(row, dict):
-                # Not a row collection (e.g. a list of strings): no field hint.
-                return result
-            for key in row:
-                counts[key] = counts.get(key, 0) + 1
-                if key not in known:
-                    known.add(key)
-                    seen.append(key)
-        fields = [key for key in seen
-                  if counts.get(key) == len(items) and key not in conditions]
-        # A declared conditional key stays optional even when every row of
-        # THIS page happens to carry it: a one-row probe (`limit=0`) or a page
-        # of relocation-recovered imports would otherwise promise it on rows
-        # the next page does not have. A declared key that is neither
-        # conditional nor on any row contradicts the page, so it is not
-        # claimed at all.
-        optional = {
-            key: conditions.get(key, _OBSERVED_OPTIONAL)
-            for key in seen
-            if key not in fields and (key in conditions or key in counts)
-        }
-    if fields or optional:
-        result["row_fields"] = fields
-    if optional:
-        result["row_fields_optional"] = optional
+    annotate_row_fields(
+        result, _DECLARED_ROW_FIELDS.get(kind, ()), _OPTIONAL_ROW_FIELDS.get(kind, {}),
+    )
     return result
 
 

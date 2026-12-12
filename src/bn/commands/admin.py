@@ -48,6 +48,7 @@ from ..formatters import (
 )
 from ..mutation_statuses import project_auto_link_failed
 from ..paths import project_root
+from ..row_fields import annotate_row_fields
 from ..target_hint import instance_option, target_option
 from ..transport import BridgeError, BridgeUnreachableError, _resolve_timeout, unwrap_result
 
@@ -2551,6 +2552,16 @@ def _instance_gc(args: argparse.Namespace) -> int:
     return 0
 
 
+# Empty target lists have no rows to infer these from. Keep in sync with
+# TargetManager.refresh; only the CLI adds the pin marker.
+_TARGET_ROW_FIELDS = (
+    "target_id", "view_id", "session_id", "filename", "basename", "selector",
+    "selector_reason", "view_name", "active", "analyzed", "analysis_state",
+    "unsaved", "engine_modified", "database_path", "exports", "source_verified",
+    "project_file_id", "project_path", "project_name", "sticky",
+)
+
+
 @command("target", "list", help="List open BinaryView targets")
 def _target_list(args: argparse.Namespace) -> int:
     response = cli.send_request(
@@ -2559,14 +2570,18 @@ def _target_list(args: argparse.Namespace) -> int:
         instance_id=getattr(args, "instance", None),
     )
     result = unwrap_result(response, "list_targets")
+    rows = result if isinstance(result, list) else []
     sticky = cli.session_state.read().get("target")
-    if sticky and isinstance(result, list):
-        for item in result:
+    if sticky:
+        for item in rows:
             if isinstance(item, dict) and _target_matches(item, sticky):
                 item["sticky"] = True
-    # Wrap the bare list in the {kind, items} envelope the rest of the CLI's
-    # collection reads use, so an agent doesn't special-case target list (#358).
-    envelope: Any = {"kind": "targets", "items": result if isinstance(result, list) else []}
+    # The bridge returns all open targets in one unpaged list (#358, #1124).
+    envelope: dict[str, Any] = {
+        "kind": "targets", "items": rows, "total": len(rows), "offset": 0,
+        "returned": len(rows), "has_more": False,
+    }
+    annotate_row_fields(envelope, _TARGET_ROW_FIELDS, {"sticky": "target pinned by `bn target use`"})
     # #996: name the bridge that answered -- a lone instance is used from any cwd.
     if isinstance(response, dict) and isinstance(response.get("instance"), str):
         envelope["instance"] = response["instance"]

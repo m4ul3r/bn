@@ -30,7 +30,7 @@ Pass `-i <id>` on every later command. One open binary needs no `-t`; with sever
 - Decompiled types, buffer sizes and signedness can be wrong. Before a bounds, width or branch claim, check the instructions with `disasm`.
 - `bn function info <fn>`, `bn read <address> 64` (64 bytes as hex), `bn il <fn> --view mlil`.
 - Lists print 100 rows by default and say on stderr when more exist: use `--limit N` / `--offset N`, or `--out FILE` for all of it.
-- JSON lists are `{"kind", "items": [...], "total", "has_more"}`; `row_fields` names each row's keys. Examples: `strings` rows carry `address` and `value`; `function list` rows `address`, `name`, `size`; `callsites` rows `call_addr` and `containing_function.{name,address}`; `function info` nests the name and address under `function`.
+- JSON lists: `kind`, `items`, and for pages `total`, `has_more`. `row_fields` lists shared keys; `row_fields_optional` explains conditional ones. `strings`: `address`, `value`; `function list`: `address`, `name`, `size`; `callsites`: `call_addr`, `containing_function.{name,address}`. `function info` nests `name` and `address` under `function`.
 
 ## Annotate and save
 
