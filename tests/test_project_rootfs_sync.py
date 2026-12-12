@@ -86,16 +86,115 @@ def test_sync_skips_an_occupied_path_it_cannot_adopt_1096(world, monkeypatch, ca
     assert [entry["rel_realpath"] for entry in libs.values()] == ["/lib/libb.so"]
 
 
+@pytest.mark.parametrize("rpath,machine,expected", [
+    (None, 183, None),
+    ("/usr/lib", 183, "/usr/lib/liba.so"),
+    (None, 62, "/usr/lib/liba.so"),
+])
+def test_sync_conflict_preserves_loader_order(world, monkeypatch, rpath, machine, expected):
+    w = world
+    root = _sources(w, monkeypatch)
+    first = root / "lib/liba.so"
+    w.infos[str(first)] = elf(w, e_machine=machine)
+    other = root / "usr/lib/liba.so"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"\x7fELFother")
+    w.infos[str(other)] = elf(w)
+    monkeypatch.setattr(w.ops, "lookup_paths", lambda *a: [
+        NS(path_in_root=p, source="default") for p in ("/lib", "/usr/lib")])
+    conflict = w.project.add_file("liba.so", w.project.add_folder("lib"), data=b"occupied")
+    w.ops.project_sync_libs(w.instance, root=str(root))
+    bv = project_tests.target(w, ["liba.so"], rpath=rpath)
+    row, = project_tests.link(w)["libraries"]
+    assert row["project_path"] == expected
+    if expected is None:
+        assert not row["resolved"] and "/lib/liba.so" in row["reason"]
+        assert bv.externals["liba.so"].backing_file is None
+        # A later successful adoption removes the obstruction.
+        Path(conflict.path_on_disk).write_bytes(first.read_bytes())
+        w.ops.project_sync_libs(w.instance)
+        assert project_tests.link(w)["libraries"][0]["project_file_id"] == conflict.id
+
+
+def test_blocked_absolute_path_beats_a_retained_alias(world, monkeypatch):
+    w = world
+    root = _sources(w, monkeypatch)
+    alias = root / "usr/lib/liba.so"
+    alias.parent.mkdir(parents=True)
+    alias.symlink_to("../../lib/libb.so")
+    monkeypatch.setattr(w.ops, "lookup_paths", lambda *a: [
+        NS(path_in_root=p, source="default") for p in ("/lib", "/usr/lib")])
+    w.ops.project_sync_libs(w.instance, root=str(root))
+    alias.unlink()
+    (root / "lib/libb.so").unlink()
+    alias.write_bytes(b"\x7fELFother")
+    w.infos[str(alias)] = elf(w)
+    w.project.add_file("liba.so", w.instance.projects.ensure_folder("usr/lib"), data=b"occupied")
+    w.ops.project_sync_libs(w.instance)
+    project_tests.target(w, ["/usr/lib/liba.so"])
+    row, = project_tests.link(w)["libraries"]
+    assert not row["resolved"] and "blocked" in row["reason"]
+
+
+def test_sync_checks_the_descriptor_used_to_parse_elf(world, monkeypatch):
+    import os
+    import importlib
+
+    w = world
+    root = _sources(w, monkeypatch)
+    source = root / "lib/liba.so"
+    w.project.add_file(source.name, w.project.add_folder("lib"), data=source.read_bytes())
+    parser = importlib.import_module(w.ops.__package__ + ".elf_dynamic").parse_elf_file
+    original_open = os.open
+
+    def swapped(path, **kwargs):
+        if path == str(source):
+            # Simulate a parent-directory swap reversed immediately after open.
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "open", lambda _, flags: original_open(root / "lib/libb.so", flags))
+                return parser(path, **kwargs)
+        return w.infos[path]
+
+    monkeypatch.setattr(w.ops, "parse_elf_file", swapped)
+    with pytest.raises(RuntimeError, match="changed during discovery"):
+        w.ops.project_sync_libs(w.instance, root=str(root))
+    assert w.instance.projects.get_rootfs() == w.meta
+
+
+def test_sync_rejects_source_replaced_between_digest_and_adoption(world, monkeypatch):
+    w = world
+    root = _sources(w, monkeypatch)
+    source = root / "lib/liba.so"
+    source.write_bytes(b"\x7fELFA")
+    pf = w.project.add_file("liba.so", w.project.add_folder("lib"), data=source.read_bytes())
+    scan = w.ops.scan_libraries
+
+    def replace_source(*args):
+        result = scan(*args)
+        replacement = root / "replacement"
+        replacement.write_bytes(b"\x7fELFB")
+        replacement.replace(source)
+        w.infos[str(source)] = elf(w, soname="foreign.so", e_machine=62)
+        return result
+
+    monkeypatch.setattr(w.ops, "scan_libraries", replace_source)
+    with pytest.raises(RuntimeError, match="liba.so changed during discovery"):
+        w.ops.project_sync_libs(w.instance, root=str(root))
+    assert w.project.files == [pf]
+    assert Path(pf.path_on_disk).read_bytes() == b"\x7fELFA"
+    assert w.instance.projects.get_rootfs() == w.meta
+
+
 def test_sync_rechecks_matching_project_file_before_adoption_1096(world, monkeypatch):
     w = world
     root = _sources(w, monkeypatch)
     pf = w.project.add_file("liba.so", w.project.add_folder("lib"))
     parse = w.ops.parse_elf_file
 
-    def change_blob(path, *, check):
+    def change_blob(path, **kwargs):
         if path.endswith("libb.so"):
             Path(pf.path_on_disk).write_bytes(b"changed")
-        return parse(path, check=check)
+        return parse(path, **kwargs)
 
     monkeypatch.setattr(w.ops, "parse_elf_file", change_blob)
     with pytest.raises(RuntimeError, match="changed during discovery"):
@@ -293,12 +392,12 @@ def test_sync_charges_elf_parsing_per_file_not_per_symbol_1075(world, monkeypatc
     original = w.ops.parse_elf_file
     cost = {}
 
-    def parse(path, *, check=None):
+    def parse(path, *, check=None, **kwargs):
         # The parser probes `check` once per symbol name it reads.
         before = budgets[-1].work_used
         for _ in range(10_000 if path.endswith("liba.so") else 10):
             check()
-        info = original(path, check=check)
+        info = original(path, check=check, **kwargs)
         cost[path.rsplit("/", 1)[1]] = budgets[-1].work_used - before
         return info
 
@@ -376,9 +475,9 @@ def test_sync_cancellation_during_elf_discovery_preserves_inventory(world, monke
     cancelled = False
     original = w.ops.parse_elf_file
 
-    def parse(path, *, check=None):
+    def parse(path, *, check=None, **kwargs):
         nonlocal cancelled
-        info = original(path, check=check)
+        info = original(path, check=check, **kwargs)
         cancelled = True
         check()
         return info

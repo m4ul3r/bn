@@ -111,6 +111,16 @@ def _blob_identity(st: os.stat_result) -> tuple[int, ...]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def _check_source(cand: LibraryCandidate) -> None:
+    """Keep parsing and native copying tied to the file hashed by discovery."""
+    try:
+        current = os.lstat(cand.realpath)
+    except OSError as exc:
+        raise RuntimeError(f"{cand.rel_realpath} unavailable; retry the sync") from exc
+    if _blob_identity(current) != _blob_identity(cand.digest_stat):
+        raise RuntimeError(f"{cand.rel_realpath} changed during discovery; retry the sync")
+
+
 def _library_entry(cand: LibraryCandidate, info: ElfDynamicInfo) -> dict[str, Any]:
     return {
         "rel_realpath": cand.rel_realpath,
@@ -188,7 +198,9 @@ def project_sync_libs(
                 # the hash. `check` is the parser's cancellation/deadline probe
                 # (called per symbol name read), not a per-symbol charge (#1075).
                 budget.charge(files=1)
-                parsed[cand.rel_realpath] = parse_elf_file(cand.realpath, check=budget.check)
+                parsed[cand.rel_realpath] = parse_elf_file(
+                    cand.realpath, expected_stat=cand.digest_stat, check=budget.check)
+                _check_source(cand)
                 path = cand.rel_realpath
                 if parsed[path] is None or path not in occupied:
                     continue
@@ -255,6 +267,9 @@ def _apply_sync(
     libs = {file_id: dict(entry) for file_id, entry in (meta.get("libs") or {}).items()
             if file_id in files}
     by_rel = {str(entry.get("rel_realpath")): (file_id, entry) for file_id, entry in libs.items()}
+    # Rebuild conflicts on every sync. They participate in loader lookup but
+    # are not project libraries and must never supply a backing file.
+    blocked: dict[str, dict[str, Any]] = {}
     imported_files: list[tuple[Any, dict[str, Any]]] = []
     planned: list[dict[str, Any]] = []
     changed: list[dict[str, str]] = []
@@ -286,6 +301,8 @@ def _apply_sync(
                 libs[file_id] = _library_entry(cand, info)
                 action = "would adopt" if dry_run else "adopted"
                 notes.append(f"{cand.rel_realpath}: {action} matching project file {file_id}")
+            else:
+                blocked[cand.rel_realpath] = _library_entry(cand, info)
             continue
         to_import.append((cand, info))
     lookup_rows = [{"path": lp.path_in_root, "source": lp.source} for lp in paths]
@@ -323,6 +340,7 @@ def _apply_sync(
                                 "rootfs library; names: " + ", ".join(entry["names"]),
                             )
                             imported_files.append((pf, entry))
+                            _check_source(cand)
                             libs[str(pf.id)] = entry
                     except BaseException as exc:
                         import_error = exc
@@ -336,6 +354,7 @@ def _apply_sync(
                 "platform": str(chosen_platform),
                 "lookup_paths": lookup_rows,
                 "libs": libs,
+                "blocked_libs": blocked,
                 "synced_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             })
         except BaseException as exc:
@@ -688,12 +707,22 @@ def _rebind_row(name: str, from_id: str | None, backing: Any, resolver: "_Resolv
 
 def _inventory(manager: Any, state: Any, meta: dict[str, Any]) -> list[_Library]:
     libs = meta.get("libs") or {}
-    if not libs:
+    blocked = meta.get("blocked_libs") or {}
+    if not libs and not blocked:
         return []
     files = list(state.project.files)
     by_id = {str(pf.id): pf for pf in files}
     index = manager.sibling_index(files)
     out: list[_Library] = []
+    for path, entry in blocked.items():
+        # Only actual loader spellings obstruct lookup, not SONAME aliases.
+        paths = entry.get("paths") or [entry["rel_realpath"]]
+        out.append(_Library(
+            file_id="", pf=None, sibling=None, project_path=path,
+            rel_realpath=entry["rel_realpath"], paths=paths,
+            names=[os.path.basename(p) for p in paths],
+            e_machine=entry.get("e_machine"), elf_class=entry.get("elf_class"),
+        ))
     for file_id, entry in libs.items():
         pf = by_id.get(str(file_id))
         if pf is None:
@@ -870,16 +899,19 @@ class _Resolver:
         rank_filename_paths = not exact_path and bool(filename_matches)
         if matches:
             matches.sort(key=lambda lib: (
-                min((rank.get(os.path.dirname(path) or "/", len(rank))
+                0 if exact_path else min((rank.get(os.path.dirname(path) or "/", len(rank))
                      for path in lib.paths
                      if not rank_filename_paths
                      or os.path.basename(path) == wanted), default=len(rank)),
-                lib.project_path))
+                lib.pf is not None, lib.project_path))
             chosen = matches[0]
-            refusal = (
-                self._alias_rebind_refusal(name, wanted, chosen)
-                if not exact_path and not filename_matches else None
-            )
+            refusal = None
+            if chosen.pf is None:
+                refusal = (
+                    f"{name}: loader candidate {chosen.rel_realpath} was blocked by an "
+                    "occupied project path; resolve the conflict and sync libraries again")
+            elif not exact_path and not filename_matches:
+                refusal = self._alias_rebind_refusal(name, wanted, chosen)
             if refusal is not None:
                 self._plan.library_reasons[name] = refusal
                 self._plan.notes.append(refusal)
