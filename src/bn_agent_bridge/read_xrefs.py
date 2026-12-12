@@ -1058,7 +1058,7 @@ def _scan_for_calls_to(
     return code_refs, truncated, note
 
 
-def _resolve_type_field(ctx, bv, field_spec: str):
+def _resolve_type_field(ctx, bv, field_spec: str) -> tuple[Any, dict[str, Any]]:
     type_name, sep, field_name = str(field_spec).rpartition(".")
     if not sep or not type_name or not field_name:
         raise RuntimeError("Field selector must be in the form Struct.field")
@@ -1070,8 +1070,11 @@ def _resolve_type_field(ctx, bv, field_spec: str):
 
     member_list = list(members)
 
-    def field_info(member, index: int):
-        return {
+    def field_info(member, index: int) -> tuple[Any, dict[str, Any]]:
+        # A flat name and a multi-component QualifiedName can print identically.
+        # Keep the registration key separate from the JSON field descriptor.
+        registered = getattr(type_obj, "registered_name", None)
+        return getattr(registered, "name", resolved_name), {
             "type_name": resolved_name,
             "field_name": str(getattr(member, "name", "")) or field_name,
             "offset": int(getattr(member, "offset", 0)),
@@ -1122,11 +1125,11 @@ def _field_xrefs(ctx, selector: str | None, field_spec: str,
     limit = _validate_count(limit, label="limit", minimum=1, allow_none=True)
     bv = ctx._resolve_view(selector)
     require_analysis(bv, "Field cross-reference lookup")
-    field = _resolve_type_field(ctx, bv, field_spec)
+    type_key, field = _resolve_type_field(ctx, bv, field_spec)
 
     code_refs = []
     for ref in sorted(
-        list(bv.get_code_refs_for_type_field(field["type_name"], field["offset"])),
+        list(bv.get_code_refs_for_type_field(type_key, field["offset"])),
         key=lambda item: int(getattr(item, "address", 0)),
     ):
         func = getattr(ref, "func", None)
@@ -1145,7 +1148,7 @@ def _field_xrefs(ctx, selector: str | None, field_spec: str,
         )
 
     data_refs = []
-    for address in sorted(list(bv.get_data_refs_for_type_field(field["type_name"], field["offset"]))):
+    for address in sorted(list(bv.get_data_refs_for_type_field(type_key, field["offset"]))):
         symbol = bv.get_symbol_at(address)
         # BinaryView has no get_type_at(); the data variable defined at the
         # address carries the type. The old call raised AttributeError and

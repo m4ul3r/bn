@@ -1410,33 +1410,36 @@ def test_xrefs_reraises_ambiguous_function_identifier(monkeypatch):
         instance._xrefs(None, "duplicate_name")
 
 
-def test_field_xrefs_resolves_data_var_type(monkeypatch):
+@pytest.mark.parametrize(("type_name", "key"), [
+    ("Foo", "Foo"),
+    ("svc::Foo", ("svc", "Foo")),
+    ("svc::Foo", ("svc::Foo",)),  # legacy flat registration with the same spelling
+])
+def test_field_xrefs_resolves_data_var_type(monkeypatch, type_name, key):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
 
     caller = _FakeFunction(0x1000, "use_field")
     code_ref = types.SimpleNamespace(func=caller, address=0x1010, size=4, incomingType="int32_t")
     bv = _FieldRefBV(
-        code_refs={("Foo", 4): [code_ref]},
-        data_refs={("Foo", 4): [0x2000, 0x3000]},
+        code_refs={(key, 4): [code_ref]},
+        data_refs={(key, 4): [0x2000, 0x3000]},
         symbols={0x2000: types.SimpleNamespace(name="g_foo")},
         # 0x2000 has a data var (type resolves); 0x3000 has none (type -> None).
         data_vars={0x2000: types.SimpleNamespace(type="struct Foo")},
         disassembly={0x1010: "ldr r0, [r1, #4]"},
     )
 
-    # _field_xrefs now resolves the view through the BridgeContext seam and calls
-    # the module-level _resolve_type_field directly (read_xrefs), so patch both
-    # where the moved free function reaches them.
-    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-    monkeypatch.setattr(
-        bridge.read_xrefs,
-        "_resolve_type_field",
-        lambda ctx, view, spec: {"type_name": "Foo", "offset": 4, "field_name": "bar"},
+    struct = types.SimpleNamespace(
+        members=[_FakeStructMember(4, "bar")],
+        registered_name=types.SimpleNamespace(name=key),
     )
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    monkeypatch.setattr(instance.ctx, "_find_type", lambda view, name: (name, struct))
 
     # Must not raise (the old get_type_at call would AttributeError here).
-    result = instance._field_xrefs("active", "Foo.bar")
+    result = instance._field_xrefs("active", f"{type_name}.bar")
+    assert result["field"]["type_name"] == type_name
 
     # #275: unified items envelope (each ref tagged code|data); legacy
     # code_refs/data_refs arrays dropped; `field` metadata retained.
@@ -2419,10 +2422,8 @@ def test_field_xrefs_pages_with_limit_and_offset_532(monkeypatch):
     instance = bridge.BinaryNinjaBridge()
     bv = _paging_field_bv(10)   # 10 code + 2 data = 12 total
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-    monkeypatch.setattr(
-        bridge.read_xrefs, "_resolve_type_field",
-        lambda ctx, view, spec: {"type_name": "Hot", "offset": 0, "field_name": "f"},
-    )
+    struct = types.SimpleNamespace(members=[_FakeStructMember(0, "f")])
+    monkeypatch.setattr(instance.ctx, "_find_type", lambda view, name: (name, struct))
 
     page = instance._field_xrefs("active", "Hot.f", offset=0, limit=5)
     assert page["total"] == 12

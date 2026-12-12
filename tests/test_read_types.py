@@ -1171,11 +1171,11 @@ def test_resolve_type_field_accepts_offset_and_suggests_near_match(monkeypatch):
         }
     )
 
-    by_offset = instance._resolve_type_field(bv, "Player.0x4340")
+    _, by_offset = instance._resolve_type_field(bv, "Player.0x4340")
     assert by_offset["field_name"] == "visible_life_stock"
     assert by_offset["offset"] == 0x4340
 
-    by_case = instance._resolve_type_field(bv, "Player.Visible_Life_Stock")
+    _, by_case = instance._resolve_type_field(bv, "Player.Visible_Life_Stock")
     assert by_case["field_name"] == "visible_life_stock"
 
     with pytest.raises(RuntimeError, match=r"Did you mean: visible_life_stock"):
