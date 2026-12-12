@@ -21,8 +21,10 @@ from _project_fakes import FakeProjectFile
 # --- I2: strings filtering ---
 
 
-NOTE = ("no library attributed: bn could not match a namespace, symbol-version "
-        "requirement or unambiguous BN link; the loader picks it at run time from DT_NEEDED")
+_NO_LIBRARY = ("no library attributed: bn could not match a namespace, symbol-version "
+               "requirement or unambiguous BN link; ")
+NOTE = _NO_LIBRARY + "DT_NEEDED lists dependencies, not confirmed runtime providers"
+NO_NEEDED_NOTE = _NO_LIBRARY + "this target lists no DT_NEEDED libraries"
 
 
 def test_list_envelopes_carry_kind(monkeypatch):
@@ -792,8 +794,7 @@ def test_imports_recovers_relocation_only_external_symbol(monkeypatch):
             "kind": "function",
             "provenance": "relocation",
             # #1037 item 6: every null-library row says why.
-            "library_note": NOTE.replace("the loader picks it at run time from DT_NEEDED",
-                                         "this target lists no DT_NEEDED libraries"),
+            "library_note": NO_NEEDED_NOTE,
         }
     ]
     assert result["relocation_recovered"] == 1
@@ -1013,6 +1014,48 @@ def test_imports_attribute_library_from_symbol_versions_969(monkeypatch):
 
     summary = instance._imports(None, summary=True)
     assert summary["by_library"] == {"(unattributed)": 1, "libc.so.6": 1, "libstdc++.so.6": 1}
+
+
+@pytest.mark.parametrize(("index", "version"), [(1, 1), (2, 0), (2, 9)])
+def test_imports_do_not_transfer_a_version_requirement_to_a_same_name_import_1058(
+        monkeypatch, index, version):
+    from test_elf_dynamic import _build_elf
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    image = _build_elf(needed=("libc.so.6", "libstdc++.so.6"), symbols=(
+        ("printf", "libc.so.6"), ("printf", "libc.so.6"), ("printf", "libc.so.6"),
+        ("_ZNSo3putEc", "libstdc++.so.6")))
+    bv = _versioned_import_bv(sys.modules["binaryninja"], image=_patch_versym(image, index, version))
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    rows = {row["raw_name"]: row for row in instance._imports(None)["items"]}
+    assert rows["printf"]["library"] is None and "library_source" not in rows["printf"]
+    assert rows["_ZNSo3putEc"]["library"] == "libstdc++.so.6"
+    assert instance._imports(None, query="libc.so.6", count_only=True)["count"] == 0
+    assert instance._imports(None, summary=True)["by_library"] == {
+        "(unattributed)": 2, "libstdc++.so.6": 1}
+
+
+def test_imports_do_not_strip_a_raw_suffix_to_infer_a_requirement_1058(monkeypatch):
+    from test_elf_dynamic import _build_elf
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    bn = sys.modules["binaryninja"]
+    image = _build_elf(needed=("liba.so",), symbols=(("run", "liba.so"), ("run@other", None)))
+    sym = bn.Symbol(bn.SymbolType.ImportedFunctionSymbol, 0x1000, "run@other")
+    bv = _FakeBV(symbols=[sym])
+    bv.parent_view = types.SimpleNamespace(
+        length=len(image), read=lambda offset, size: image[offset:offset + size])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+
+    row = instance._imports(None)["items"][0]
+    assert row["library"] is None and row["library_note"] == NOTE
+    bv.get_external_locations = lambda: [
+        types.SimpleNamespace(source_symbol=sym, library=types.SimpleNamespace(name="libb.so"))]
+    row = instance._imports(None)["items"][0]
+    assert (row["library"], row["library_source"]) == ("libb.so", "external-location")
 
 
 def test_imports_fall_back_to_live_project_links_1058(monkeypatch):
@@ -2612,8 +2655,7 @@ def test_unattributed_imports_on_a_target_with_no_dt_needed_say_so_1037(monkeypa
         start=0, length=len(image), read=lambda offset, size: image[offset:offset + size])
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
 
-    expected = NOTE.replace("the loader picks it at run time from DT_NEEDED",
-                            "this target lists no DT_NEEDED libraries")
+    expected = NO_NEEDED_NOTE
     listed = instance._imports(None)
     assert listed["items"][0]["library"] is None
     assert listed["items"][0]["library_note"] == expected

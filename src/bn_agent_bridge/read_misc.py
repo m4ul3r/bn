@@ -935,10 +935,8 @@ def _imports(ctx, selector: str | None, *, summary: bool = False,
         result["got_collapsed"] = got_collapsed
     if relocation_recovered:
         result["relocation_recovered"] = relocation_recovered
-    # #969: rows whose `library` could not be attributed (an unversioned import,
-    # or a target with no symbol versioning at all), counted over the whole
-    # listing, with the DT_NEEDED list beside it -- so `library: null` points at
-    # the answer instead of reading as "no dependency".
+    # #969: count unattributed rows over the whole listing. DT_NEEDED is
+    # dependency evidence for the file, not provider evidence for any row.
     unattributed = sum(1 for item in items if not item["library"])
     if unattributed:
         result["library_unattributed"] = unattributed
@@ -992,8 +990,12 @@ def _linked_import_libraries(bv: Any) -> tuple[dict[str, str | None], bool]:
 
 
 def _attribute_import_libraries(bv: Any, items: list[dict[str, Any]],
-                                versioned: dict[str, str], note: str) -> None:
-    """Prefer native namespaces and ELF requirements over editable BN links."""
+                                versioned: dict[str, str | None], note: str) -> None:
+    """Prefer native namespaces and exact ELF requirements over editable BN links.
+
+    Stripping an @ suffix can transfer a requirement to another version or
+    even to an unrelated literal symbol whose name contains @.
+    """
     links: dict[str, str | None] | None = None
     project = False
     for item in items:
@@ -1002,7 +1004,7 @@ def _attribute_import_libraries(bv: Any, items: list[dict[str, Any]],
         if namespace not in _BN_SENTINEL_NAMESPACES:
             item["library"] = namespace
             item["library_source"] = "namespace"
-        elif library := versioned.get(raw) or versioned.get(raw.split("@", 1)[0]):
+        elif library := versioned.get(raw):
             item["library"] = library
             item["library_source"] = "symbol-version"
         else:
@@ -1025,11 +1027,7 @@ def _attribute_import_libraries(bv: Any, items: list[dict[str, Any]],
 # no DT_VERNEED all leave a row unattributed without making it unversioned).
 _NO_LIBRARY = ("no library attributed: bn could not match a namespace, symbol-version "
                "requirement or unambiguous BN link; ")
-UNATTRIBUTED_IMPORT_NOTE = _NO_LIBRARY + "the loader picks it at run time from DT_NEEDED"
-
-
-# The same note for a target with no DT_NEEDED entry, where "the loader picks
-# it from DT_NEEDED" would point at a list that is empty (#1037 review round 5).
+UNATTRIBUTED_IMPORT_NOTE = _NO_LIBRARY + "DT_NEEDED lists dependencies, not confirmed runtime providers"
 NO_NEEDED_IMPORT_NOTE = _NO_LIBRARY + "this target lists no DT_NEEDED libraries"
 
 

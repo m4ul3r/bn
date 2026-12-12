@@ -3027,7 +3027,12 @@ def _render_name_address_rows(value: Any, *, mangled: bool = False) -> str:
         library = item.get("library")
         if library:
             line += f" [{_escape_control_chars(library)}]"
-            if item.get("library_source") in ("project_link", "external-location"):
+            source = item.get("library_source")
+            if source == "symbol-version":
+                line += " (version requirement)"
+            elif source == "namespace":
+                line += " (BN namespace)"
+            elif source in ("project_link", "external-location"):
                 line += " (BN link)"
         raw_name = item.get("raw_name")
         if raw_name and raw_name != name:
@@ -3136,15 +3141,12 @@ def _render_name_address_list_text(value: Any, *, mangled: bool = False) -> str:
         note = (f"// {collapsed} duplicate symbol record(s) collapsed "
                 "(one row per address + raw name + kind)")
         body = note if body == _EMPTY_RESULT else f"{body}\n{note}"
-    # #969: `library: null` rows are imports no ELF symbol version binds to a
-    # library; name the DT_NEEDED list they can come from, so the null points at
-    # the answer rather than reading as "no dependency".
+    # List the file's declared dependencies separately from row attribution.
     unattributed = _nonnegative_count(value, "library_unattributed")
     if unattributed:
         needed = ", ".join(_escape_control_chars(str(lib))
                            for lib in _field_list(value, "needed_libraries"))
-        # #1037 item 6: disclosure only, with the bridge's reason -- which
-        # says "unversioned" only when the symbol version table was read.
+        # Older bridges did not send the reason.
         why = _text_value(value, "unattributed_note") or "no symbol version names one"
         note = f"// {unattributed} import(s) carry no library ({_escape_control_chars(why)})"
         if needed:

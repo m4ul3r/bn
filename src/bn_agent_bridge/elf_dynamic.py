@@ -1,12 +1,12 @@
 """ELF dynamic-section facts BN does not expose: SONAME, RPATH/RUNPATH, the
-library each versioned import binds to (#969) and the file's own exports.
+library named by each version requirement (#969) and the file's own exports.
 
 BN's ELF view publishes the DT_NEEDED list (``bv.libraries``) and nothing else
 from ``.dynamic``: an import symbol carries a sentinel namespace, so every
 `imports` row read ``library: null`` and the agent fell back to guessing from
-``.dynstr``. The loader's own answer is in the file: a dynamic symbol
-whose ``.gnu.version`` index names a ``.gnu.version_r`` (verneed) entry is bound
-to that entry's library (``printf@GLIBC_2.17`` -> ``libc.so.6``).
+``.dynstr``. A dynamic symbol's ``.gnu.version`` index can name a
+``.gnu.version_r`` (verneed) entry (``printf@GLIBC_2.17`` -> ``libc.so.6``).
+That is a reference in the file, not an observation of runtime resolution.
 
 The parser reads the ORIGINAL file bytes through a ``read(offset, size)``
 callable (the view's raw parent). Load diagnostics also work without a dynamic
@@ -97,9 +97,9 @@ class ElfDynamicInfo:
     soname: str | None = None
     rpath: str | None = None
     runpath: str | None = None
-    # Dynamic symbol name -> the verneed library its version binds it to. Only
-    # names with ONE library: a name versioned against two is not attributed.
-    import_libraries: dict[str, str] = field(default_factory=dict)
+    # Dynamic symbol name -> verneed library. None marks a conflicting or
+    # unmapped requirement, distinct from a name with no requirement.
+    import_libraries: dict[str, str | None] = field(default_factory=dict)
     # Defined dynamic symbols (st_shndx != SHN_UNDEF, GLOBAL or WEAK binding,
     # DEFAULT or PROTECTED visibility) keyed by bare name. A name defined under
     # several versions keeps its default (non-hidden) one.
@@ -108,11 +108,8 @@ class ElfDynamicInfo:
     # this file, so that part is skipped rather than guessed. Empty when the
     # whole answer was read.
     notes: list[str] = field(default_factory=list)
-    # Why the per-symbol version table was NOT read, or None when it was (or
-    # the file has none: DT_VERSYM/DT_VERNEED absent, so no import carries a
-    # version requirement). Only None lets a reader call a symbol missing from
-    # `import_libraries` "unversioned" (#1037 review round 3: a refused
-    # DT_SYMENT left the map empty while every import WAS versioned).
+    # Why version requirements could not be read. None does not prove that
+    # a missing name is unversioned (an index may name no requirement).
     versions_unread: str | None = "the dynamic section was not parsed"
 
 
@@ -615,7 +612,7 @@ def _load_symbol_table(elf: _Elf, tags: dict[int, int]) -> _SymbolTable | str:
 
 
 def _versioned_import_libraries(elf: _Elf, tags: dict[int, int], dynstr,
-                                table: _SymbolTable | str) -> tuple[dict[str, str], str | None]:
+                                table: _SymbolTable | str) -> tuple[dict[str, str | None], str | None]:
     """``(name -> library, why the version table was not read)``; the reason
     is None when it was read, or when the file declares no version table."""
     if _DT_VERSYM not in tags and _DT_VERNEED not in tags:
@@ -628,35 +625,40 @@ def _versioned_import_libraries(elf: _Elf, tags: dict[int, int], dynstr,
     files, unread = _verneed_files(elf, tags, dynstr)
     if unread is not None:
         return {}, unread
-    if not files:
-        if _DT_VERNEED in tags:
-            return {}, "the version-requirement table (DT_VERNEED) could not be read"
-        return {}, None
+    if not files and _DT_VERNEED in tags:
+        return {}, "the version-requirement table (DT_VERNEED) could not be read"
     if isinstance(table, str):
         return {}, table
     if table.versions is None:  # unreachable: DT_VERSYM is in tags, so the loader read it
         return {}, "the symbol version table could not be read"
-    # st_name is the first field of both Elf32_Sym and Elf64_Sym. Definedness
-    # is not consulted: a version index that names a verneed entry IS the
-    # requirement on that library, and a copy-relocated data import (a vtable,
-    # `__environ` in a non-PIE executable) is "defined" in this file's .bss
-    # while still bound to the library. Exports carry verdef indices instead.
-    name_fmt = elf.endian + "I"
-    attributed: dict[str, str] = {}
-    conflicted: set[str] = set()
+    # A copy relocation can give an import a section in the executable, so a
+    # verneed index counts even on a definition. Without one, only SHN_UNDEF
+    # rows are competing imports; don't read the names of ordinary exports.
+    name_section = elf.endian + ("I2xH" if elf.is64 else "I10xH")
+    attributed: dict[str, str | None] = {}
+    without_requirement: set[str] = set()
     for index in range(1, table.count):
         if index % 256 == 0 and elf.check is not None:
             elf.check()
-        library = files.get(table.versions[index] & 0x7FFF)
-        if library is None:
+        version = table.versions[index] & 0x7FFF
+        if version < 2 and not files:
             continue
-        (name_index,) = struct.unpack_from(name_fmt, table.data, index * table.syment)
+        library = files.get(version)
+        name_index, section = struct.unpack_from(name_section, table.data, index * table.syment)
+        if library is None and section:
+            continue
         name = dynstr(name_index)
-        if not name or name in conflicted:
+        if not name:
             continue
-        if attributed.setdefault(name, library) != library:
-            del attributed[name]
-            conflicted.add(name)
+        # A name with no requirement can still collide with a versioned
+        # spelling. An unmapped nonreserved index is inconclusive even on
+        # its own (including DT_VERSYM without DT_VERNEED): never let the
+        # project linker take the first export as if there were no version.
+        if version < 2 and name not in attributed:
+            without_requirement.add(name)
+        elif (library is None or name in without_requirement
+              or attributed.setdefault(name, library) != library):
+            attributed[name] = None
     return attributed, None
 
 

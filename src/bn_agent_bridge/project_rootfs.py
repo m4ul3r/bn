@@ -471,7 +471,7 @@ class _Library:
 class _Plan:
     libraries: list[dict[str, Any]] = field(default_factory=list)
     scope: list[str] = field(default_factory=list)
-    # (location, library name, bare symbol, set target_symbol?) per assignment.
+    # (location, library name, symbol, set target_symbol?) per assignment.
     assignments: list[tuple[Any, str, str, bool]] = field(default_factory=list)
     # (library name, backing project file) per rebinding; planning never writes.
     rebinds: list[tuple[str, Any]] = field(default_factory=list)
@@ -641,14 +641,14 @@ def link_view(
                 if not from_load:
                     bridge.targets.mark_dirty(bv)
                 lib.backing_file = backing
-            for loc, name, bare, set_target in plan.assignments:
+            for loc, name, symbol, set_target in plan.assignments:
                 attempted = True
                 if not from_load:
                     bridge.targets.mark_dirty(bv)
                 lib = lib_objects.get(name) or _external_library(bv, name, create=False)
                 loc.library = lib
                 if set_target:
-                    loc.target_symbol = bare
+                    loc.target_symbol = symbol
             failures = _readback(bv, plan)
             if failures:
                 status = "verification_failed"
@@ -1042,6 +1042,14 @@ def _split_search_path(value: str | None) -> list[str]:
     ]
 
 
+def _location_source_name(source: Any) -> str:
+    """The import's identity, not its editable external target or display name."""
+    name = getattr(source, "raw_name", ...)
+    if name is ...:
+        name = getattr(source, "name", "")
+    return name if isinstance(name, str) else ""
+
+
 def _plan_locations(
     bv: Any, locations: list[tuple[Any, str | None]], scope: list[_Library],
     direct: dict[str, _Library | None],
@@ -1068,14 +1076,25 @@ def _plan_locations(
             continue
         target_symbol = getattr(loc, "target_symbol", None)
         source = getattr(loc, "source_symbol", None)
-        raw = str(target_symbol or getattr(source, "name", "") or "")
-        bare = raw.split("@", 1)[0]
+        raw = _location_source_name(source)
+        bare = raw
+        # Older wrappers expose only a display spelling such as same@V1.
+        # Only those need the legacy undecoration, and an exact requirement
+        # or export always wins. A native raw name can contain a literal @.
+        if ("@" in raw and not hasattr(source, "raw_name") and raw not in import_libraries
+                and not any(raw in table for _, table in exports)):
+            bare = raw.split("@", 1)[0]
         if not bare:
             keep_binding(current)
             plan.unresolved.append({"symbol": raw, "reason": "location has no symbol name"})
             continue
         chosen: _Library | None = None
         verneed = import_libraries.get(bare)
+        if verneed is None and bare in import_libraries:
+            keep_binding(current)
+            plan.unresolved.append({
+                "symbol": bare, "reason": "conflicting or unmapped symbol version requirements"})
+            continue
         if verneed is not None and direct.get(verneed) is not None:
             chosen = direct[verneed]
         elif verneed is None and (target_elf is None or target_elf.versions_unread is None):
@@ -1097,6 +1116,16 @@ def _plan_locations(
             )
             plan.unresolved.append({"symbol": bare, "reason": reason})
             continue
+        # A requirement on the source does not establish that the chosen
+        # library also exports a different, explicitly edited remote name.
+        if target_symbol and target_symbol != bare and not any(
+                lib.file_id == chosen.file_id and target_symbol in table for lib, table in exports):
+            keep_binding(current)
+            plan.unresolved.append({
+                "symbol": bare,
+                "reason": f"target symbol {target_symbol} not found in exports of {chosen.needed_as}",
+            })
+            continue
         if chosen.needed_as not in lib_objects:
             lib_obj = _external_library(bv, chosen.needed_as, create=False)
             lib_objects[chosen.needed_as] = lib_obj
@@ -1113,7 +1142,7 @@ def _plan_locations(
             plan.already_linked += 1
             plan.locations.append(_location_row(loc, chosen.needed_as, "already_linked"))
             continue
-        plan.assignments.append((loc, chosen.needed_as, bare, not target_symbol))
+        plan.assignments.append((loc, chosen.needed_as, target_symbol or bare, not target_symbol))
         action = "linked" if current is None else "relinked"
         if current is None:
             plan.linked += 1
@@ -1124,10 +1153,9 @@ def _plan_locations(
 
 def _location_row(loc: Any, library: str | None, action: str) -> dict[str, Any]:
     source = getattr(loc, "source_symbol", None)
-    raw = str(getattr(loc, "target_symbol", None) or getattr(source, "name", "") or "")
     address = getattr(source, "address", None)
     return {
-        "symbol": raw.split("@", 1)[0],
+        "symbol": _location_source_name(source),
         "address": int(address) if isinstance(address, int) else None,
         "library": library,
         "action": action,
@@ -1135,7 +1163,7 @@ def _location_row(loc: Any, library: str | None, action: str) -> dict[str, Any]:
 
 
 def _readback(bv: Any, plan: _Plan) -> list[str]:
-    """Verify backing IDs, location libraries, and newly filled symbol names."""
+    """Verify backing IDs, location libraries, and filled or preserved target names."""
     failures: list[str] = []
     for name, backing in plan.rebinds:
         lib = _external_library(bv, name, create=False)
@@ -1144,23 +1172,23 @@ def _readback(bv: Any, plan: _Plan) -> list[str]:
             failures.append(
                 f"{name}: expected backing file {backing.id}, read back {getattr(got, 'id', None)}")
     observed = {_location_key(loc): loc for loc in _external_locations(bv)} if plan.assignments else {}
-    for loc, wanted, bare, set_target in plan.assignments:
+    for loc, wanted, symbol, _ in plan.assignments:
         actual = observed.get(_location_key(loc))
         got = _library_name(getattr(actual, "library", None))
         if actual is None or got != wanted:
-            failures.append(f"{bare}: expected library {wanted}, read back {got}")
-        if set_target and (actual is None or getattr(actual, "target_symbol", None) != bare):
-            failures.append(f"{bare}: target symbol did not read back as {bare}")
+            failures.append(f"{symbol}: expected library {wanted}, read back {got}")
+        if actual is None or getattr(actual, "target_symbol", None) != symbol:
+            failures.append(f"{symbol}: target symbol did not read back as {symbol}")
     return failures
 
 
 def _location_key(loc: Any) -> Any:
     source = getattr(loc, "source_symbol", None)
     address = getattr(source, "address", None)
-    name = getattr(source, "name", None)
-    if address is None and name is None:
+    name = _location_source_name(source)
+    if address is None and not name:
         return id(loc)
-    return (address, str(name) if name is not None else None)
+    return (address, name)
 
 
 def _external_locations(bv: Any) -> Iterable[Any]:
