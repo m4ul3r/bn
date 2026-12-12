@@ -6047,6 +6047,33 @@ def test_literal_format_ignores_fixed_parameters_and_variadic_tags(monkeypatch):
     assert call_arity._call_arity_findings(bv, func) == []
 
 
+@pytest.mark.parametrize("name,variadic,shape", [
+    ("log_print", False, "no_parameters"),
+    ("log_print", True, None),
+    ("syslog", True, "format_mismatch"),
+])
+def test_logger_needs_a_known_format_convention(monkeypatch, name, variadic, shape):
+    # Identical operands: priority and a message, no trailing values. Only
+    # syslog establishes that the message is interpreted as a printf format.
+    bv, func = _arity_case(monkeypatch, [], rendered=2, raw_name=name)
+    callee = bv.get_function_at(0x400e00)
+    callee.type = types.SimpleNamespace(parameters=[object(), object()] if variadic else [],
+                                        has_variable_arguments=variadic)
+    bv.get_function_at = lambda a: callee
+    func.get_call_type_adjustment = lambda a: None
+    func.llil[-1].mlil.params[1] = _op("MLIL_CONST_PTR", string=("queue %x: state %x", 0))
+    warning = read_decompile._call_arity_warning(bv, func)
+    if shape is None:
+        assert warning is None
+        return
+    [call] = warning["calls"]
+    assert call["shape"] == shape
+    if shape == "format_mismatch":
+        assert call["format"] == {"index": 1, "conversions": 2, "expected": 2, "rendered": 0}
+    else:
+        assert "format" not in call
+
+
 @pytest.mark.parametrize("name,leading,shown", [("__sprintf_chk", 3, 0), ("printf", 0, 3)])
 def test_literal_format_marks_the_call_once_even_if_bn_guessed_its_args(
         monkeypatch, name, leading, shown):
