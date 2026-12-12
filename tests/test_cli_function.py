@@ -1443,6 +1443,109 @@ def test_session_start_rejects_invalid_timeout_before_spawn(monkeypatch, capsys)
     assert "BN_REQUEST_TIMEOUT" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("command", ["decompile", "il"])
+def test_lines_disjoint_union_in_listing_order(command, fake_transport, capsys):
+    calls = fake_transport({command: {"ok": True, "result": {"text": "a\nb\nc\nd\ne\nf\ng"}}})
+    rc = bn.cli.main([command, "main", "-t", "active", "--lines", "0x7-99,2",
+                      "--lines", "2:3,4:4,2:3"])
+    assert rc == 0
+    assert len(calls) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "// lines 1-4 of 7", "a", "b", "c", "d",
+        "// ... lines 5-6 omitted ...", "// lines 7-7 of 7", "g",
+    ]
+
+
+@pytest.mark.parametrize("bad", ["1:2,", ",3", "1,,2", "1:2,0", "1:2,4:3", "1,2:x"])
+def test_lines_disjoint_invalid_member_refused_before_request(bad, fake_transport):
+    calls = fake_transport({})
+    with pytest.raises(SystemExit) as exc:
+        bn.cli.main(["il", "main", "-t", "active", "--lines", bad])
+    assert exc.value.code == 2
+    assert not calls
+
+
+def test_lines_disjoint_invalid_start_not_hidden_by_union(fake_transport, capsys):
+    fake_transport({"il": {"ok": True, "result": {"text": "a\nb\nc"}}})
+    assert bn.cli.main(["il", "main", "-t", "active", "--lines", "1:99,4:5"]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "--lines start 4 is beyond the last line" in captured.err
+
+
+@pytest.mark.parametrize(("command", "flag", "template"), [
+    ("il", "--lines", "{}"), ("il", "--lines", "1:{}"),
+    ("il", "--lines", "1:2,{}:3"), ("il", "--lines", "1:2,4-{}"),
+    ("disasm", "--count", "{}"), ("disasm", "--limit", "{}"),
+])
+def test_lines_disjoint_rejects_unprintable_hex(command, flag, template, fake_transport, capsys):
+    import sys
+
+    limit = sys.get_int_max_str_digits()
+    if not limit:
+        pytest.skip("decimal conversion limit disabled")
+    calls = fake_transport({})
+    value = template.format("0x" + "f" * limit)
+    with pytest.raises(SystemExit) as exc:
+        bn.cli.main([command, "main", "-t", "active", flag, value])
+    assert exc.value.code == 2
+    assert "line number too large" in capsys.readouterr().err
+    assert not calls
+
+
+@pytest.mark.parametrize("result", [
+    "a\nb\nc", ["a", "b", "c"],
+    {"line_range": {"start": 1, "end": 3}, "total_lines": 3},
+    {"line_range": {"start": 1, "end": 3}, "total_lines": 3, "text": ["a", "b", "c"]},
+])
+def test_disasm_lines_disjoint_requires_listing_text(fake_transport, capsys, result):
+    fake_transport({"disasm": {"ok": True, "result": result}})
+    assert bn.cli.main(["disasm", "main", "-t", "active", "--lines", "1:1,3:3"]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "did not return listing text" in captured.err
+
+
+@pytest.mark.parametrize(("start", "end", "total", "text"), [
+    (1, 3, 3, "a\nb\nc\n"),
+    (1, 3, 3, "a\nb\nc\nd"),
+    (1, 4, 4, "a\nb\nc"),
+    (1, 4, 3, "a\nb\nc\nd"),
+    (0, 3, 3, "a\nb\nc\nd"),
+    (1, 3, 5, "a\nb\nc"),
+    (None, 4, 4, "a\nb\nc\nd"),
+    (1, None, 4, "a\nb\nc\nd"),
+])
+def test_disasm_lines_disjoint_no_phantom_rows(fake_transport, capsys, start, end, total, text):
+    fake_transport({"disasm": {"ok": True, "result": {
+        "text": text, "total_lines": total, "line_range": {"start": start, "end": end},
+    }}})
+    assert bn.cli.main(["disasm", "main", "-t", "active", "--lines", "1:1,4:4"]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "line range" in captured.err or "--lines start 4" in captured.err
+
+
+@pytest.mark.parametrize("anchor", ["0x1010", "0x1014"])
+def test_disasm_lines_disjoint_interior_window(fake_transport, capsys, anchor):
+    calls = fake_transport({"disasm": {"ok": True, "result": {
+        "text": "0x1010 nop\n0x1014 nop\n0x1018 ret", "total_lines": 7,
+        "line_range": {"start": 5, "end": 7},
+        "continues_into": {"from": anchor, "note": "continuation"},
+    }}})
+    rc = bn.cli.main(["disasm", "0x100c", "-t", "active", "--lines", "4:8,2:2"])
+    assert rc == 0
+    assert len(calls) == 1
+    assert calls[0]["params"]["line_start"] == 2
+    assert calls[0]["params"]["line_end"] == 8
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == [
+        "// lines 5-5 of 7", "0x1010 nop",
+        *(["// continuation"] if anchor == "0x1010" else []),
+        "// ... lines 6-6 omitted ...", "// lines 7-7 of 7", "0x1018 ret",
+    ]
+
+
 def test_il_lines_slices_output_with_header(fake_transport, capsys):
     fake_transport({"il": {"ok": True, "result": {"text": "line1\nline2\nline3\nline4\nline5"}}})
 
@@ -1958,6 +2061,12 @@ def test_structured_il_lines_slices_output_with_header(monkeypatch, capsys):
     assert "a = 1" in out and "b = 2" in out
     assert "return" not in out  # row 4 excluded
     assert "main @ 0x1000" not in out  # header row (1) excluded
+
+    rc = bn.cli.main(["function", "structured-il", "main", "-t", "active", "--lines", "2:2,4:4"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "// lines 2-2 of 4" in out and "// lines 4-4 of 4" in out
+    assert "a = 1" in out and "return" in out and "b = 2" not in out
 
 
 # --- #291.2: disasm --count N (first N instructions) ---

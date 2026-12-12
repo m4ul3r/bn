@@ -3042,6 +3042,30 @@ def _pick(positional: Any, flag: Any, label: str, *, required: bool = True) -> A
     return value
 
 
+def _line_number(value: str) -> int:
+    number = int(value, 0)
+    # Power-of-two bases bypass Python's digit limit on input, but replay
+    # arguments and JSON must be able to spell the number in decimal.
+    limit = sys.get_int_max_str_digits()
+    if limit and number.bit_length() > 3 * limit:
+        try:
+            str(number)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("line number too large") from exc
+    return number
+
+
+def _disasm_count(value: str) -> int:
+    try:
+        count = _line_number(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"expected a decimal or hex (0x..) integer, got {value!r}")
+    if count < 1:
+        raise argparse.ArgumentTypeError(f"count must be an integer >= 1, got {count}")
+    return count
+
+
 def _parse_line_range(value: str) -> tuple[int, int]:
     # Accept both START:END and the natural START-END: the output header prints
     # the range with a hyphen (`// lines 1-6`), so an agent copying that back as
@@ -3055,7 +3079,7 @@ def _parse_line_range(value: str) -> tuple[int, int]:
         # that errors asking for START:END (#371.4). Use base-0 parsing so the
         # bare form accepts `0x..` exactly like --count/--limit (_positive_int).
         try:
-            count = int(parts[0], 0)
+            count = _line_number(parts[0])
         except (TypeError, ValueError):
             raise argparse.ArgumentTypeError(
                 f"expected START:END, START-END, or a bare line count, got {value!r}"
@@ -3074,7 +3098,7 @@ def _parse_line_range(value: str) -> tuple[int, int]:
         # forms must not disagree about which bases they accept (#824). `int(x, 0)`
         # still parses a leading `-` as negative, so the 1-indexed rejection below
         # keeps working.
-        start, end = int(parts[0], 0), int(parts[1], 0)
+        start, end = _line_number(parts[0]), _line_number(parts[1])
     except ValueError:
         raise argparse.ArgumentTypeError(
             f"expected START:END or START-END with integers, got {value!r}"
@@ -3084,6 +3108,10 @@ def _parse_line_range(value: str) -> tuple[int, int]:
             f"invalid range {start}-{end}; --lines is 1-indexed (START >= 1, END >= START)"
         )
     return (start, end)
+
+
+def _parse_line_ranges(value: str) -> list[tuple[int, int]]:
+    return [_parse_line_range(part) for part in value.split(",")]
 
 
 def _add_paged_args(parser: argparse.ArgumentParser) -> None:
@@ -3441,8 +3469,9 @@ def _target_hint_argv(args: argparse.Namespace, root: argparse.ArgumentParser) -
         else:
             values = value if isinstance(action, argparse._AppendAction) else [value]
             for item in values:
-                if isinstance(item, tuple) and action.type is _parse_line_range:
-                    options.append(f"{flag}={item[0]}:{item[1]}")
+                if action.type is _parse_line_ranges:
+                    ranges = ",".join(f"{start}:{end}" for start, end in item)
+                    options.append(f"{flag}={ranges}")
                 elif isinstance(item, list):
                     options.extend([flag, *(str(part) for part in item)])
                 else:

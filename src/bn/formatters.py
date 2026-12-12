@@ -655,21 +655,27 @@ def _text_field(field: str) -> Callable[[Any], str]:
 
 
 def _slice_text_lines(
-    text: str, lines_range: tuple[int, int] | None, *, marker: str = "//", flag: str = "--lines"
+    text: str, lines_range: tuple[int, int] | list[tuple[int, int]] | None, *,
+    marker: str = "//", flag: str = "--lines", window_start: int = 1,
+    first_line: int = 1, last_line: int | None = None, total_lines: int | None = None,
 ) -> str:
-    """Return only lines START..END (1-indexed, inclusive) with a count header.
+    """Render sorted inclusive ranges, merging overlaps and adjacent runs.
 
-    Shared by `decompile`, `il`, `disasm`, and `structured-il` so every
-    line-oriented view slices the same way. Slicing happens before the spill
-    check, so `--lines` also keeps large functions inline. *flag* names the
-    caller's flag in the out-of-range error so a `disasm --count N` failure
-    reads `--count`, not `--lines` (#291.2 review).
+    For disassembly the first returned row is `window_start` in the user's
+    address-relative coordinates and `first_line` in the full listing.
     """
     if lines_range is None:
         return text
+    ranges = [lines_range] if isinstance(lines_range, tuple) else lines_range
     all_lines = text.splitlines()
-    total = len(all_lines)
-    start, end = lines_range
+    if last_line is not None and len(all_lines) != last_line - first_line + 1:
+        raise BridgeError("disasm row count does not match the returned line range")
+    total = window_start - 1 + len(all_lines)
+    if total_lines is None:
+        total_lines = total
+    # Check before merging: even a range contained in a clipped one must start
+    # on a real line.
+    start = ranges[-1][0]
     if start > total:
         # A start past the last line is a user error, not a result. Raising keeps
         # it from rendering as a `//` line (mistakable for code) and exiting 0:
@@ -680,9 +686,21 @@ def _slice_text_lines(
             f"(output has {total} line{'s' if total != 1 else ''}); "
             f"omit {flag} or choose a start within range"
         )
-    sliced = all_lines[start - 1 : end]
-    header = f"{marker} lines {start}-{min(end, total)} of {total}"
-    return header + "\n" + "\n".join(sliced)
+    offset = first_line - window_start
+    output: list[str] = []
+    start, end = ranges[0]
+    for index in range(1, len(ranges) + 1):
+        if index < len(ranges) and ranges[index][0] <= end + 1:
+            end = max(end, ranges[index][1])
+            continue
+        end = min(end, total)
+        output.append(f"{marker} lines {start + offset}-{end + offset} of {total_lines}")
+        output.extend(all_lines[start - window_start:end - window_start + 1])
+        if index < len(ranges):
+            start, next_end = ranges[index]
+            output.append(f"{marker} ... lines {end + 1 + offset}-{start - 1 + offset} omitted ...")
+            end = next_end
+    return "\n".join(output)
 
 
 @_discloses
