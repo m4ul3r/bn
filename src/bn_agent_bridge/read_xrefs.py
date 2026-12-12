@@ -644,11 +644,10 @@ def _function_pointer_data_refs(ctx, bv, address: int, existing_addrs: set[int])
     return refs, truncated
 
 
-def _xrefs_to_address(ctx, bv, address: int, *, offset: int = 0, limit: int | None = None,
-                      fn_pointer_scan: bool = False,
-                      require_refs_or_mapped: bool = False) -> dict[str, Any]:
-    code_refs = []
-    data_refs = []
+def _address_refs(
+    ctx, bv, address: int, *, require_refs_or_mapped: bool = False,
+) -> tuple[list, list, list[int]]:
+    """The default `xrefs` populations, also counted by `function info`."""
     # One read of each ref list, two consumers (#815). `all_code_refs` is BN's
     # unfiltered population; `genuine_code_refs` has spurious adrp page-base
     # materializations dropped for a page-aligned target (#284) and is what the
@@ -677,6 +676,16 @@ def _xrefs_to_address(ctx, bv, address: int, *, offset: int = 0, limit: int | No
     # the guard: a stub's callers are extra refs to RENDER, never the evidence
     # that the queried address itself exists.
     genuine_code_refs, stub_starts = _union_stub_code_refs(ctx, bv, address, genuine_code_refs)
+    return genuine_code_refs, raw_data_refs, stub_starts
+
+
+def _xrefs_to_address(ctx, bv, address: int, *, offset: int = 0, limit: int | None = None,
+                      fn_pointer_scan: bool = False,
+                      require_refs_or_mapped: bool = False) -> dict[str, Any]:
+    genuine_code_refs, raw_data_refs, stub_starts = _address_refs(
+        ctx, bv, address, require_refs_or_mapped=require_refs_or_mapped)
+    code_refs = []
+    data_refs = []
     for ref in sorted(genuine_code_refs, key=lambda item: int(item.address)):
         fn = getattr(ref, "function", None)
         caller = il_format._function_identity(fn) if fn is not None else None
@@ -750,8 +759,8 @@ def _xrefs_to_address(ctx, bv, address: int, *, offset: int = 0, limit: int | No
 def _union_stub_code_refs(ctx, bv, address: int, code_refs: list):
     """Append code refs to same-name PLT/extern stubs that forward to the
     function at *address* (#286), de-duped by ref address. Returns
-    ``(merged_refs, [stub_start, ...])``; the stub list is empty when there is no
-    function at *address* or it has no same-name stub sibling."""
+    ``(merged_refs, [stub_start, ...])``; disclose only stubs contributing
+    additional sites, not unused siblings."""
     get_fn_at = getattr(bv, "get_function_at", None)
     impl = get_fn_at(int(address)) if callable(get_fn_at) else None
     if impl is None:
@@ -769,12 +778,14 @@ def _union_stub_code_refs(ctx, bv, address: int, code_refs: list):
         stub_start = int(getattr(stub, "start", -1))
         if stub_start < 0:
             continue  # robustness: never query refs to a sentinel address
-        stub_starts.append(stub_start)
+        before = len(merged)
         for ref in _genuine_code_refs(bv, stub_start):
             ra = int(getattr(ref, "address", -1))
             if ra not in seen:
                 merged.append(ref)
                 seen.add(ra)
+        if len(merged) > before:
+            stub_starts.append(stub_start)
     return merged, stub_starts
 
 

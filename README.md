@@ -342,6 +342,12 @@ summary: kind=string chars=1233
 
 The note is skipped when stdout is redirected to a regular file (`> out.json`) or `/dev/null`: nothing there lands in an agent's context. A pipe keeps it, because an agent harness captures stdout through a pipe too and `bn` cannot tell that pipe from `| jq`.
 
+## Function References
+
+`bn function info` reports `code_ref_count` and `data_ref_count` separately, replacing the code-only `xref_count`. These are the same site counts as `bn xrefs` without `--fn-pointer-scan`. When an export has a unique local definition, both commands include code references through its same-name PLT stubs and list the contributing stub addresses in `stub_callers_via`. `bn proto get` includes direct calls to those stubs in its first-argument observations; call arity notes use the local definition's prototype.
+
+In position-independent code, a constructor may load a vtable through the global offset table (GOT) and then add an offset. If `bn xrefs` finds no code references to the vtable's address point, check the vtable symbol's base for a GOT slot, then run `bn xrefs <slot-address>` to find code that reads the slot.
+
 ## Extraction Commands
 
 In JSON, `function list`, `function search`, `function info` and `proto get` distinguish `size` (summed basic-block bytes; check `size_known`) from `address_span` (`{start, end}` in hex, end exclusive, or `null` without readable blocks). The span includes gaps and can start before the entry point. `--min-size` and `--sort size` use byte count, not span.

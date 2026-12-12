@@ -23,7 +23,7 @@ Keep passing `-i <id>`. With several targets, use `-t <selector>` from `session 
 - `bn strings <text>` (or `--regex '<re>'`). `--with-xrefs` adds the functions that use each string. Likely-noise strings (code bytes, symbol names) are hidden unless you pass `--include-noise`.
 - `bn imports <name>` then `bn callsites <import> [--within <fn>]`: direct and tail calls. `--compact`: one line/site: return address (null for tails), caller, statement.
 - `bn function list --sort size --reverse --limit 20`; `bn function search <name>`.
-- `bn xrefs <address>` (or a name): code and data references to exactly that address.
+- `bn xrefs <name|address>`: code and data refs, including PLT callers of unique definitions.
 
 ## Read
 

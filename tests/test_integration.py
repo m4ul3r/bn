@@ -1139,6 +1139,58 @@ class TestTypeStringsAndInheritance:
 
 
 class TestPrototypeRecovery:
+    def test_function_info_counts_match_xrefs_for_a_vtable_method(self, shared_bn):
+        shared_bn.load(CLASSES_BINARY)
+        name = "svc::EchoHandler::name"
+        info = shared_bn.json("function", "info", name)
+        refs = shared_bn.json("xrefs", name)
+        assert info["data_ref_count"] >= 1
+        assert (info["code_ref_count"], info["data_ref_count"]) == (
+            refs["code_ref_count"], refs["data_ref_count"])
+
+    def test_local_plt_callers_contribute_to_function_and_prototype_reads(self, shared_bn, tmp_path):
+        source = tmp_path / "drawing.cpp"
+        source.write_text(
+            "struct Painter { int draw(int); int paint(int); };\n"
+            "int Painter::draw(int x) { return x + 1; }\n"
+            "int Painter::paint(int x) { return draw(x) + 2; }\n")
+        binary = tmp_path / "drawing.so"
+        build = subprocess.run(
+            [os.environ.get("CXX", "c++"), "-O0", "-shared", "-fPIC", "-o", str(binary), str(source)],
+            capture_output=True, text=True)
+        assert build.returncode == 0, build.stderr
+        shared_bn.load(binary)
+        info = shared_bn.json("function", "info", "Painter::draw")
+        refs = shared_bn.json("xrefs", "Painter::draw")
+        assert info["code_ref_count"] == refs["code_ref_count"] == 1
+        assert info["stub_callers_via"] == refs["stub_callers_via"]
+        assert refs["items"][0]["caller_function"]["address"] == shared_bn.json(
+            "function", "info", "Painter::paint")["function"]["address"]
+        proto = shared_bn.json("proto", "get", "Painter::draw")
+        fact = proto["first_argument_entry_value"]
+        assert fact["checked"] == 1
+        assert fact["stub_callers_via"] == info["stub_callers_via"]
+
+    def test_imported_overload_is_not_a_caller_of_the_local_definition(self, shared_bn, tmp_path):
+        source = tmp_path / "overloads.cpp"
+        source.write_text(
+            "extern int draw(int);\n"
+            "int draw(double x) { return x + 1; }\n"
+            'extern "C" int via_import(int x) { return draw(x) + 10; }\n')
+        binary = tmp_path / "overloads.so"
+        build = subprocess.run(
+            [os.environ.get("CXX", "c++"), "-fPIC", "-shared", "-O1", "-fno-inline",
+             "-o", str(binary), str(source)], capture_output=True, text=True)
+        assert build.returncode == 0, build.stderr
+        shared_bn.load(binary)
+        imported = shared_bn.json("callsites", "_Z4drawi")
+        assert [site["containing_function"]["name"] for site in imported["items"]] == ["via_import"]
+        assert shared_bn.json("callsites", "_Z4drawd")["items"] == []
+        for result in (shared_bn.json("function", "info", "_Z4drawd"),
+                       shared_bn.json("xrefs", "_Z4drawd")):
+            assert result["code_ref_count"] == 0, result
+            assert "stub_callers_via" not in result
+
     def test_object_parameter_and_display_name(self, shared_bn):
         shared_bn.load(CLASSES_BINARY)
         got = shared_bn.json("proto", "get", "svc::EchoHandler::handle")

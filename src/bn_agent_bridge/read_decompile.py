@@ -1826,7 +1826,9 @@ def _decompile_batch(
     # The target is not per identifier: resolve it once, so a refusal (several
     # targets open, an unknown selector) fails the request with its listing
     # rather than repeating it as N per-row errors (#1033 item 1).
-    ctx._resolve_view(selector)
+    bv = ctx._resolve_view(selector)
+    # Forced reanalysis can change the name index between functions.
+    stub_lookup = None if force_analysis else ctx._stub_lookup(bv)
     rows: list[dict[str, Any]] = []
     for identifier in identifiers:
         try:
@@ -1838,6 +1840,7 @@ def _decompile_batch(
                     addresses=addresses,
                     force_analysis=force_analysis,
                     include_annotations=include_annotations,
+                    stub_lookup=stub_lookup,
                 ),
             })
         except Exception as exc:  # noqa: BLE001 - one miss must not sink the batch
@@ -1942,6 +1945,7 @@ def _decompile(
     addresses: bool = False,
     force_analysis: bool = False,
     include_annotations: bool = False,
+    stub_lookup=None,
 ):
     bv = ctx._resolve_view(selector)
     func = ctx._find_function(bv, identifier, contained=True)
@@ -1954,7 +1958,9 @@ def _decompile(
     # Computed before rendering so the rendered call line can carry its own
     # note (#1000 items 2-3): a trailing warning alone left the line reading
     # like the whole call.
-    arity = _call_arity_findings(bv, func)
+    if stub_lookup is None or stub_lookup.bv is not bv:
+        stub_lookup = ctx._stub_lookup(bv)
+    arity = _call_arity_findings(bv, func, stub_lookup=stub_lookup)
     jumps = _unresolved_jump_findings(bv, func)
     anchors = _note_anchors(func, [row["address"] for row in arity])
     by_line: dict[int, list[dict[str, Any]]] = {}
@@ -2097,9 +2103,7 @@ def _function_info(ctx, selector: str | None, identifier, *, blocks: bool = Fals
     variables = vars_mod._list_locals(func)
     parameters = [item for item in variables if item["is_parameter"]]
     locals_only = [item for item in variables if not item["is_parameter"]]
-    # Use the genuine code-ref count so a page-aligned function isn't credited
-    # with spurious adrp page-base materializations (#284).
-    code_ref_count = read_xrefs._code_ref_count(bv, func.start)
+    code_refs, data_refs, stub_starts = read_xrefs._address_refs(ctx, bv, int(func.start))
     result = {
         "function": {
             "name": func.name,
@@ -2110,12 +2114,15 @@ def _function_info(ctx, selector: str | None, identifier, *, blocks: bool = Fals
         **metadata,
         "parameters": parameters,
         "locals": locals_only,
-        "xref_count": code_ref_count,
+        "code_ref_count": len(code_refs),
+        "data_ref_count": len(data_refs),
         # Count (+ addresses) of instructions BN's lifter could not model, so a
         # function with unlifted computation isn't mistaken for fully analyzed
         # (#206). count:0 means no unlifted instruction was found.
         "unimplemented_instructions": il_format._unimplemented_instructions(func),
     }
+    if stub_starts:
+        result["stub_callers_via"] = [hex(s) for s in stub_starts]
     if blocks:
         # #653.10: opt-in -- a 565-block function's ranges are themselves bulky.
         result["blocks"] = _basic_block_ranges(func)
@@ -2237,20 +2244,28 @@ def _op_name(ins) -> str:
     return str(getattr(op, "name", op))
 
 
-def _first_argument_entry_value(bv, func) -> dict[str, Any] | None:
+def _first_argument_entry_value(ctx, bv, func) -> dict[str, Any] | None:
     """At each direct call site of *func*, is the first argument the caller's
     OWN entry value of a register (its SSA variable at version 0)?
 
     A fact about the callers' MLIL SSA, not a verdict on *func*: a caller that
     is itself a method forwarding its own object is counted too, which is still
     literally "a value that caller never set". Only a call whose destination is
-    the constant entry of *func* counts as direct; indirect calls and calls
-    through a thunk are not *func*'s caller sites and are not inspected.
+    the constant entry of *func* or its same-name PLT stub counts as direct.
+    Check the destination against the function that supplied the site, not
+    just any member of the group. One inspection budget covers the group.
     """
-    sites = list(getattr(func, "caller_sites", None) or [])
+    sites = []
+    total = 0
+    for target in (func, *ctx._same_name_stub_functions(bv, func)):
+        for site in getattr(target, "caller_sites", None) or ():
+            total += 1
+            if total <= _ENTRY_VALUE_SITE_CAP:
+                sites.append((site, int(target.start)))
+    via: list[int] = []
     checked = entry = 0
     registers: list[str] = []
-    for site in sites[:_ENTRY_VALUE_SITE_CAP]:
+    for site, target_start in sites:
         caller = getattr(site, "function", None)
         addr = int(getattr(site, "address", -1))
         try:
@@ -2264,9 +2279,11 @@ def _first_argument_entry_value(bv, func) -> dict[str, Any] | None:
             continue
         dest = getattr(call, "dest", None)
         if (_op_name(dest) not in _DIRECT_DEST_OPS
-                or int(getattr(dest, "constant", -1)) != int(func.start)):
+                or int(getattr(dest, "constant", -1)) != target_start):
             continue
         checked += 1
+        if target_start != int(func.start) and target_start not in via:
+            via.append(target_start)
         args = list(getattr(call, "params", None) or [])
         if not args or _op_name(args[0]) != "MLIL_VAR_SSA":
             continue
@@ -2285,9 +2302,12 @@ def _first_argument_entry_value(bv, func) -> dict[str, Any] | None:
             registers.append(reg)
     if not checked:
         return None
-    return {"direct_call_sites": len(sites), "checked": checked,
+    fact = {"direct_call_sites": total, "checked": checked,
             "entry_value": entry, "registers": registers,
-            "truncated": len(sites) > _ENTRY_VALUE_SITE_CAP}
+            "truncated": total > _ENTRY_VALUE_SITE_CAP}
+    if via:
+        fact["stub_callers_via"] = [hex(start) for start in via]
+    return fact
 
 
 def _entry_value_note(fact: dict[str, Any]) -> str:
@@ -2300,6 +2320,9 @@ def _entry_value_note(fact: dict[str, Any]) -> str:
     else:
         text = (f"At none of {fact['checked']} direct call sites is the first argument "
                 "the caller's own entry value of a register.")
+    if via := fact.get("stub_callers_via"):
+        noun = "stub" if len(via) == 1 else "stubs"
+        text += f" Includes calls via PLT {noun} {', '.join(via)}."
     if fact["truncated"]:
         text += (f" Only the first {_ENTRY_VALUE_SITE_CAP} of "
                  f"{fact['direct_call_sites']} call sites were inspected.")
@@ -2379,7 +2402,7 @@ def _get_prototype(ctx, selector: str | None, identifier):
     result["implicit_object_note"] = (
         f"{current}{comparison}. This read makes no parameter-provenance or ABI claim.")
     if params:
-        fact = _first_argument_entry_value(bv, func)
+        fact = _first_argument_entry_value(ctx, bv, func)
         if fact is not None:
             result["first_argument_entry_value"] = fact
             result["first_argument_entry_value_note"] = _entry_value_note(fact)

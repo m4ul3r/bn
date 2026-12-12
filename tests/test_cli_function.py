@@ -540,6 +540,8 @@ def test_function_info_uses_active_target_and_text_renderer(fake_transport, caps
             "return_type": "int32_t",
             "calling_convention": "__cdecl",
             "size": 24,
+            "code_ref_count": 1, "data_ref_count": 2,
+            "stub_callers_via": ["0x400900"],
             "parameters": [{"name": "arg1", "type": "int32_t", "storage": 0, "is_parameter": True, "local_id": "0x401000:param:stack:0:0:1"}],
             "locals": [{"name": "var_4", "type": "int32_t", "storage": -4, "is_parameter": False, "local_id": "0x401000:local:stack:-4:1:2"}],
         },
@@ -554,7 +556,7 @@ def test_function_info_uses_active_target_and_text_renderer(fake_transport, caps
     assert "sub_401000 @ 0x401000" in output
     assert "calling convention: __cdecl" in output
     assert "size: 24" in output
-    assert "xrefs: 0" in output
+    assert "xrefs: 1 code, 2 data (via PLT stub 0x400900)" in output
     assert "locals: 1 variables" in output
     # compact mode should NOT show full parameter/local details
     assert "id=0x401000:param:stack:0:0:1" not in output

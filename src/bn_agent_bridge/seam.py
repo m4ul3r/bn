@@ -334,6 +334,49 @@ def _view_memo_clear(bv, slot: str) -> None:
         state.values.pop(slot, None)
 
 
+class _StubLookup:
+    """One read's lazy view of the name index, shared by all its callers.
+
+    Each new spelling still gets the ordinary liveness and completeness
+    checks. Only the view-wide count check and resolved stub associations
+    are shared; a later request must validate against its own view state.
+    """
+
+    def __init__(self, ctx: BridgeContext, bv):
+        self.ctx = ctx
+        self.bv = bv
+        self.index: _NameIndex | None = None
+        self.memoised = False
+        self.bodies: dict[int, Any] = {}
+
+    def group(self, name: str) -> list[Any]:
+        return self.ctx._scan_functions_by_name(self.bv, name, snapshot=self)[0]
+
+    @staticmethod
+    def _raw_name(fn) -> str | None:
+        return getattr(fn, "raw_name", None) or getattr(getattr(fn, "symbol", None), "raw_name", None)
+
+    def body_for(self, stub):
+        """Require one body across all spellings and no conflicting linker names."""
+        if _symbol_type_name(stub) not in _STUB_SYMBOL_TYPE_NAMES:
+            return None
+        start = int(stub.start)
+        if start not in self.bodies:
+            matches = {}
+            for spelling in self.ctx._function_name_forms(stub):
+                for fn in self.group(spelling.removesuffix("@plt")):
+                    matches[int(fn.start)] = fn
+            body = self.ctx._resolve_impl_over_stub(list(matches.values()))
+            if body is not None:
+                # A unique local overload can share the import's demangled
+                # short name without being the definition the PLT calls.
+                imported, defined = self._raw_name(stub), self._raw_name(body)
+                if imported and defined and imported.removesuffix("@plt") != defined:
+                    body = None
+            self.bodies[start] = body
+        return self.bodies[start]
+
+
 class _NameIndex:
     """Every function's spellings -> the START ADDRESSES carrying them, from ONE pass.
 
@@ -573,7 +616,10 @@ class BridgeContext:
         ]
         return impls[0] if len(impls) == 1 else None
 
-    def _same_name_stub_functions(self, bv, fn) -> list[Any]:
+    def _stub_lookup(self, bv) -> _StubLookup:
+        return _StubLookup(self, bv)
+
+    def _same_name_stub_functions(self, bv, fn, *, lookup: _StubLookup | None = None) -> list[Any]:
         """Same-name PLT/extern stub functions that shadow real body *fn*.
 
         For an exported function in a shared object, intra-library calls route
@@ -585,26 +631,25 @@ class BridgeContext:
         False before analysis settles, so it must NOT be the criterion here.)
         Returns the stub functions (empty when *fn* is itself the stub, has no
         name, or has no same-name stub sibling)."""
-        name = getattr(fn, "name", None)
-        if not name:
+        if _symbol_type_name(fn) in _STUB_SYMBOL_TYPE_NAMES:
             return []
+        if lookup is None:
+            lookup = self._stub_lookup(bv)
+        stubs = {}
         try:
-            group = self._find_functions_by_name(bv, str(name), case_sensitive=True)
+            for spelling in self._function_name_forms(fn):
+                # @plt is a spelling, never proof of forwarding. Do not
+                # make it an alias in general name resolution (edits).
+                for name in (spelling, f"{spelling}@plt"):
+                    for candidate in lookup.group(name):
+                        if int(candidate.start) == int(fn.start):
+                            continue
+                        body = lookup.body_for(candidate)
+                        if body is not None and int(body.start) == int(fn.start):
+                            stubs[int(candidate.start)] = candidate
         except Exception:
             return []
-        fn_start = int(getattr(fn, "start", -1))
-        # Only union when *fn* is the UNIQUE real definition for this name. With
-        # two or more real bodies the stub's forwarding target is ambiguous, so
-        # absorbing its callers into one of them would misattribute -- leave that
-        # to the existing ambiguous-symbol surfacing (#122) instead.
-        impls = [g for g in group if _symbol_type_name(g) not in _STUB_SYMBOL_TYPE_NAMES]
-        if len(impls) != 1 or int(getattr(impls[0], "start", -2)) != fn_start:
-            return []
-        return [
-            g for g in group
-            if int(getattr(g, "start", -2)) != fn_start
-            and _symbol_type_name(g) in _STUB_SYMBOL_TYPE_NAMES
-        ]
+        return list(stubs.values())
 
     @staticmethod
     def _function_name_forms(fn) -> list[str]:
@@ -696,7 +741,7 @@ class BridgeContext:
         return True
 
     def _scan_functions_by_name(
-        self, bv, text: str
+        self, bv, text: str, *, snapshot: _StubLookup | None = None,
     ) -> tuple[list[Any], list[Any], list[str]]:
         """``(exact, folded, corpus)`` for *text* from the per-view name index.
 
@@ -798,7 +843,11 @@ class BridgeContext:
             # address must be WALKED -- never answered with the empty group that
             # resolution would otherwise produce.
             return self._walk_scan(bv, text)
-        index, memoised = self._name_index(bv)
+        reuse = snapshot is not None and snapshot.index is not None
+        if reuse:
+            index, memoised = snapshot.index, snapshot.memoised
+        else:
+            index, memoised = self._name_index(bv)
         exact, exact_gone = index.exact_matches(bv, text)
         folded, folded_gone = index.folded_matches(bv, text)
         stale = memoised and (
@@ -806,7 +855,7 @@ class BridgeContext:
             # an unnotified change -- cheaper and stronger than any witness,
             # because it needs no spelling, no casing and no count difference.
             bool(exact_gone or folded_gone)
-            or self._function_count_changed(bv, index)
+            or (not reuse and self._function_count_changed(bv, index))
         )
         if not stale:
             stale = not self._bucket_is_live(exact, text, folded=False)
@@ -818,6 +867,11 @@ class BridgeContext:
             index, _ = self._name_index(bv, refresh=True)
             exact, _ = index.exact_matches(bv, text)
             folded, _ = index.folded_matches(bv, text)
+            memoised = False
+            if snapshot is not None:
+                snapshot.bodies.clear()
+        if snapshot is not None:
+            snapshot.index, snapshot.memoised = index, memoised
         return exact, folded, index.corpus
 
     def _walk_scan(self, bv, text: str) -> tuple[list[Any], list[Any], list[str]]:
@@ -919,9 +973,9 @@ class BridgeContext:
         (#224a). Answering from that subset silently drops a same-name member,
         which is how `xrefs <name>` once read a hot function as zero-caller -- the
         veneer carrying its call traffic was missing from the index, so the stub
-        union had nothing to union (#286/#220/#201). The group callers:
-        :meth:`_same_name_stub_functions` (the sole input to the xrefs/callsites
-        PLT-veneer caller union), the xrefs name-collection path and
+        union had nothing to union (#286/#220/#201). The stub lookup shares
+        the same walk via `_scan_functions_by_name`. This method serves
+        the xrefs name-collection path and
         ``read_xrefs._xrefs_import_symbol``'s body lookup, and
         :meth:`_resolve_rename_target` (which must raise on a genuine ambiguity
         rather than miss a member). :meth:`_find_function`'s single-identifier
