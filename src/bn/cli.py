@@ -3391,7 +3391,7 @@ def main(argv: list[str] | None = None) -> int:
     except BridgeError as exc:
         msg = _target_hint_message(args, str(exc))
         if getattr(args, "_sticky_instance", False) and _looks_like_dead_bridge(msg):
-            msg += "\n\nThis came from sticky state. Clear it with `bn instance clear`."
+            msg += "\n\nThis came from this project's sticky pin. " + session_state.STICKY_INSTANCE_ADVICE
         status = getattr(exc, "status", None)
         requested = getattr(exc, "requested", None)
         observed = getattr(exc, "observed", None)

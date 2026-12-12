@@ -11,6 +11,7 @@ from typing import Any, Callable, Iterator, Sequence
 
 from .target_hint import instance_option, open_target_lines, target_option, target_row
 from .transport import BridgeError
+from . import session_state
 
 # FAILED_MUTATION_STATUSES is DEFINED in `mutation_statuses`, a stdlib-only leaf
 # module symlinked into the bridge package, and re-exported here. Two owners is
@@ -4787,7 +4788,6 @@ def _render_read_escaped_text(value: Any) -> str:
     return _with_resolved_notes(value, "\n".join(lines))
 
 
-
 @_discloses
 def _render_doctor_text(value: Any) -> str:
     if not isinstance(value, dict):
@@ -4795,13 +4795,28 @@ def _render_doctor_text(value: Any) -> str:
 
     lines = [
         f"cli version: {value.get('cli_version', '<unknown>')}",
+        f"cli source: {_escape_control_chars(value.get('cli_package_dir', '<unknown>'))} "
+        f"(build {value.get('cli_build_id') or '<unknown>'})",
+    ]
+    if value.get("cwd_checkout_differs"):
+        lines.append(
+            f"note: this bn runs {_escape_control_chars(value['cli_source_dir'])}; "
+            f"the current directory is in checkout {_escape_control_chars(value['cwd_checkout'])} "
+            "(use `uv run bn`)"
+        )
+    if value.get("sticky_instance_status") in ("missing", "unreachable"):
+        lines.append(
+            f"note: this project's sticky pin {value['sticky_instance']!r} is "
+            f"{value['sticky_instance_status']}. {session_state.STICKY_INSTANCE_ADVICE}"
+        )
+    lines.extend([
         f"plugin source: {value.get('plugin_source_dir', '<unknown>')}",
         f"plugin install: {value.get('plugin_install_dir', '<unknown>')}",
         f"plugin source build: {value.get('plugin_source_build_id', '<unknown>')}",
         f"plugin install build: {value.get('plugin_install_build_id', '<unknown>')}",
         "",
         "instances:",
-    ]
+    ])
     instances = _field_list(value, "instances")
     if not instances:
         lines.append("- none")

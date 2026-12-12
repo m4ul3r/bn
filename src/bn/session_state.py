@@ -21,6 +21,10 @@ from typing import Any
 from .paths import ensure_private_dir, project_root, session_state_path, sessions_dir
 
 KEYS = ("instance_id", "target")
+STICKY_INSTANCE_ADVICE = (
+    "Pass -i <instance> (see `bn session list`), or, if no one else uses this "
+    "project root, clear it with `bn instance clear`."
+)
 
 
 def read() -> dict[str, Any]:

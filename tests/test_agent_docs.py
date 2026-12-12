@@ -372,7 +372,7 @@ def test_cli_read_and_mutation_failure_boundaries(monkeypatch, tmp_path):
     monkeypatch.setattr(bn.cli, "_send_request_to_instance", reply)
 
     def doctor(instances: list) -> int:
-        monkeypatch.setattr(bn.cli, "list_instances", lambda: instances)
+        monkeypatch.setattr(bn.cli, "list_instances", lambda **kw: instances)
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             return bn.cli.main(["doctor", "--format", "json"])
