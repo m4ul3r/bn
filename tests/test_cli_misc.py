@@ -2501,7 +2501,8 @@ _ESTIMATE_ARG_VALUES = {
 # One permissive reply for every op. The sweep is about which EMIT PATH a
 # handler takes, not about any single op's payload shape.
 _ESTIMATE_STUB = {"ok": True, "result": {
-    "kind": "probe", "items": [], "total": 0, "offset": 0, "limit": 10,
+    "kind": "probe", "items": [], "total": 0, "offset": 0, "limit": bn.cli._DEFAULT_PAGE_LIMIT,
+    "query": _ESTIMATE_ARG_VALUES["query"],
     "returned": 0, "has_more": False, "count": 0, "hex": "41414141",
     "duplicates_collapsed": 0,
     "text": "probe\n", "name": "probe", "address": "0x401000",
