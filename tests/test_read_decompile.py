@@ -175,6 +175,81 @@ def test_list_locals_returns_stable_ids(monkeypatch):
     assert result["locals"][1]["local_id"].startswith("0x401000:local:")
 
 
+@pytest.mark.parametrize("frame", [False, True])
+def test_local_pages_preserve_whole_frame_distances_and_ids(monkeypatch, frame):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x401000, "update")
+    fn.stack_layout = [
+        _FakeVariable(name=name, storage=storage, var_type="int", identifier=i, index=i)
+        for i, (name, storage) in enumerate([("a", -24), ("b", -8), ("alias", -8)], 1)
+    ]
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    read = instance._list_locals_for_function
+    full = read("active", "update", frame=frame)
+    first = read("active", "update", frame=frame, limit=1)
+    rest = read("active", "update", frame=frame, offset=1)
+    assert first["has_more"] and not rest["has_more"]
+    assert first["total"] == rest["total"] == (2 if frame else 3)
+    assert first["items"] + rest["items"] == full["items"]
+    if frame:
+        assert first["slot_count"] == 2 and first["variable_count"] == 3
+        assert first["items"][0]["distance_to_next_slot"] == 16
+        assert rest["items"][0]["names"] == ["b", "alias"]
+    else:
+        assert first["locals"] is first["items"] and rest["locals"] is rest["items"]
+        assert first["items"][0]["distance_to_next_slot"] == first["items"][0]["span_to_next"] == 16
+    assert read("active", "update", frame=frame, offset=10)["items"] == []
+
+
+@pytest.mark.parametrize("frame", [False, True])
+def test_local_pages_project_only_returned_variables(monkeypatch, frame):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _aliased_frame_function()
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    projected = []
+
+    class CountedText(str):
+        def __str__(self):
+            projected.append(self)
+            return super().__str__()
+
+    for var in fn.stack_layout:
+        var.name = CountedText(var.name)
+        var.type = CountedText(var.type)
+
+    read = instance._list_locals_for_function
+    page = read("active", fn.name, frame=frame, offset=1, limit=1)
+    [item] = page["items"]
+    if frame:
+        assert sorted(projected) == ["uint16_t"] * 3 + ["var_98", "var_98_1", "var_98_2"]
+        assert item["to_canary"] == 112 and item["distance_to_next_slot"] == 40
+    else:
+        assert sorted(projected) == ["uint16_t", "var_a0_1"]
+        assert item["local_id"] == "0x40c3a0:local:stack:-160:1:3001"
+        assert item["distance_to_next_slot"] == 8
+    projected.clear()
+    assert read("active", fn.name, frame=frame, offset=100)["items"] == []
+    assert projected == []
+
+
+def test_local_page_keeps_name_tiebreak_for_missing_and_zero_ids(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x401000, "update")
+    fn.stack_layout = [
+        _FakeVariable(name="z", storage=-8, var_type="int", identifier=0),
+        _FakeVariable(name="a", storage=-8, var_type="int", identifier=None),
+    ]
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    page = instance._list_locals_for_function("active", fn.name, limit=1)
+    assert page["total"] == 2 and page["items"][0]["local_id"] == "0x401000:local:stack:-8:0:none"
+
+
 def test_function_disasm_is_address_ordered_and_0x_prefixed(monkeypatch):
     bridge = _load_bridge(monkeypatch)
     function = _FakeFunction(0x1000, "target")
@@ -3545,6 +3620,21 @@ def test_read_verbs_decimal_mid_address_discloses_like_hex(monkeypatch, call):
         "offset": "+0x10",
         "input_format": "decimal",
     }
+
+
+def test_structured_il_summarizes_nested_operands_in_il_not_python(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _FakeFunction(0x401000, "update")
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    arg = types.SimpleNamespace(var=types.SimpleNamespace(name="score"), version=0)
+    ins = _FakeMLILInsn(0x401008, operation="MLIL_CALL_SSA", vars_read=[arg])
+    ins.operands = [arg, [arg, "total + 1"], [], 2]
+    fn.mlil = types.SimpleNamespace(instructions=[ins])
+    [row] = instance._structured_il("active", "update")["instructions"]
+    assert row["operands_summary"] == ["score#0", "[score#0, total + 1]", "[]", "2"]
+    assert row["vars_read"][0]["ssa"] == row["operands_summary"][0]
 
 
 # --- #626: extend the mid-function (contained) contract to the dataflow READ

@@ -137,13 +137,13 @@ _OUT_FORMAT_BY_SUFFIX = {".json": "json", ".ndjson": "ndjson"}
 _ROUTING_FLAGS = ("-i", "--instance", "-t", "--target")
 
 
-class _RecordExplicitFormat(argparse.Action):
-    """Set ``--format`` AND record that the user gave it explicitly, so a later
-    ``--out x.json`` only infers a format when none was chosen (#315)."""
+class _RecordExplicitOption(argparse.Action):
+    """Remember even an explicit default: --format text overrides .json output
+    inference (#315), and --offset 0 still asks the bridge for a page."""
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)
-        setattr(namespace, "_format_explicit", True)
+        setattr(namespace, f"_{self.dest}_explicit", True)
 
 
 def _resolve_output_format(args: argparse.Namespace) -> str:
@@ -449,7 +449,7 @@ def _common_io_options(
         "--format",
         choices=("json", "text", "ndjson"),
         default=default_format,
-        action=_RecordExplicitFormat,
+        action=_RecordExplicitOption,
         help="Output format",
     )
     out_help = ("Write output to a file instead of stdout (a .json/.ndjson path "
@@ -981,8 +981,7 @@ def _render_result(
         # the next (larger) read pre-emptively instead of discovering the spill after
         # paying for it. Stderr only, so stdout/pipes stay clean. The remedy comes
         # from the SAME derived hint as the other two paths: this branch's hardcoded
-        # "--limit/--offset/--lines" was wrong for every command that lacks them
-        # (`local list`).
+        # "--limit/--offset/--lines" was wrong for every command that lacks them.
         print(
             "note: output is within 20% of the spill threshold; a slightly larger next "
             "read (next page / bigger scope) will spill to disk -- "
@@ -2987,6 +2986,7 @@ def _parse_line_range(value: str) -> tuple[int, int]:
 def _add_paged_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--offset",
+        action=_RecordExplicitOption,
         type=_non_negative_int,
         default=0,
         help="Index of the first item to return (default: 0)",
@@ -3324,8 +3324,8 @@ def _target_hint_argv(args: argparse.Namespace, root: argparse.ArgumentParser) -
             operands.extend(str(item) for item in (value if isinstance(value, list) else [value]))
             seen.add(dest)
             continue
-        if dest == "format":
-            if not getattr(args, "_format_explicit", False):
+        if isinstance(action, _RecordExplicitOption):
+            if not getattr(args, f"_{dest}_explicit", False):
                 continue
         elif value == action.default:
             continue

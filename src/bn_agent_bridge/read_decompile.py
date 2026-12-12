@@ -5,7 +5,7 @@ The decompile/IL/disasm read-op cluster that used to live on
 ``BridgeContext`` seam (``ctx``) in place of ``self``. ``BinaryNinjaBridge``
 keeps a thin delegating shim for every name the test suite / op binders
 reference (``_decompile``, ``_function_info``, ``_get_prototype``,
-``_list_locals_for_function``, ``_list_frame_for_function``, ``_il``, ``_disasm``, ``_structured_il``,
+``_list_locals_for_function``, ``_il``, ``_disasm``, ``_structured_il``,
 ``_defuse``, ``_resolved_calls``, ``_possible_values``, ``_pvs_targets``,
 ``_force_function_analysis``).
 
@@ -25,7 +25,7 @@ Outbound calls resolve through:
   * ``_shared`` -- module-free helpers (``_parse_address``, ``OperationFailure``).
 
 Import direction is one-way: this module imports ``il_format``, ``call_arity``,
-``vars``, ``il_walk``, ``read_types``, ``read_listing`` and ``_shared``
+``vars``, ``il_walk``, ``read_types``, ``read_listing``, ``read_misc`` and ``_shared``
 (plus stdlib + binaryninja).
 It NEVER imports ``bridge`` or ``seam`` -- those import THIS module one-way.
 """
@@ -51,6 +51,7 @@ from .call_arity import (
     _full_reg,
     _register_name,
 )
+from . import read_misc
 from . import read_types
 from . import read_xrefs
 from . import il_walk
@@ -2369,7 +2370,8 @@ def _get_prototype(ctx, selector: str | None, identifier):
         current = f"Current prototype parameter 1 is named `{name}` with type {params[0].type}"
     else:
         current = "The current prototype has no parameters"
-    if _demangled_object_parameter(bv, func):
+    result["demangled_object_observed"] = _demangled_object_parameter(bv, func)
+    if result["demangled_object_observed"]:
         comparison = (
             ", while BN's demangled C++ signature describes a leading object parameter")
     else:
@@ -2395,46 +2397,28 @@ def _get_prototype(ctx, selector: str | None, identifier):
     return result
 
 
-def _list_locals_for_function(ctx, selector: str | None, identifier):
+def _list_locals_for_function(ctx, selector: str | None, identifier, *, frame: bool = False,
+                              offset: int = 0, limit: int | None = None) -> dict[str, Any]:
+    offset = _validate_count(offset, label="offset", minimum=0)
+    limit = _validate_count(limit, label="limit", minimum=1, allow_none=True)
     bv = ctx._resolve_view(selector)
     func = ctx._find_function(bv, identifier, contained=True)
-    variables = vars_mod._list_locals(func)
-    result = {
-        "function": {
-            "name": func.name,
-            "address": hex(func.start),
-            "raw_name": getattr(func, "raw_name", func.name),
-        },
-        # #651: `items` is ALWAYS the data container, and `local list` was the one
-        # exception -- documented once in #248, then lost. `jq '.items[]'` on a
-        # function with 40
-        # recovered locals silently reported nothing (a wrong key yields null, never
-        # an error). Emit `items` so the documented rule is true, and keep `locals`
-        # as a retained alias so existing scripts/skills keep working. Both are the
-        # same list object -- there is no second source of truth to drift.
-        "kind": "locals",
-        "items": variables,
-        "locals": variables,
-    }
-    _annotate_containment(ctx, result, identifier, func)
-    return result
-
-
-def _list_frame_for_function(ctx, selector: str | None, identifier):
-    bv = ctx._resolve_view(selector)
-    func = ctx._find_function(bv, identifier, contained=True)
-    frame = vars_mod._list_frame(func)
-    result = {
-        "function": {
-            "name": func.name,
-            "address": hex(func.start),
-            "raw_name": getattr(func, "raw_name", func.name),
-        },
-        "kind": "frame",
-        "items": frame["slots"],
-        "slot_count": frame["slot_count"],
-        "variable_count": frame["variable_count"],
-        "canary_storage": frame["canary_storage"],
+    # Order and measure the whole population, but only project rows in the window.
+    window = slice(offset, None if limit is None else offset + limit)
+    if frame:
+        layout = vars_mod._list_frame(func, window=window)
+        result = read_misc._paged_envelope(
+            kind="frame", items=layout.pop("slots"), total=layout["slot_count"], offset=offset, limit=limit)
+        result.update(layout)
+    else:
+        items, total = vars_mod._local_page(func, window)
+        result = read_misc._paged_envelope(
+            kind="locals", items=items, total=total, offset=offset, limit=limit)
+        result["locals"] = result["items"]  # #651: retained alias of the same page
+    result["function"] = {
+        "name": func.name,
+        "address": hex(func.start),
+        "raw_name": getattr(func, "raw_name", func.name),
     }
     _annotate_containment(ctx, result, identifier, func)
     return result
@@ -3105,6 +3089,18 @@ def _address_is_mapped(bv, address: int) -> bool:
         return False
 
 
+def _operand_summary(operand: Any) -> str:
+    """Render each operand as IL text, including nested call arguments and outputs."""
+    if isinstance(operand, (list, tuple)):
+        return "[" + ", ".join(_operand_summary(item) for item in operand) + "]"
+    # BN's SSAVariable str is its Python repr. Use the same spelling as
+    # vars_read/vars_written, without fetching type and identifier again.
+    version = getattr(operand, "version", None)
+    if version is not None and (var := getattr(operand, "var", None)) is not None:
+        return f"{var.name}#{version}"
+    return str(operand)
+
+
 def _structured_il(ctx, selector, identifier, *, view: str = "mlil", ssa: bool = True):
     bv = ctx._resolve_view(selector)
     func = ctx._find_function(bv, identifier, contained=True)
@@ -3123,7 +3119,7 @@ def _structured_il(ctx, selector, identifier, *, view: str = "mlil", ssa: bool =
             "text": str(ins),
             "vars_read": [il_format._ssa_var_entry(v) for v in (getattr(ins, "vars_read", None) or [])],
             "vars_written": [il_format._ssa_var_entry(v) for v in (getattr(ins, "vars_written", None) or [])],
-            "operands_summary": [str(o) for o in (getattr(ins, "operands", None) or [])],
+            "operands_summary": [_operand_summary(o) for o in (getattr(ins, "operands", None) or [])],
             "is_call": "CALL" in opn,
         })
     result = {

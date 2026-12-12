@@ -974,13 +974,12 @@ def _render_proto_text(value: Any, *, mangled: bool = False) -> str:
     # BN split at a shared tail, is disclosed the same way.
     split_notes = _field_list(value, "split_body_notes") or []
     width_note += "".join(f"\n\nnote: {n}" for n in split_notes)
-    object_note = _text_value(value, "implicit_object_note")
-    if object_note:
-        width_note += f"\n\nnote: {object_note}"
-    # #1013: per-call-site first-argument fact and undefined-type advice.
-    for key in ("first_argument_entry_value_note", "undefined_type_note"):
+    # Keep caller facts in JSON, but don't print C++ diagnostics on an
+    # ordinary C signature. Older bridges didn't supply the observation flag.
+    show_object = _flag_field(value, "demangled_object_observed") is not False
+    for key in ("implicit_object_note", "first_argument_entry_value_note", "undefined_type_note"):
         extra = _text_value(value, key)
-        if extra:
+        if extra and (show_object or key == "undefined_type_note"):
             width_note += f"\n\nnote: {extra}"
     fn = value.get("function")
     name = _shown_name(fn, mangled=mangled) if isinstance(fn, dict) else None
@@ -997,6 +996,15 @@ def _render_proto_text(value: Any, *, mangled: bool = False) -> str:
     return note + prototype + width_note
 
 
+def _local_page_note(value: dict[str, Any], items: list[Any]) -> str | None:
+    if not items and _field_present(value, "total"):
+        total = _count_field(value, "total")
+        offset = _count_field(value, "offset")
+        if offset > 0 and 0 <= total <= offset and not _field_skewed("total"):
+            return f"none (offset {offset} is past the end; {total} total)"
+    return _paging_footer(value, items, _field_skewed("items") or _field_skewed("locals"))
+
+
 @_discloses
 def _render_local_list_text(value: Any) -> str:
     if not isinstance(value, dict):
@@ -1004,6 +1012,7 @@ def _render_local_list_text(value: Any) -> str:
     function = _field_dict(value, "function")
     # #651: `items` is the canonical container; `locals` is the retained alias.
     all_items = _field_list(value, "items", "locals")
+    footer = _local_page_note(value, all_items)
     # A malformed (non-dict) element cannot say whether it is a parameter, so it
     # is counted as neither -- disclosing it separately keeps both counts honest
     # instead of raising or folding it into a group it may not belong to (#619).
@@ -1017,7 +1026,8 @@ def _render_local_list_text(value: Any) -> str:
     # prints it (#771).
     header = (f"{_escape_control_chars(function.get('name', '<unknown>'))} @ "
               f"{function.get('address', '<unknown>')}")
-    header += f" ({len(params)} params, {len(locals_only)} locals)"
+    scope = " on this page" if footer else ""
+    header += f" ({len(params)} params, {len(locals_only)} locals{scope})"
     lines = [header]
 
     if params:
@@ -1032,7 +1042,9 @@ def _render_local_list_text(value: Any) -> str:
         lines.extend(["", f"malformed entries ({len(malformed)}):"])
         for item in malformed:
             lines.append(f"  {item!r}")
-    if not params and not locals_only and not malformed:
+    if footer:
+        lines.extend(["", footer])
+    elif not all_items:
         lines.extend(["", _empty_result("locals")])
     return _resolution_note(value) + "\n".join(lines)
 
@@ -1062,6 +1074,7 @@ def _render_local_frame_text(value: Any) -> str:
         return _render_fallback_text(value)
     function = _field_dict(value, "function")
     slots = _field_list(value, "items")
+    footer = _local_page_note(value, slots)
     rows = [slot for slot in slots if isinstance(slot, dict)]
     malformed = [slot for slot in slots if not isinstance(slot, dict)]
 
@@ -1100,7 +1113,9 @@ def _render_local_frame_text(value: Any) -> str:
         lines.extend(["", f"malformed entries ({len(malformed)}):"])
         for item in malformed:
             lines.append(f"  {item!r}")
-    if not rows and not malformed:
+    if footer:
+        lines.extend(["", footer])
+    elif not slots:
         lines.extend(["", _empty_result("stack slots")])
     return _resolution_note(value) + "\n".join(lines)
 

@@ -135,9 +135,8 @@ def test_every_advised_flag_is_accepted_by_the_command_it_names():
     is true by construction. The assertion that matters is that the advice RUNS:
     every flag a hint names must be accepted by the command it names it for.
 
-    Hand-maintained stem lists failed exactly this. Live:
-    `local list --limit` exits 2, and `disasm --linear N --lines a:b` is
-    refused by the mutex group (dogfood pass 3, 4 structural divergences).
+    Hand-maintained stem lists failed exactly this: `disasm --linear N --lines a:b`
+    is refused by the mutex group (dogfood pass 3, 4 structural divergences).
     """
     import re
 
@@ -226,7 +225,7 @@ def test_an_admin_path_envelope_carries_the_derived_hint(monkeypatch, capsys, tm
 def test_the_derived_hint_drops_the_flags_its_command_rejects():
     """The live counterexamples, pinned by command."""
     local = bn.cli._slice_hint_for_command(("local", "list"), True) or ""
-    assert "--limit" not in local
+    assert "--limit" in local and "--offset" in local
 
     # disasm's window flags are one mutex group: whichever the caller used is the
     # one that has to shrink, so every accepted spelling is named.
@@ -394,6 +393,62 @@ def test_abbreviated_routing_option_does_not_bend_the_exports_hint_1037(capsys):
     assert argv == ["--targ", "exports", "exports", "list", "--estimate-output"]
     ns = bn.cli.build_parser().parse_args(argv)
     assert ns.estimate_output is True and ns._command_path == ("exports", "list")
+
+
+@pytest.mark.parametrize(("flags", "op"), [([], "list_locals"), (["--frame"], "list_frame")])
+def test_local_pages_disclose_their_window_and_export_all(fake_transport, capsys, tmp_path, flags, op):
+    row = {"name": "score", "names": ["score"], "storage": -8}
+    calls = fake_transport({op: {"ok": True, "result": {
+        "items": [row], "total": 4, "offset": 1, "limit": 1, "returned": 1, "has_more": True,
+        "slot_count": 4, "variable_count": 5,
+    }}})
+    args = ["local", "list", "update", "-t", "active", *flags]
+    assert bn.cli.main([*args, "--offset", "1", "--limit", "1"]) == 0
+    assert calls[-1]["params"] == {"identifier": "update", "offset": 1, "limit": 1}
+    text = capsys.readouterr().out
+    assert "score" in text and "showing 1 of 4" in text and "--offset 2" in text
+    assert ("4 stack slots" if flags else "1 locals on this page") in text
+
+    assert bn.cli.main([*args, "--out", str(tmp_path / "all.json")]) == 0
+    assert calls[-1]["params"]["limit"] is None
+
+
+@pytest.mark.parametrize(("flags", "op"), [([], "list_locals"), (["--frame"], "list_frame")])
+@pytest.mark.parametrize("bounds", [["--offset", "0"], ["--offset=1"], ["--limit", "1"]])
+def test_local_pages_refuse_legacy_unpaged_results(fake_transport, capsys, tmp_path, flags, op, bounds):
+    rows = [{"name": "score", "names": ["score"], "storage": -8}]
+    legacy = {"kind": "frame", "slot_count": 1, "variable_count": 1} if flags else {
+        "kind": "locals", "locals": rows}
+    fake_transport({op: {"ok": True, "result": {"items": rows, **legacy}}})
+    args = ["local", "list", "update", "-t", "active", *flags, *bounds]
+    output = tmp_path / "page.json"
+    for options in ([], ["--estimate-output"], ["--format", "json", "--out", str(output)]):
+        assert bn.cli.main([*args, *options]) == 2
+        captured = capsys.readouterr()
+        assert "restart the bridge" in captured.err + captured.out
+        assert "score" not in captured.out and not output.exists()
+
+
+@pytest.mark.parametrize("wrong", [{"offset": 0}, {"limit": 2}, {"items": [{}, {}]}])
+def test_local_pages_refuse_a_different_window(fake_transport, capsys, wrong):
+    fake_transport({"list_locals": {"ok": True, "result": {
+        "items": [{}], "total": 4, "offset": 1, "limit": 1, "returned": 1, "has_more": True, **wrong,
+    }}})
+    assert bn.cli.main(["local", "list", "update", "-t", "active", "--offset", "1", "--limit", "1"]) == 2
+    assert "restart the bridge" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("flags", "op"), [([], "list_locals"), (["--frame"], "list_frame")])
+def test_local_offset_past_empty_function_is_a_valid_empty_page(fake_transport, capsys, flags, op):
+    fake_transport({op: {"ok": True, "result": {
+        "function": {"name": "leaf_stub", "address": "0x401000"},
+        "items": [], "total": 0, "offset": 1, "limit": 100, "returned": 0, "has_more": False,
+        "slot_count": 0, "variable_count": 0,
+    }}})
+    assert bn.cli.main(["local", "list", "leaf_stub", "-t", "active", *flags, "--offset", "1"]) == 0
+    text = capsys.readouterr().out
+    assert "none (offset 1 is past the end; 0 total)" in text
+    assert "page position not stated" not in text
 
 
 def test_local_list_text_is_slim(fake_transport, capsys):
