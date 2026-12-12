@@ -1481,10 +1481,13 @@ def _project_file_line(row: dict[str, Any]) -> str:
             f"{_escape_control_chars(row.get('path', '<unknown>'))}")
     open_target = row.get("open_target_id")
     if open_target:
-        # The selector `-t` accepts is the path-in-project without its leading
-        # slash.
-        selector = str(row.get("path", "")).lstrip("/") or str(open_target)
-        line += f"  [open as -t {_escape_control_chars(selector)}]"
+        from .target_hint import is_bare_view_id
+
+        selector = str(row.get("path", "")).lstrip("/")
+        # A path component can be a reserved selector when it stands alone.
+        if selector.strip() in ("", "active") or is_bare_view_id(selector):
+            selector = str(open_target)
+        line += f"  [open as {_escape_control_chars(target_option(selector))}]"
     sibling = row.get("sibling_database_id")
     if sibling and not _flag_field(row, "is_database"):
         line += f"  sibling db: {_escape_control_chars(str(sibling)[:8])}"

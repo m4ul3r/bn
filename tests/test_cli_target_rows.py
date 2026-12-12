@@ -83,6 +83,19 @@ def test_a_pasted_raw_listing_row_runs_nothing_1033_2(tmp_path, target):
     assert row.endswith("(active)") is bool(target.get("active"))
 
 
+def test_legacy_error_listing_replays_with_a_qualified_selector(monkeypatch, capsys, tmp_path):
+    def refuse(*args, **kwargs):
+        raise BridgeError(
+            "Unknown target selector: missing\nOpen targets:\n"
+            "    -t 2  view_id=1  target_id=500:1:11  /samples/2"
+        )
+
+    monkeypatch.setattr(bn.cli, "send_request", refuse)
+    assert bn.cli.main(["-t", "missing", "save"]) == 2
+    command, = _commands(capsys.readouterr().err)
+    assert _parse(_paste(command, tmp_path)).target == "500:1:11"
+
+
 # --- item 1: fan-out and structured batch errors are complete commands --------
 
 

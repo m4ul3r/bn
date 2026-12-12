@@ -62,8 +62,8 @@ from .proc_identity import identity_payload
 from .seam import BridgeContext, _image_base
 from .socket_evidence import bound_socket_listing_available, path_has_bound_socket
 from .target_hint import (
-    LISTED_SELECTOR_LEAD, format_multi_target_hint, instance_option, open_target_lines,
-    target_option, target_row,
+    LISTED_SELECTOR_LEAD, VIEW_ID_NOTE, format_multi_target_hint, instance_option,
+    is_bare_view_id, open_target_lines, target_option, target_row,
 )
 from .version import VERSION, build_id_for_file, build_id_for_package
 
@@ -213,6 +213,8 @@ def _check_peer_credentials(connection) -> str | None:
 
 def _format_unknown_target_error(selector: Any, targets: list[dict[str, Any]]) -> str:
     lines = [f"Unknown target selector: {selector}"]
+    if is_bare_view_id(selector):
+        lines.append(VIEW_ID_NOTE)
     if not targets:
         lines.append("No BinaryView targets are open.")
         return "\n".join(lines)
@@ -1212,7 +1214,7 @@ class TargetManager:
                 candidates = [os.sep.join(parts[-depth:]) for depth in range(1, len(parts) + 1)]
             for candidate in candidates:
                 normalized = candidate.strip()
-                if normalized in ("", "active"):
+                if normalized in ("", "active") or is_bare_view_id(normalized):
                     continue
                 if normalized in identities:
                     matches = {identities[normalized]}
@@ -1231,8 +1233,8 @@ class TargetManager:
             selectors[vid] = chosen
         return selectors
 
-    # How a human selector names a record. Every alias counts equally -- view
-    # id, basename, path tail and the `.bndb`-stripped forms -- so a selector
+    # How a human selector names a record. Every alias counts equally --
+    # basename, path tail and the `.bndb`-stripped forms -- so a selector
     # matching two views is refused as ambiguous, whichever view opened first.
     # A ranking between aliases was tried and rejected: opening a view could
     # then silently MOVE a selector that used to be refused onto the new view
@@ -1247,7 +1249,7 @@ class TargetManager:
     # as do two exact matches, so loading a file never retargets a selector
     # that was resolving to a different open view.
     _EXACT = "exact"          # project file id / exact path in project; own filename
-    _STRONG = "strong"        # view id, basename, path tail, a project view's blob path
+    _STRONG = "strong"        # basename, path tail, a project view's blob path
     _STRIPPED = "stripped"    # only through a `.bndb`-stripped alias
     _RANK = {_STRIPPED: 0, _STRONG: 1, _EXACT: 2}
 
@@ -1261,7 +1263,6 @@ class TargetManager:
     def _aliases(self, record: TargetRecord) -> list[tuple[str, str]]:
         """Every exact-string alias of *record* with its kind."""
         aliases = [
-            (record.view_id, self._STRONG),
             # A standalone view's full filename names exactly that view. A
             # project view's filename is an opaque blob path, an ordinary alias.
             (record.filename, self._STRONG if record.project_file_id else self._EXACT),
@@ -1314,7 +1315,7 @@ class TargetManager:
             # review rounds 2 and 3).
             return self._STRONG if str(selector) == record.target_id() else None
         candidate = str(selector).strip()
-        if candidate in ("", "active"):
+        if candidate in ("", "active") or is_bare_view_id(candidate):
             return None
         if candidate == record.target_id():
             return self._STRONG
@@ -3707,8 +3708,8 @@ class BinaryNinjaBridge:
         # own it goes through the sole-target gate (never the focused tab).
         bare_target = target is None
         # Raw clients can send any JSON type. A non-string target must not
-        # reach resolve() (resolve(1) matches view_id "1" -- a destructive
-        # close via coercion); a non-string path must not reach Path().
+        # reach resolve() (coercion could select a same-named file);
+        # a non-string path must not reach Path().
         if target is not None and not isinstance(target, str):
             raise RuntimeError(
                 "close_binary: target must be a string selector from "
@@ -3965,9 +3966,8 @@ class BinaryNinjaBridge:
 
     def _save_database(self, target: str | None, path: str | None = None):
         # Same raw-client guards as close (#690 r4): save is the sibling WRITE
-        # op, so a coerced non-string target (resolve(1) matches view_id "1")
-        # or an explicit-but-empty operand must error, not write the wrong (or
-        # a whitespace-named) .bndb to disk.
+        # op, so a coerced non-string target or an explicit-but-empty operand
+        # must error, not write the wrong (or a whitespace-named) .bndb to disk.
         if target is not None:
             if not isinstance(target, str):
                 raise RuntimeError(

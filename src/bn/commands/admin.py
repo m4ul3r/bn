@@ -2592,11 +2592,11 @@ def _target_list(args: argparse.Namespace) -> int:
 
 def _target_matches(item: dict[str, Any], selector: str) -> bool:
     """True when *selector* names this target via any of its identifiers."""
+    if cli.is_bare_view_id(selector):
+        return False
     if selector == item.get("selector"):
         return True
     if selector == str(item.get("target_id", "")):
-        return True
-    if selector == str(item.get("view_id", "")):
         return True
     filename = item.get("filename")
     if isinstance(filename, str):
@@ -2614,6 +2614,10 @@ def _target_use(args: argparse.Namespace) -> int:
     # doesn't silently poison the sticky project pin and brick every subsequent
     # selectorless target-required command (the consuming paths already reject an
     # unknown selector with exit 2) (#55).
+    if cli.is_bare_view_id(args.selector):
+        raise BridgeError(
+            f"Unknown target selector: {args.selector}. {cli.VIEW_ID_NOTE} The pin was left unchanged."
+        )
     response = cli.send_request(
         "list_targets", params={}, instance_id=getattr(args, "instance", None)
     )

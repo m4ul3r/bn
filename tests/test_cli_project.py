@@ -630,6 +630,18 @@ def test_project_files_text_rows(fake_transport, monkeypatch, capsys):
     assert out.rstrip().endswith("2 files, 1 folder")
 
 
+@pytest.mark.parametrize("path,selector", [
+    ("/2", "123:4:1"), ("/active", "123:4:1"), ("/fw/2", "fw/2"), ("/002", "002"),
+])
+def test_project_files_open_selector_avoids_reserved_names(
+        fake_transport, monkeypatch, capsys, path, selector):
+    _one_instance(monkeypatch)
+    page = _page([{"id": FILE_ID_A, "path": path, "open_target_id": "123:4:1"}], folders=[])
+    fake_transport({"project_files": {"ok": True, "result": page}})
+    assert bn.cli.main(["project", "files"]) == 0
+    assert f"{path}  [open as -t {selector}]" in capsys.readouterr().out
+
+
 def test_project_files_json_is_raw(fake_transport, monkeypatch, capsys):
     _one_instance(monkeypatch)
     fake_transport({"project_files": {"ok": True, "result": _files_result()}})

@@ -14,7 +14,7 @@ bn session start ./prog --instance-id work   # loads and analyses; a large binar
 bn -i work target info                       # the `target info` command: architecture, image base, analysis state
 ```
 
-Pass `-i <id>` on every later command. One open binary needs no `-t`; with several, pass the `-t <selector>` that `session start` printed. For a long load: `session start --detach`, then `bn -i work session status <job> --wait`.
+Keep passing `-i <id>`. With several targets, use `-t <selector>` from `session start` or `bn target list` after restart. The process-local `view_id` is not a selector. Long load: `session start --detach`, then `bn -i work session status <job> --wait`.
 
 `bn target info` samples inherited annotations; `analyst-symbols` doesn't prove authorship.
 

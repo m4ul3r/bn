@@ -130,6 +130,14 @@ def test_target_list_text_format_renders_summary(fake_transport, capsys):
     assert '"selector"' not in output
 
 
+def test_legacy_numeric_filename_advertises_a_usable_target_in_text(fake_transport, capsys):
+    fake_transport({"list_targets": {"ok": True, "result": [
+        {"selector": "2", "target_id": "500:1:11", "view_id": "1", "filename": "/samples/2"},
+    ]}})
+    assert bn.cli.main(["target", "list"]) == 0
+    assert "[1] 500:1:11" in capsys.readouterr().out
+
+
 def test_refresh_defers_implicit_target_resolution_until_bridge_reservation(monkeypatch, capsys):
     import bn.transport
 
@@ -406,6 +414,70 @@ def test_target_summary_text_shows_analysis_progress_when_active():
         "analysis_progress": {"state": "InitialState", "count": 0, "total": 0},
     })
     assert "analysis progress:" not in initial
+
+
+@pytest.mark.parametrize("survey,source,pin", [
+    ("--all-targets", "env", "2"),
+    ("--all-targets", "pin", "alpha"),
+    ("--all-instances", "pin", "2"),
+    ("--all-instances", "env", "alpha"),
+    ("--all-instances", "env", "missing"),
+])
+def test_target_info_survey_reads_each_listed_view(
+        tmp_session, monkeypatch, capsys, survey, source, pin):
+    """Check what the bridge actually read, not just the CLI's row labels."""
+    from _bridge_fakes import _FakeFileBV, _load_bridge, _register_views
+
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    _register_views(bridge, *(_FakeFileBV(f"/samples/{name}", session_id=str(i))
+                              for i, name in enumerate(("alpha", "beta", "gamma"), 1)))
+    instances = [_fake_bridge_instance("lab"), _fake_bridge_instance("other", pid=222)]
+    monkeypatch.setattr(bn.cli, "list_instances", lambda: instances)
+    if source == "env":
+        monkeypatch.setenv("BN_TARGET", pin)
+    else:
+        bn.session_state.update(target=pin)
+
+    def send(op, *, params, target=None, instance_id=None, **kwargs):
+        reply = instance.dispatch({"op": op, "params": params, "target": target})
+        if not reply["ok"]:
+            raise bn.cli.BridgeError(reply["error"])
+        if op == "list_targets":
+            # Even duplicate or missing display selectors cannot override IDs.
+            first, second, third = reply["result"]
+            second["selector"] = first["selector"]
+            third.pop("selector")
+            if instance_id == "lab":
+                reply["result"] = [first, second]
+            elif instance_id == "other":
+                reply["result"] = [third]
+        return reply
+
+    monkeypatch.setattr(bn.cli, "send_request", send)
+    argv = ["target", "info", "--verbose", "--format", "json"]
+    assert bn.cli.main([*argv, survey]) == 0
+    rows = json.loads(capsys.readouterr().out)["instances"]
+    assert sorted(row["result"]["basename"] for row in rows) == ["alpha", "beta", "gamma"]
+    assert all(row["target"] == row["result"]["target_id"] for row in rows)
+    if survey == "--all-instances":
+        assert [row["instance"] for row in rows] == ["lab", "lab", "other"]
+
+    # Outside a survey, a chosen selector must still reach the same binder.
+    assert bn.cli.main(["-t", "beta", *argv]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["basename"] == "beta" and "segments" in info
+
+
+def test_target_info_survey_never_replays_a_bare_view_number(fake_transport, capsys):
+    calls = fake_transport({"list_targets": {"ok": True, "result": [{"selector": "2"}]}})
+    argv = ["target", "info", "--all-targets"]
+    assert bn.cli.main([*argv, "-t", "2"]) == 2
+    assert "view_id is process-local" in capsys.readouterr().err
+    assert calls == []
+    assert bn.cli.main(argv) == 2
+    assert "view_id is process-local" in capsys.readouterr().out
+    assert [call["op"] for call in calls] == ["list_targets"]
 
 
 def test_target_info_command_text_carries_the_annotation_block(fake_transport, capsys):
@@ -1091,6 +1163,59 @@ def test_target_use_does_not_overwrite_existing_pin_on_reject(tmp_session, monke
 
     assert rc == 2
     assert bn.session_state.read()["target"] == "pam_qnx.so.2"   # unchanged
+
+
+@pytest.mark.parametrize("argv,original", [
+    (["-t", "2", "target", "info"], "main"),
+    (["target", "close", "2"], "main"),
+    (["target", "use", "2"], "main"),
+    (["save"], "2"),
+])
+def test_view_numbers_never_route_to_a_legacy_bridge_or_replace_a_pin(
+        tmp_session, fake_transport, capsys, argv, original):
+    calls = fake_transport({})
+    bn.session_state.update(target=original)
+    assert bn.cli.main(argv) == 2
+    error = capsys.readouterr().err
+    assert "view_id is process-local" in error
+    assert "bn target list" in error
+    if original == "2":
+        assert "bn target clear" in error
+    assert calls == []
+    assert bn.session_state.read()["target"] == original
+
+
+def test_numeric_environment_does_not_steer_a_write_or_block_loading(
+        monkeypatch, fake_transport, capsys, tmp_path):
+    raw = tmp_path / "helper"
+    raw.write_bytes(b"sample")
+    calls = fake_transport({
+        "load_binary": {"ok": True, "result": {"loaded": True, "path": str(raw), "targets": []}}
+    })
+    monkeypatch.setenv("BN_TARGET", " 2 ")
+    assert bn.cli.main(["refresh"]) == 2
+    assert "unset BN_TARGET" in capsys.readouterr().err
+    assert calls == []
+    assert bn.cli.main(["-i", "lab", "load", str(raw)]) == 0
+    assert calls[-1]["target"] is None
+
+
+@pytest.mark.parametrize("listed", ["samples/2", "2"])
+def test_legacy_numeric_pin_does_not_mark_an_unrelated_target(tmp_session, fake_transport, capsys, listed):
+    bn.session_state.update(target="2")
+    fake_transport({"list_targets": {"ok": True, "result": [
+        {"target_id": "99:1:11", "selector": listed, "filename": "/samples/2", "view_id": "1"},
+        {"target_id": "99:2:22", "selector": "helper", "filename": "/samples/helper", "view_id": "2"},
+    ]}})
+    assert bn.cli.main(["target", "list", "--format", "json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["items"]
+    assert not any(row.get("sticky") for row in rows)
+    # Even if a legacy bridge advertised the reserved number, the qualified
+    # target ID remains usable to replace that stale pin.
+    replacement = "99:1:11" if listed == "2" else listed
+    assert rows[0]["selector"] == replacement
+    assert bn.cli.main(["target", "use", replacement]) == 0
+    assert bn.session_state.read()["target"] == replacement
 
 
 def test_target_clear_removes_state(tmp_session, capsys):
