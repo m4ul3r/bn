@@ -4638,7 +4638,7 @@ def _guard_note(monkeypatch, mnemonics, span=None):
     listing = list(mnemonics)
     monkeypatch.setattr(
         il_format, "_disasm_instruction",
-        lambda bv, addr, arch=None: (
+        lambda bv, addr, arch=None, strict=False: (
             (listing[addr // 4], 4) if addr // 4 < len(listing) else ("", 4)
         ),
     )
@@ -4699,8 +4699,7 @@ def test_the_select_warning_prints_a_disasm_command_that_runs_1058(monkeypatch):
     listing = ["add x0, x1, x2", "csel x0, x1, x2, lt", "ret", "ccmp x0, x1, #0, ge"]
     monkeypatch.setattr(
         il_format, "_disasm_instruction",
-        lambda bv, addr, arch=None: ((listing[addr // 4], 4) if addr // 4 < len(listing)
-                                     else ("", 4)))
+        lambda bv, addr, arch=None, strict=False: (listing[addr // 4], 4))
     note = read_decompile._flattened_guard_warning(object(), _GuardFunc(16))
     assert "at 0x4, 0xc" in note["summary"]
     assert "`bn disasm 0x0`" in note["summary"] and "`bn disasm 0x0`" in note["detail"]
@@ -4723,12 +4722,61 @@ def test_select_warning_opens_a_window_at_the_first_distant_site_1096(monkeypatc
                          _GuardBlock(0x480000, 0x480004)]
     listing = {0x401000: "b 0x480000", 0x480000: "csel x0, x1, x2, lt",
                0x490000: "ccmp x0, x1, #0, ge"}
-    monkeypatch.setattr(il_format, "_disasm_instruction", lambda bv, addr, arch: (listing[addr], 4))
+    monkeypatch.setattr(il_format, "_disasm_instruction",
+                        lambda bv, addr, arch, strict=False: (listing[addr], 4))
     note = read_decompile._flattened_guard_warning(object(), func)
     assert note["addresses"] == ["0x480000", "0x490000"]
     for text in (note["summary"], note["detail"]):
         assert "`bn disasm 0x480000 --linear 16`" in text
         assert "`bn disasm 0x401000`" in text
+
+
+def test_select_warning_rejects_thumb_fallback_in_arm_function_1214(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    arm = _ArmModeArch("armv7")
+    guard = _FakeFunction(0x1000, "guard", arch=arm)
+    guard.basic_blocks = [_FakeBasicBlock(0x1000, 0x1004)]
+    bv = _FakeBV(functions=[guard], arch=_FakeArch(name="thumb2"),
+                 memory={0x1000: bytes.fromhex("08bfffff")}, disassembly={0x1000: "it eq"})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    monkeypatch.setattr(bridge.read_decompile.bn, "Architecture", {arm.name: arm}, raising=False)
+    _install_fake_pseudo_c(monkeypatch, bridge, guard, [[(0x1000, "return 0;")]])
+
+    window = instance._disasm(None, "0x1000", linear=16, mode="arm")
+    assert window["instructions"][0]["text"] == ".byte 0x08"
+    result = instance._decompile(None, "guard")
+    assert not any(row["code"] == "select" for row in result["warning_rows"])
+
+
+def test_select_window_skips_unaligned_thumb_match_after_decode_failure_1214(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    thumb = _ArmModeArch("thumb2")
+    thumb.get_instruction_text = lambda data, address: (
+        (["it eq"], 2) if data.startswith(b"\x08\xbf") else ([], 0))
+    guard = _FakeFunction(0x1000, "guard", arch=thumb)
+    guard.basic_blocks = [_FakeBasicBlock(0x1000, 0x1008)]
+    # The pair at 0x1001 would replay at 0x1000; only 0x1004 is a Thumb site.
+    bv = _FakeBV(functions=[guard], arch=_FakeArch(name="armv7"),
+                 memory={0x1000: bytes.fromhex("ff08bfff08bf0020")})
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    monkeypatch.setattr(bridge.read_decompile.bn, "Architecture", {thumb.name: thumb}, raising=False)
+
+    note = bridge.read_decompile._flattened_guard_warning(bv, guard)
+    assert note["addresses"] == ["0x1004"]
+    assert "`bn disasm 0x1004 --linear 16 --mode thumb`" in note["summary"]
+    window = instance._disasm(None, "0x1004", linear=16, mode="thumb")
+    assert window["instructions"][0]["text"] == "it eq"
+
+
+def test_select_warning_keeps_view_fallback_without_forced_mode_1214():
+    guard = _FakeFunction(0x1000, "guard", arch=_FakeArch(name="x86"))
+    guard.basic_blocks = [_FakeBasicBlock(0x1000, 0x1003)]
+    bv = _FakeBV(functions=[guard], arch=guard.arch, disassembly={0x1000: "cmove eax, ecx"})
+    note = read_decompile._flattened_guard_warning(bv, guard)
+    assert note["addresses"] == ["0x1000"]
+    assert "`bn disasm 0x1000 --linear 16`" in note["summary"]
 
 
 @pytest.mark.parametrize("suffix", ["", "eb"])
@@ -4892,7 +4940,7 @@ def test_an_unreadable_listing_does_not_sink_the_decompile(monkeypatch):
     """
     from bn_agent_bridge import il_format, read_decompile
 
-    def _boom(bv, addr, arch=None):
+    def _boom(bv, addr, arch=None, strict=False):
         raise RuntimeError("no listing here")
 
     monkeypatch.setattr(il_format, "_disasm_instruction", _boom)

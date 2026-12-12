@@ -437,15 +437,23 @@ def _flattened_guard_warning(bv, func) -> dict[str, Any] | None:
     """
     try:
         arch = getattr(func, "arch", None)
+        # Match the window we print: a forced ARM/Thumb decoder cannot
+        # borrow a mnemonic or instruction width from the view's default.
+        mode = _linear_mode_for_arch(bv, arch)
+        strict = mode is not None
         seen: list[str] = []
         sites: list[int] = []
         for block in list(func.basic_blocks):
             addr = int(block.start)
             end = int(block.end)
             while addr < end:
-                text, length = il_format._disasm_instruction(bv, addr, arch=arch)
+                text, length = il_format._disasm_instruction(bv, addr, arch=arch, strict=strict)
                 if not length or length <= 0:
                     break
+                if not text and strict:
+                    # A one-byte recovery step can invent an odd site that
+                    # replay would treat as a tagged pointer and round down.
+                    length = max(length, 4 if mode == "arm" else 2)
                 if text:
                     mnemonic = str(text).split(None, 1)[0].strip().lower()
                     if mnemonic in _FLATTENED_GUARD_MNEMONICS:
@@ -467,7 +475,6 @@ def _flattened_guard_warning(bv, func) -> dict[str, Any] | None:
     window = f"bn disasm {hex(sites[0])} --linear 16"
     # An overlapping function may otherwise supply the opposite ARM/Thumb
     # mode, decoding a different instruction at exactly the same address.
-    mode = _linear_mode_for_arch(bv, arch)
     if mode is not None:
         window += f" --mode {mode}"
     entry = hex(int(func.start))
