@@ -221,6 +221,7 @@ class LibraryCandidate:
     sha256: str
     size: int
     mtime: float
+    digest_stat: os.stat_result
     paths: list[str] = field(default_factory=list)
 
 
@@ -723,6 +724,7 @@ def scan_libraries(root: str, paths: list[LookupPath]) -> tuple[list[LibraryCand
                 sha256=digest,
                 size=st.st_size,
                 mtime=st.st_mtime,
+                digest_stat=st,
                 paths=[spelling],
             )
             by_real[real] = (cand, {spelling})

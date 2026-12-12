@@ -168,11 +168,17 @@ def validate_rootfs_metadata(raw: Any) -> dict[str, Any]:
         _require_str({"source": row.get("source")}, "source", f"{path}.source")
     if "libs" not in raw:
         raise RuntimeError(f"rootfs metadata key 'libs' is missing; {_ROOTFS_REINIT}")
-    libs = raw["libs"]
-    if not isinstance(libs, dict):
-        _refuse_shape("libs", "an object", libs)
-    for file_id, entry in libs.items():
-        path = f"libs[{_clip(repr(file_id))}]"
+    _validate_library_entries("libs", raw["libs"])
+    if "blocked_libs" in raw:
+        _validate_library_entries("blocked_libs", raw["blocked_libs"])
+    return raw
+
+
+def _validate_library_entries(key: str, entries: Any) -> None:
+    if not isinstance(entries, dict):
+        _refuse_shape(key, "an object", entries)
+    for file_id, entry in entries.items():
+        path = f"{key}[{_clip(repr(file_id))}]"
         if not isinstance(entry, dict):
             _refuse_shape(path, "an object", entry)
         _require_str(entry, "rel_realpath", f"{path}.rel_realpath")
@@ -182,7 +188,6 @@ def validate_rootfs_metadata(raw: Any) -> dict[str, Any]:
         _require_str_list(entry, "paths", f"{path}.paths")
         _require_int_or_null(entry, "e_machine", f"{path}.e_machine")
         _require_int_or_null(entry, "elf_class", f"{path}.elf_class")
-    return raw
 
 
 def _after_fork_child() -> None:
