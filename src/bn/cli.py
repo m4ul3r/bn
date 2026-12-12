@@ -147,12 +147,28 @@ class _RecordExplicitOption(argparse.Action):
         setattr(namespace, f"_{self.dest}_explicit", True)
 
 
+def _output_placement(option: str | None) -> str:
+    return f"place {option} after the command and any subcommands"
+
+
 class _MisplacedOutputOption(argparse.Action):
     """Reject a leaf-only option before argparse treats its value as a command."""
 
     def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
                  values: Any, option_string: str | None = None) -> None:
-        parser.error(f"place {option_string} after the command and any subcommands")
+        parser.error(_output_placement(option_string))
+
+
+class _DualRoleSubparsers(argparse._SubParsersAction):
+    """Check the standalone command's options before child defaults replace them."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: Any, option_string: str | None = None) -> None:
+        if namespace.out is not None:
+            parser.error(_output_placement("--out"))
+        if getattr(namespace, "_format_explicit", False):
+            parser.error(_output_placement("--format"))
+        super().__call__(parser, namespace, values, option_string)
 
 
 def _resolve_output_format(args: argparse.Namespace) -> str:
@@ -787,7 +803,10 @@ def _build_from_commands(root: BnArgumentParser) -> None:
                 parser.add_argument("--format", "--out", action=_MisplacedOutputOption,
                                     dest=argparse.SUPPRESS, metavar="VALUE",
                                     default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-            subparser_actions[parent] = parser.add_subparsers(dest=dest)
+                subparser_actions[parent] = parser.add_subparsers(dest=dest)
+            else:
+                subparser_actions[parent] = parser.add_subparsers(
+                    dest=dest, action=_DualRoleSubparsers)
         return subparser_actions[parent]
 
     def _ensure_intermediate(path: tuple[str, ...]) -> argparse.ArgumentParser:
