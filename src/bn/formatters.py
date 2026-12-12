@@ -2876,6 +2876,22 @@ def _render_instance_gc_text(value: Any) -> str:
     """Render the `instance gc` cache-cleanup summary."""
     if not isinstance(value, dict):
         return _render_fallback_text(value)
+    live = value.get("live_instances", 0)
+    prefix = f"gc ({value['instance_id']})" if value.get("instance_id") else "gc"
+    if _flag_field(value, "dry_run") is True:
+        count = _stated_count(value, "candidate_count")
+        uncertain = _field_list(value, "uncertain_registries")
+        action = "would remove at least" if uncertain else "would remove"
+        lines = [f"{prefix}: dry run, {action} {count} file{'' if count == '1' else 's'} "
+                 f"({live} live instance{'' if live == 1 else 's'} kept)"]
+        lines.extend(f"  {_escape_control_chars(path)}" for path in _field_list(value, "candidates"))
+        if uncertain:
+            lines.append("  incomplete preview: socket binding unknown or endpoint cannot be "
+                         "checked passively; cleanup may also affect these registries and their files:")
+            lines.extend(f"    {_escape_control_chars(path)}" for path in uncertain)
+        return "\n".join(lines)
+    if _field_skewed("dry_run"):
+        return f"{prefix}: ? dry run unknown"
     # Counts are summed, so a non-numeric one raised a TypeError and cost the
     # whole text view -- the same crash #619 replaced everywhere else, still live
     # here because these fields are scalars rather than containers.
@@ -2890,8 +2906,6 @@ def _render_instance_gc_text(value: Any) -> str:
     socks = _stated_count(value, "sockets_removed")
     last = _stated_count(value, "last_used_removed")
     regs = _stated_count(value, "registries_purged")
-    live = value.get("live_instances", 0)
-    prefix = f"gc ({value['instance_id']})" if value.get("instance_id") else "gc"
     # The same rule twice on purpose: `_stated_count` for what is PRINTED, the
     # int for the "anything at all?" test. A refused counter must not be summed
     # into a confident "nothing to reap" either -- that is the same claim as a

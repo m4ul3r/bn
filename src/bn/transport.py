@@ -30,13 +30,13 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
 from . import target_hint
 from .paths import (
     bridge_registry_path, bridge_socket_path, cache_home, default_cache_home,
-    ensure_private_dir, instances_dir, project_root,
+    ensure_private_dir, instances_dir, project_root, _socket_path_too_long,
     validate_instance_id as _paths_validate_instance_id,
 )
 from .proc_identity import PinUnavailable, identity_verdict, pin_process
@@ -517,8 +517,8 @@ def _unparseable_response_error(
     return BridgeError(" ".join(parts))
 
 
-def _unlink_if_unchanged(path: Path, expected: bytes | None) -> bool:
-    """Unlink *path* only while it still holds the document *expected*.
+def _unlink_if_unchanged(path: Path, expected: bytes | None, *, dry_run: bool = False) -> bool:
+    """Unlink (or preview) *path* only while it still holds the document *expected*.
 
     Every destructive decision in ``_load_instance`` is taken on evidence read
     BEFORE the unlink: the registry's bytes, a pid's liveness, an errno from a
@@ -545,7 +545,8 @@ def _unlink_if_unchanged(path: Path, expected: bytes | None) -> bool:
         with path.open("rb") as stream:
             if stream.read() != expected:
                 return False
-        path.unlink()
+        if not dry_run:
+            path.unlink()
     except (OSError, ValueError):
         # Not every path here comes from the directory scan -- the legacy fixed
         # registry is constructed by ``bridge_registry_path()`` and reaches this
@@ -787,7 +788,8 @@ def _load_instance(
     *,
     socket_timeout: float = 0.2,
     include_unreachable: bool = False,
-    sweep_socket: bool = True,
+    on_stale: Callable[[Path, bytes, Path | None], None] | None = None,
+    preview_uncertain: list[str] | None = None,
 ) -> BridgeInstance | None:
     try:
         # The exact bytes THIS decision is taken on: every destructive arm
@@ -827,6 +829,15 @@ def _load_instance(
     # deletions taken on that absence (#618).
     record_is_litter = not owner_alive or verdict == "mismatch"
 
+    def purge(socket: Path | None = None) -> None:
+        # GC owns both reporting and removal, including during discovery.
+        if on_stale is not None:
+            on_stale(path, record_document, socket)
+        else:
+            _purge_stale_registry(
+                path, socket, expected_record=record_document, socket_timeout=socket_timeout,
+            )
+
     if path.parent == instances_dir() and instance_id != own_id:
         # The registry filename is the caller's explicit selector. Never trust a
         # payload that claims a different identity, and never unlink the socket
@@ -837,7 +848,7 @@ def _load_instance(
         # foreign -- and this arm then deleted it. Refuse always; delete only on
         # the evidence above.
         if record_is_litter:
-            _purge_stale_registry(path, expected_record=record_document)
+            purge()
         return None
 
     unreachable = False
@@ -860,7 +871,7 @@ def _load_instance(
         # proves nothing gets neither the handle nor the purge: refused, and
         # left alone.
         if record_is_litter:
-            _purge_stale_registry(path, expected_record=record_document)
+            purge()
             return None
         if not include_unreachable or verdict != "proven":
             return None
@@ -895,11 +906,32 @@ def _load_instance(
             # than inferring it from a probe that could not be taken. Anything
             # bound to it now arrived after the check, and unlinking it would
             # destroy an endpoint never judged here.
-            _purge_stale_registry(path, expected_record=record_document)
+            purge()
             return None
         if not include_unreachable or verdict != "proven":
             return None
         unreachable = True
+    elif on_stale is not None and preview_uncertain is not None:
+        # A preview may not connect even to check a stale PID: a different
+        # listener could be serving at this name. With no kernel evidence,
+        # keep the registry and its siblings and disclose the incomplete plan.
+        if record_is_litter:
+            # An unbound *name* cannot predict a refused connect if the
+            # name is too long to dial or aliases a different endpoint.
+            bound = (None if _socket_path_too_long(socket_path) or socket_path.is_symlink()
+                     else path_has_bound_socket(socket_path))
+            if bound is None:
+                preview_uncertain.append(str(path))
+                return None
+            if not bound:
+                purge(socket_path)
+                return None
+    elif on_stale is not None and (not record_is_litter or path_has_bound_socket(socket_path) is True):
+        # GC need not connect to a live owner. Even a stale PID may point
+        # at a bound endpoint: leave it alone rather than fill its accept
+        # queue with probes. A refused connection alone can't justify
+        # removing that socket anyway.
+        pass
     elif not _socket_is_live(socket_path, timeout=socket_timeout):
         # A stopped or overloaded live bridge may not accept before the probe
         # timeout (its accept backlog can be full). Never convert temporary
@@ -916,27 +948,11 @@ def _load_instance(
         # of `record_is_litter` are inferences that can be wrong at once (a busy
         # socket plus a pid this process cannot address), and that combination
         # unlinked a live, listening socket (#618).
+        # The record and the socket need different proof: nobody accepting
+        # here, and nothing bound when the socket is actually swept (#618).
         if record_is_litter:
-            # Two probes, two different questions. This one decides whether
-            # anything here is litter at all, and it asks for the fact that fits
-            # each object: nobody is ACCEPTING at this name, which -- with the
-            # owner gone -- means the RECORD can never serve again whatever is at
-            # that path, while the SOCKET additionally needs nothing to be bound
-            # to it (decided inside the sweep). An inconclusive answer, the
-            # serving bridge whose accept backlog is full, still leaves both
-            # alone. Gating the record on the socket's stricter fact retained a
-            # crashed bridge's record forever wherever the kernel cannot be
-            # asked. The sweep re-probes immediately before it unlinks, because
-            # this answer is already stale by then -- a re-spawn can bind over
-            # the name inside the window, and an answer about the file it
-            # replaced is not evidence about the one now bound (#618).
             if _socket_probe(socket_path, timeout=socket_timeout).nothing_accepting:
-                _purge_stale_registry(
-                    path,
-                    socket_path if sweep_socket else None,
-                    expected_record=record_document,
-                    socket_timeout=socket_timeout,
-                )
+                purge(socket_path)
             return None
 
     return BridgeInstance(
@@ -1051,7 +1067,7 @@ def _path_is_absent(path: Path) -> bool:
     return False
 
 
-def gc_instances(instance_id: str | None = None) -> dict[str, Any]:
+def gc_instances(instance_id: str | None = None, *, dry_run: bool = False) -> dict[str, Any]:
     """Reap dead instances' leftovers from ``instances_dir()``.
 
     ``list_instances()`` purges a dead registry + its orphaned socket lazily,
@@ -1078,11 +1094,9 @@ def gc_instances(instance_id: str | None = None) -> dict[str, Any]:
     ``test_gc_retains_the_record_discovery_cannot_judge``. Retention is
     recoverable, a destroyed handle is not (#618).
 
-    Returns a summary: ``live_instances``, ``registries_purged`` (dead
-    registries the liveness sweep removed), ``logs_removed``,
-    ``sockets_removed``, ``last_used_removed``, and ``removed`` (the list of
-    removed paths, the purged registries included -- reporting those as a
-    count alone hid a destructive action behind a number).
+    ``removed`` and the per-kind removal counts report only successful
+    unlinks. A dry run lists ``candidates`` instead, treating their registries
+    as absent for the sibling sweep without actually purging them.
     """
     if instance_id is not None:
         validate_instance_id(instance_id)
@@ -1090,6 +1104,7 @@ def gc_instances(instance_id: str | None = None) -> dict[str, Any]:
             raise BridgeError("instance gc only cleans named headless instances, not the GUI bridge")
     inst_dir = instances_dir()
     summary: dict[str, Any] = {
+        "dry_run": dry_run,
         "live_instances": 0,
         "registries_purged": 0,
         "logs_removed": 0,
@@ -1099,6 +1114,57 @@ def gc_instances(instance_id: str | None = None) -> dict[str, Any]:
     }
     if instance_id is not None:
         summary["instance_id"] = instance_id
+
+    candidates: list[Path] = []
+
+    def account(path: Path, counter: str) -> None:
+        if dry_run:
+            candidates.append(path)
+        else:
+            summary["removed"].append(str(path))
+            summary[counter] += 1
+
+    def reap_file(path: Path, counter: str) -> None:
+        if dry_run:
+            if path.is_dir(follow_symlinks=False):
+                return  # unlink cannot remove a directory named e.g. old.log
+        else:
+            try:
+                path.unlink()
+            except OSError:
+                return
+        account(path, counter)
+
+    fixed = bridge_registry_path()
+
+    def reap_stale(path: Path, document: bytes, socket_path: Path | None) -> None:
+        if not _unlink_if_unchanged(path, document, dry_run=dry_run):
+            return
+        account(path, "registries_purged")
+        # Named sockets belong to the filename-scoped sweep below. Only
+        # the legacy fixed pair lives outside instances_dir(). The bridge
+        # and GC may use different names for the same cache directory, but
+        # a symlink *entry* pointing to our socket is not ours to remove.
+        if path != fixed or socket_path is None:
+            return
+        fixed_socket = fixed.with_suffix(".sock")
+        if socket_path.name != fixed_socket.name:
+            return
+        try:
+            if not socket_path.parent.samefile(fixed_socket.parent):
+                return
+        except OSError:
+            return
+        # The preview already established that nothing is bound. Only
+        # actual unlink needs a fresh, active probe at the last moment.
+        if dry_run or _socket_probe(fixed_socket).nothing_bound:
+            reap_file(fixed_socket, "sockets_removed")
+
+    uncertain: list[str] | None = [] if dry_run else None
+
+    def inspect(path: Path) -> None:
+        if _load_instance(path, on_stale=reap_stale, preview_uncertain=uncertain) is not None:
+            summary["live_instances"] += 1
 
     def registries() -> set[Path]:
         return {
@@ -1111,33 +1177,24 @@ def gc_instances(instance_id: str | None = None) -> dict[str, Any]:
     # could see an in-flight spawn's live socket/log as a registry-less orphan
     # and unlink it mid-spawn -- a live file deleted (#80 review). The lock window
     # is exactly the spawn-and-register interval, so holding it makes the
-    # glob/iterdir snapshot unable to straddle a registration. ``_spawn_lock()``
-    # also mkdir's ``instances_dir()``, so it always exists inside this block.
-    with _spawn_lock():
-        registries_before = registries()
-        if instance_id is None:
-            summary["live_instances"] = len(list_instances())
-        else:
-            # Leave socket cleanup to the filename-scoped orphan sweep below,
-            # never the socket_path recorded in a stale registry.
-            summary["live_instances"] = sum(
-                _load_instance(path, sweep_socket=False) is not None
-                for path in registries_before
-            )
+    # glob/iterdir snapshot unable to straddle a registration. A preview can
+    # wait on an existing lock but must not create the directory or lock.
+    with _spawn_lock(read_only=dry_run):
+        if instance_id is None and fixed.exists():
+            inspect(fixed)
+        for path in sorted(registries()):
+            inspect(path)
         registries_after = registries()
-        # ``removed`` is documented as the list of removed paths and is the only
-        # per-path account this call gives, so the registries the liveness sweep
-        # took are named here, not merely counted (#618).
-        purged_registries = sorted(registries_before - registries_after)
-        summary["registries_purged"] = len(purged_registries)
-        summary["removed"].extend(str(p) for p in purged_registries)
+        if dry_run:
+            registries_after.difference_update(candidates)
         # Same derivation the loader uses, for the same reason: ``Path.stem``
         # and ``Path.suffix`` read a leading dot run as part of the name, so a
         # legal all-dot id (``...`` -> ``....json`` / ``....sock``) reverse-maps
         # to nothing and its leftovers could never be reaped. One id per
         # filename, derived one way, on both sides of this sweep.
         live_ids = {_registry_own_id(p) for p in registries_after}
-        for entry in sorted(inst_dir.iterdir()):
+        entries = sorted(inst_dir.iterdir()) if inst_dir.is_dir() else ()
+        for entry in entries:
             # Never touch the shared spawn lock or any surviving (live) registry.
             if entry.name == ".spawn.lock" or entry.name.endswith(".json"):
                 continue
@@ -1168,12 +1225,13 @@ def gc_instances(instance_id: str | None = None) -> dict[str, Any]:
             # (a path the listing cannot represent) do the same (#618).
             if suffix == ".sock" and path_has_bound_socket(entry) is not False:
                 continue
-            with contextlib.suppress(OSError):
-                entry.unlink()
-                summary["removed"].append(str(entry))
-                summary[{".log": "logs_removed",
-                         ".sock": "sockets_removed",
-                         ".last_used": "last_used_removed"}[suffix]] += 1
+            reap_file(entry, {".log": "logs_removed",
+                              ".sock": "sockets_removed",
+                              ".last_used": "last_used_removed"}[suffix])
+    if dry_run:
+        summary["candidates"] = [str(path) for path in candidates]
+        summary["candidate_count"] = len(candidates)
+        summary["uncertain_registries"] = uncertain
     return summary
 
 
@@ -1390,11 +1448,20 @@ def instance_not_found_message(instance_id: str, advice: str) -> str:
 
 
 @contextlib.contextmanager
-def _spawn_lock(timeout: float | None = SPAWN_LOCK_TIMEOUT):
+def _spawn_lock(timeout: float | None = SPAWN_LOCK_TIMEOUT, *, read_only: bool = False):
     """Serialize spawns in this registry and yield seconds spent waiting."""
-    inst_dir = ensure_private_dir(instances_dir())
+    inst_dir = instances_dir()
+    if not read_only:
+        ensure_private_dir(inst_dir)
     lock_path = inst_dir / ".spawn.lock"
-    with open(lock_path, "w") as lock_file:
+    try:
+        lock_file = open(lock_path, "r" if read_only else "w")
+    except FileNotFoundError:
+        if not read_only:
+            raise
+        yield 0.0
+        return
+    with lock_file:
         if timeout is not None and timeout < 0:
             raise ValueError("spawn lock timeout must be non-negative")
         started = time.monotonic()
