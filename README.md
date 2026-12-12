@@ -331,6 +331,12 @@ The note is skipped when stdout is redirected to a regular file (`> out.json`) o
 
 ## Extraction Commands
 
+In JSON, `function list`, `function search`, `function info` and `proto get` distinguish `size` (summed basic-block bytes; check `size_known`) from `address_span` (`{start, end}` in hex, end exclusive, or `null` without readable blocks). The span includes gaps and can start before the entry point. `--min-size` and `--sort size` use byte count, not span.
+
+`function info` and `proto get` report one `type_source` for the prototype and return type: `user` means Binary Ninja's user-type flag is set (including some debug imports), `auto` can include inference or library types. This does not identify the author. `return_type_confidence` is Binary Ninja's 0–255 value; `prototype_confidence` is the lowest available confidence across the function type, return type, parameter list and calling convention. Unknown values are `null`; even 255 does not prove a signature is correct.
+
+When `disasm` or `decompile` clears a Thumb pointer tag, `thumb_tag_normalized` records `{from, to}` in hex. Function reads measure `resolved_from.offset` from the function entry to the normalized address. For `disasm --linear`, normalization precedes any `--snap-to-instruction` adjustment (`snapped_from`).
+
 Common read-only commands:
 
 ```bash

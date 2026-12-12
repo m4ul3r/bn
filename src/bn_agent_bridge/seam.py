@@ -417,6 +417,11 @@ class _NameIndex:
         return self._resolve(bv, self._starts(self.folded, text.lower()))
 
 
+def _is_thumb_function(func: Any) -> bool:
+    # The view's default mode may differ from this function's actual mode.
+    return str(getattr(getattr(func, "arch", None), "name", "")).lower().startswith("thumb")
+
+
 class BridgeContext:
     """Resolution / ABI / address-context seam over a ``TargetManager``."""
 
@@ -473,6 +478,15 @@ class BridgeContext:
                         f"Address {hex(addr)} lies inside multiple overlapping functions; "
                         "pass an exact function start or a name"
                     )
+                # A Thumb entry can have no recovered blocks yet. Keep strict
+                # (mutation) lookups and ambiguous containment unchanged.
+                if addr & 1:
+                    try:
+                        tagged = bv.get_function_at(addr & ~1)
+                    except Exception:
+                        tagged = None
+                    if tagged is not None and _is_thumb_function(tagged):
+                        return tagged
             if looks_like_address:
                 raise RuntimeError(f"No function found at address {hex(addr)}{_image_base_hint(bv, addr)}")
 
@@ -1330,12 +1344,15 @@ class BridgeContext:
         start = int(func.start)
         if int(addr) == start and not decimal_input:
             return None
-        delta = int(addr) - start
+        effective = addr & ~1 if addr & 1 and _is_thumb_function(func) else addr
+        delta = effective - start
         sign = "+" if delta >= 0 else "-"
         result = {
             "requested_address": hex(int(addr)),
             "offset": f"{sign}{hex(abs(delta))}",
         }
+        if effective != addr:
+            result["normalized"] = hex(effective)
         if decimal_input:
             result["input_format"] = "decimal"
         return result
