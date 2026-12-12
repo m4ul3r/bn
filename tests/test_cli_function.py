@@ -255,6 +255,30 @@ def test_local_list_text_notes_mid_function_resolution(fake_transport, capsys):
     assert "0x401010 is inside parse_packet @ 0x401000 (+0x10)" in out
 
 
+@pytest.mark.parametrize("flags,op", [(["Sc"], "list_locals"), (["--frame", "--query", "Sc"], "list_frame")])
+def test_local_list_query_exports_matching_rows(fake_transport, tmp_path, flags, op):
+    row = {"name": "score", "names": ["score"], "storage": -8}
+    calls = fake_transport({op: {"ok": True, "result": {
+        "items": [row], "query": "Sc", "total": 1, "offset": 0, "limit": None,
+        "returned": 1, "has_more": False, "slot_count": 4, "variable_count": 5,
+    }}})
+    output = tmp_path / "matches.json"
+    assert bn.cli.main(["local", "list", "update", *flags, "-t", "active",
+                        "--format", "json", "--out", str(output)]) == 0
+    assert calls[-1]["params"] == {"identifier": "update", "query": "Sc", "offset": 0, "limit": None}
+    assert "score" in output.read_text()
+
+
+def test_local_list_query_refuses_unfiltered_bridge_page(fake_transport, capsys):
+    fake_transport({"list_locals": {"ok": True, "result": {
+        "items": [{"name": "unrelated"}], "total": 1, "offset": 0, "limit": 100,
+        "returned": 1, "has_more": False,
+    }}})
+    assert bn.cli.main(["local", "list", "update", "--query", "score", "-t", "active"]) == 2
+    out, err = capsys.readouterr()
+    assert "unrelated" not in out and "restart the bridge" in err
+
+
 def test_local_list_frame_renders_one_row_per_slot_with_markers(fake_transport, capsys):
     def slot(storage, kind, names, type_, nxt, to_canary):
         return {"storage": storage, "kind": kind, "names": names, "types": [type_],

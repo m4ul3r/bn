@@ -227,13 +227,22 @@ def _proto_get(args: argparse.Namespace) -> int:
                       "with distance to the next slot, saved-register/canary markers and "
                       "bytes to the canary"),
              arg("function"),
+             *query_args("Case-insensitive name substring; --frame keeps the whole slot "
+                         "if any alias matches"),
          ],
          estimable=True)
 def _local_list(args: argparse.Namespace) -> int:
     limit = _effective_limit(args)
     explicit_page = args.limit is not None or getattr(args, "_offset_explicit", False)
+    query = _pick(args.query, args.query_flag, "local list query", required=False)
+    params = {"identifier": args.function, "offset": args.offset, "limit": limit}
+    if query:
+        params["query"] = query
 
     def require_page(value: object) -> dict:
+        if query and (not isinstance(value, dict) or value.get("query") != query):
+            raise BridgeError("The running bridge did not confirm the local list query; "
+                              "restart the bridge and retry.")
         # Older bridges accept but ignore both bounds. Never render, estimate
         # or export their whole result as if it were the requested page.
         if isinstance(value, dict) and _is_count(total := value.get("total")):
@@ -252,9 +261,9 @@ def _local_list(args: argparse.Namespace) -> int:
     return _call(
         args,
         "list_frame" if args.frame else "list_locals",
-        {"identifier": args.function, "offset": args.offset, "limit": limit},
+        params,
         require_target=True,
-        result_transform=require_page if explicit_page else None,
+        result_transform=require_page if explicit_page or query else None,
         text_renderer=_render_local_frame_text if args.frame else _render_local_list_text,
         paged_spill=True,
         page_label="stack slots" if args.frame else "locals",

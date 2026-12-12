@@ -207,14 +207,16 @@ def _annotate_stack_spans(entries: list[dict[str, Any]], population: list[tuple[
         entry["span_to_next"] = distance
 
 
-def _local_page(func, window: slice) -> tuple[list[dict[str, Any]], int]:
+def _local_page(func, window: slice, *, needle: str = "") -> tuple[list[dict[str, Any]], int]:
     population = sorted(_iter_canonical_variables(func), key=_local_order)
+    matches = ([item for item in population if needle in str(item[0].name).casefold()]
+               if needle else population)
     entries = []
-    for i in range(len(population))[window]:
-        var, is_parameter = population[i]
+    for i in range(len(matches))[window]:
+        var, is_parameter = matches[i]
         entries.append(_variable_entry(func, var, is_parameter=is_parameter))
     _annotate_stack_spans(entries, population)
-    return entries, len(population)
+    return entries, len(matches)
 
 
 def _list_locals(func) -> list[dict[str, Any]]:
@@ -326,7 +328,7 @@ def _frame_slot_kind(storage: int, names: list[str], canary: int | None) -> str:
     return "local"
 
 
-def _list_frame(func, *, window: slice = slice(None)) -> dict[str, Any]:
+def _list_frame(func, *, window: slice = slice(None), needle: str = "") -> dict[str, Any]:
     """One row per DISTINCT ``func.stack_layout`` offset, ascending.
 
     ``bn local list`` has one row per variable, so a frame whose slots carry
@@ -359,8 +361,13 @@ def _list_frame(func, *, window: slice = slice(None)) -> dict[str, Any]:
 
     canary = _find_canary_storage(func)
     offsets = sorted(by_storage)
+    # Select indices, not offsets: the next physical slot may not match.
+    matches = ([i for i, storage in enumerate(offsets)
+                if any(needle in str(var.name).casefold() for var in by_storage[storage])]
+               if needle else range(len(offsets)))
     slots: list[dict[str, Any]] = []
-    for i in range(len(offsets))[window]:
+    for pos in range(len(matches))[window]:
+        i = matches[pos]
         storage = offsets[i]
         if storage < 0:
             next_offset = min(offsets[i + 1], 0) if i + 1 < len(offsets) else 0
@@ -394,6 +401,7 @@ def _list_frame(func, *, window: slice = slice(None)) -> dict[str, Any]:
         )
     return {
         "slots": slots,
+        "total": len(matches),
         "slot_count": len(offsets),
         "variable_count": len(seen),
         "canary_storage": canary,

@@ -204,6 +204,39 @@ def test_local_pages_preserve_whole_frame_distances_and_ids(monkeypatch, frame):
 
 
 @pytest.mark.parametrize("frame", [False, True])
+def test_local_query_pages_matching_names_without_changing_layout(monkeypatch, frame):
+    bridge = _load_bridge(monkeypatch)
+    instance = bridge.BinaryNinjaBridge()
+    fn = _aliased_frame_function()
+    bv = _FakeBV(functions=[fn])
+    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
+    op = "list_frame" if frame else "list_locals"
+
+    def read(**params):
+        return instance._dispatch_on_main(op, {"identifier": fn.name, **params}, "active")
+
+    full = read()
+    first = read(query="_2", limit=1)
+    second = read(query="_2", offset=1, limit=1)
+    assert first["total"] == second["total"] == 3  # two aliases and var_28
+    assert first["has_more"] and second["has_more"]
+    assert first["items"] == [full["items"][0 if frame else 2]]
+    assert second["items"] == [full["items"][1 if frame else 6]]
+    assert second["items"][0]["distance_to_next_slot"] == 40
+    if frame:
+        assert second["items"][0]["names"] == ["var_98", "var_98_1", "var_98_2"]
+        assert second["slot_count"] == full["slot_count"]
+        assert second["variable_count"] == full["variable_count"]
+        assert second["canary_storage"] == full["canary_storage"]
+    else:
+        assert second["locals"] == second["items"]
+    folded = read(query="Ar_A0")
+    assert folded["query"] == "Ar_A0" and folded["total"] == (1 if frame else 4)
+    empty = read(query="uint16_t")
+    assert empty["items"] == [] and empty["total"] == 0 and not empty["has_more"]
+
+
+@pytest.mark.parametrize("frame", [False, True])
 def test_local_pages_project_only_returned_variables(monkeypatch, frame):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()

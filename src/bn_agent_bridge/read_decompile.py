@@ -2461,23 +2461,29 @@ def _get_prototype(ctx, selector: str | None, identifier):
 
 
 def _list_locals_for_function(ctx, selector: str | None, identifier, *, frame: bool = False,
+                              query: str | None = None,
                               offset: int = 0, limit: int | None = None) -> dict[str, Any]:
     offset = _validate_count(offset, label="offset", minimum=0)
     limit = _validate_count(limit, label="limit", minimum=1, allow_none=True)
+    if query is not None and not isinstance(query, str):
+        raise ValueError("local list query must be a string")
+    needle = query.casefold() if query else ""
     bv = ctx._resolve_view(selector)
     func = ctx._find_function(bv, identifier, contained=True)
     # Order and measure the whole population, but only project rows in the window.
     window = slice(offset, None if limit is None else offset + limit)
     if frame:
-        layout = vars_mod._list_frame(func, window=window)
+        layout = vars_mod._list_frame(func, window=window, needle=needle)
         result = read_misc._paged_envelope(
-            kind="frame", items=layout.pop("slots"), total=layout["slot_count"], offset=offset, limit=limit)
+            kind="frame", items=layout.pop("slots"), total=layout.pop("total"), offset=offset, limit=limit)
         result.update(layout)
     else:
-        items, total = vars_mod._local_page(func, window)
+        items, total = vars_mod._local_page(func, window, needle=needle)
         result = read_misc._paged_envelope(
             kind="locals", items=items, total=total, offset=offset, limit=limit)
         result["locals"] = result["items"]  # #651: retained alias of the same page
+    if query:
+        result["query"] = query
     result["function"] = {
         "name": func.name,
         "address": hex(func.start),
