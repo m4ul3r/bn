@@ -378,6 +378,7 @@ def _decompile_many(
     op: str = "decompile_batch",
     payload: str = "decompiled",
     stem: str = "decompile-batch",
+    result_exit_code: Callable[[Any], int] | None = None,
 ) -> int:
     """`bn decompile f1 f2 f3` -- several functions, ONE round trip (#676 item 5).
 
@@ -388,9 +389,9 @@ def _decompile_many(
     request, and reporting success would hide a typo behind two functions that
     happened to work.
 
-    `function info f1 f2` (#1042 item 3) is the same batch over the
-    `function_info_batch` op: *op* names the batch op, *payload* the key each
-    ok row carries its single-function result under.
+    `function info` and `disasm` share the batch renderer: *op* names the
+    batch op, *payload* the key each ok row carries its single-function
+    result under. A stricter reply contract can supply its own exit check.
     """
     def _render_batch_text(value: Any) -> str:
         if not isinstance(value, dict):
@@ -453,7 +454,7 @@ def _decompile_many(
         # #1045 review: the warnings print concrete `bn` commands.
         contextual_hints=True,
         text_renderer=_render_batch_text,
-        result_exit_code=_batch_exit_code,
+        result_exit_code=result_exit_code or _batch_exit_code,
         result_transform=_respell_row_errors,
         stem=stem,
     )
@@ -659,14 +660,48 @@ def _render_disasm_text(value: Any, ranges: list[tuple[int, int]] | None = None)
     if isinstance(continues, dict) and continues.get("note") and continues.get("from"):
         text = _insert_after_address(text, str(continues["from"]),
                                      f"// {continues['note']}")
-    return text
+    return _resolution_note(value) + text
 
 
-@command("disasm", help="Disassemble a function, or from an address inside one (slice with --lines or --count)",
+class _DisasmIdentifiers(argparse.Action):
+    """Keep the parsed single identifier a scalar, including in target-hint replays."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: Any, option_string: str | None = None) -> None:
+        setattr(namespace, self.dest, values[0] if len(values) == 1 else values)
+
+
+def _disasm_batch_exit_code(value: Any, identifiers: list[str]) -> int:
+    """Only a complete, ordered set of valid listing rows can succeed."""
+    rows = value.get("functions") if isinstance(value, dict) else None
+    if (not isinstance(rows, list) or len(rows) != len(identifiers)
+            or value.get("kind") != "disasm_batch"
+            or type(value.get("requested")) is not int or value["requested"] != len(identifiers)):
+        raise BridgeError("Malformed disasm_batch reply: expected one row per identifier")
+    resolved = 0
+    for identifier, row in zip(identifiers, rows, strict=True):
+        if not isinstance(row, dict) or row.get("identifier") != identifier:
+            raise BridgeError(f"Malformed disasm_batch reply: expected a row for {identifier!r}")
+        listing = row.get("disassembly")
+        error = row.get("error")
+        if (row.get("ok") is True and "error" not in row
+                and isinstance(listing, dict) and isinstance(listing.get("text"), str)):
+            resolved += 1
+        elif not (row.get("ok") is False and "disassembly" not in row
+                  and isinstance(error, str) and error.strip()):
+            raise BridgeError(f"Malformed disasm_batch reply: invalid row for {identifier!r}")
+    if type(value.get("resolved")) is not int or value["resolved"] != resolved:
+        raise BridgeError("Malformed disasm_batch reply: inconsistent resolved count")
+    return 0 if resolved == len(identifiers) else 2
+
+
+@command("disasm", help="Disassemble up to 8 functions; slice a single listing with --lines or --count",
          target=True,
          args=[
-             arg("identifier", help="Function name or address (hex 0x.. or decimal); an address inside "
-                                    "a function starts the listing at the instruction containing it"),
+             arg("identifier", nargs="+", metavar="ID", action=_DisasmIdentifiers,
+                 help="Function name or address (hex 0x.. or decimal); an interior address "
+                      "starts at the containing instruction. With several IDs, listings "
+                      "over 200 lines and unresolved IDs fail individually."),
              # #382: BN defaults a whole ARM binary to one mode (often thumb2), so
              # --linear at an ARM-mode region decodes as Thumb (or vice versa).
              # Force the decode mode for --linear; the address's own function arch
@@ -707,6 +742,22 @@ def _disasm(args: argparse.Namespace) -> int:
     linear = getattr(args, "linear", None)
     mode = getattr(args, "mode", None)
     snap = getattr(args, "snap_to_instruction", False)
+    if isinstance(args.identifier, list):
+        identifiers = args.identifier
+        if len(identifiers) > 8:
+            raise BridgeError("disasm accepts at most 8 identifiers per request")
+        if linear is not None or mode is not None or snap or args.count is not None or args.lines:
+            raise BridgeError(
+                "disasm with multiple identifiers does not accept --linear, --mode, "
+                "--snap-to-instruction, --count/--limit or --lines; use a single identifier"
+            )
+        # Spill and estimate hints must not suggest any of those single-ID flags.
+        args._slice_flags = tuple(pair for pair in args._slice_flags if pair[0] == "--out")
+        return _decompile_many(
+            args, identifiers, {}, _render_disasm_text,
+            op="disasm_batch", payload="disassembly", stem="disasm-batch",
+            result_exit_code=lambda value: _disasm_batch_exit_code(value, identifiers),
+        )
     if mode is not None and linear is None:
         raise BridgeError("--mode applies only to --linear disassembly")
     if snap and linear is None:
@@ -742,7 +793,7 @@ def _disasm(args: argparse.Namespace) -> int:
         "disasm",
         params,
         require_target=True,
-        text_renderer=lambda value: _resolution_note(value) + _render_disasm_text(value, ranges),
+        text_renderer=lambda value: _render_disasm_text(value, ranges),
         stem="disasm",
     )
 

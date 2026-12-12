@@ -779,7 +779,7 @@ def test_missing_subcommand_prints_exact_help(capsys):
     # #251: intermediate group parsers now carry -t/--instance so they can be
     # passed before the leaf; the usage advertises them (and wraps).
     assert "usage: bn struct [-h] [--help-full] [-i INSTANCE] [-t TARGET]" in stdout
-    assert "{show,field} ..." in stdout
+    assert "{show,verify,field} ..." in stdout
     assert "--help-full" in stdout
     assert "Show help for this command and all subcommands" in stdout
     assert "usage: bn [-h]" not in stdout
@@ -823,7 +823,9 @@ def test_help_full_prints_recursive_root_help(capsys):
     assert "usage: bn" in stdout
     # The recursive formatter strips -h/--help-full but keeps the now-present
     # -t/--instance on intermediate group nodes (#251).
-    assert "usage: bn struct [-i INSTANCE] [-t TARGET] {show,field} ..." in stdout
+    assert "usage: bn struct [-i INSTANCE] [-t TARGET]" in stdout
+    assert "usage: bn struct show" in stdout
+    assert "usage: bn struct verify" in stdout
     assert "usage: bn struct field set" in stdout
     assert "-h, --help" not in stdout
     assert "--help-full" not in stdout

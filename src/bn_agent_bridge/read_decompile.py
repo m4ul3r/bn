@@ -2696,6 +2696,44 @@ def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
             )
         return _disasm_linear(ctx, bv, identifier, int(linear), mode=mode,
                               snap_to_instruction=bool(snap_to_instruction))
+    return _disasm_in_view(ctx, bv, identifier, line_start=line_start, line_end=line_end)
+
+
+_DISASM_BATCH_LINES = 200
+
+
+def _disasm_batch(ctx, selector: str | None, identifiers: list[str]) -> dict[str, Any]:
+    """Resolve the target once; only function-specific failures belong in rows."""
+    bv = ctx._resolve_view(selector)
+    target_id = ctx.targets.target_id_for_view(bv)
+    by_identifier: dict[str, dict[str, Any]] = {}
+    rows: list[dict[str, Any]] = []
+    for identifier in identifiers:
+        if identifier not in by_identifier:
+            try:
+                listing = _disasm_in_view(ctx, bv, identifier, max_lines=_DISASM_BATCH_LINES)
+            except Exception as exc:  # noqa: BLE001 - preserve the other listings
+                by_identifier[identifier] = {
+                    "identifier": identifier, "ok": False, "error": str(exc) or exc.__class__.__name__,
+                }
+            else:
+                by_identifier[identifier] = {
+                    "identifier": identifier, "ok": True, "disassembly": listing,
+                }
+        rows.append(by_identifier[identifier])
+    result = {
+        "kind": "disasm_batch",
+        "requested": len(rows),
+        "resolved": sum(1 for row in rows if row["ok"]),
+        "functions": rows,
+    }
+    if target_id is not None:
+        result["target_id"] = target_id
+    return result
+
+
+def _disasm_in_view(ctx, bv, identifier, *, line_start=None, line_end=None,
+                    max_lines: int | None = None) -> dict[str, Any]:
     try:
         func = ctx._find_function(bv, identifier, contained=True)
     except Exception as exc:
@@ -2719,6 +2757,13 @@ def _disasm(ctx, selector: str | None, identifier, linear=None, mode=None,
     result: dict[str, Any] = {"function": {"name": func.name, "address": hex(func.start)}}
     _annotate_containment(ctx, result, identifier, func)
     first = _listing_index_at(all_lines, result.get("resolved_from"))
+    # Cap what this identifier would return, not the entire containing function.
+    if max_lines is not None and total_lines - first > max_lines:
+        name = shlex.quote(identifier) if not identifier.startswith("-") else hex(func.start)
+        raise ValueError(
+            f"Listing has {total_lines - first} lines (batch limit: {max_lines}); "
+            f"use `bn disasm {name} --lines 1:{max_lines}` or `--count {max_lines}`."
+        )
     window = all_lines[first:]
     returned_text = "\n".join(window)
     selected_range = {"start": first + 1, "end": total_lines} if first else None

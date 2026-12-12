@@ -1169,6 +1169,22 @@ def _render_type_info_text(value: Any) -> str:
 
 
 @_discloses
+def _render_struct_verification_text(value: Any) -> str:
+    if not isinstance(value, dict):
+        return _render_fallback_text(value)
+    name = _escape_control_chars(_text_value(value, "name") or "<unknown>")
+    count = _stated_count(value, "checks")
+    status = "verified" if _flag_field(value, "ok") is True else "not verified"
+    lines = [f"{name}: {status} ({count} {'check' if count == '1' else 'checks'})"]
+    for row in _row_list(value, "mismatches"):
+        field = _escape_control_chars(_text_value(row, "field") or "<unknown>")
+        reason = _escape_control_chars(_text_value(row, "reason") or "unknown")
+        lines.append(f"  {field}: expected {json.dumps(row.get('expected'))}, "
+                     f"observed {json.dumps(row.get('observed'))} ({reason})")
+    return "\n".join(lines)
+
+
+@_discloses
 def _render_field_xrefs_text(value: Any, *, mangled: bool = False) -> str:
     if not isinstance(value, dict):
         return _render_fallback_text(value)

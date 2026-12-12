@@ -3,13 +3,19 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import Any
 
-from ..cli import _call, _effective_limit, _mutate, _mutation_preflight, _refuse_count_only_slices, arg, command, mutation_output_args, preview_arg, read_text_input
+from ..cli import (
+    _call, _effective_limit, _mutate, _mutation_preflight, _refuse_count_only_slices,
+    arg, command, mutex, mutation_output_args, preview_arg, read_text_input,
+)
 from ..formatters import (
     _render_function_count_text,
+    _render_struct_verification_text,
     _render_type_info_text,
     _render_type_list_text,
 )
+from ..layout_check import compare_layout, parse_layout_expectation
 from ..transport import BridgeError
 
 
@@ -137,6 +143,50 @@ def _struct_show(args: argparse.Namespace) -> int:
         require_target=True,
         text_renderer=_render_type_info_text,
         stem="struct-show",
+    )
+
+
+@command("struct", "verify", help="Check a live layout against partial JSON expectations (exit 2 on mismatch)",
+         target=True, args=[arg("struct_name", metavar="NAME")],
+         mutex_groups=[
+             mutex(True,
+                   arg("--expect", metavar="JSON", action="append",
+                       help='Check size, alignment, kind (struct/union/class), or members by name. '
+                            'Example: \'{"size":8,"members":{"x":{"offset":0,"signed":false}}}\'. '
+                            'Member checks: offset, width, signed, kind (integer/struct/union/class/'
+                            'pointer/array/other), embedded (registered by-value type name), type_id, '
+                            'anonymous. Sizes and offsets are in bytes. Unknown facts fail.'),
+                   arg("--file", metavar="PATH", action="append", type=Path,
+                       help="Read the same JSON expectations from a file")),
+         ])
+def _struct_verify(args: argparse.Namespace) -> int:
+    if not args.struct_name.strip():
+        raise BridgeError("struct verify requires a non-empty type name")
+    if len(args.expect or args.file) != 1:
+        raise BridgeError("Provide exactly one --expect or --file")
+    raw = (args.expect[0] if args.expect else
+           read_text_input(args.file[0], what="Layout expectation file"))
+    expected = parse_layout_expectation(raw)
+
+    # _call hands the same raw reply to both callbacks. Compute one verdict for
+    # the exit status, artifact result_ok and rendered report.
+    verdict: dict[str, Any] | None = None
+
+    def verify(result: Any) -> dict[str, Any]:
+        nonlocal verdict
+        if verdict is None:
+            verdict = compare_layout(args.struct_name, expected, result)
+        return verdict
+
+    return _call(
+        args,
+        "type_info",
+        {"type_name": args.struct_name, "require_struct": True, "verify_layout": True},
+        require_target=True,
+        text_renderer=_render_struct_verification_text,
+        result_transform=verify,
+        result_exit_code=lambda result: 0 if verify(result)["ok"] else 2,
+        stem="struct-verify",
     )
 
 
