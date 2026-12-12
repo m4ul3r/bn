@@ -135,7 +135,7 @@ def analysis_unavailable(
     )
 
 
-def require_analysis(bv: Any, what: str = "This operation") -> None:
+def require_analysis(bv: Any, what: str = "This operation", *, plural: bool = False) -> None:
     """Refuse an analysis-dependent read on a ``--quick``-loaded (unanalyzed) view.
 
     Analysis-dependent ops (xrefs, function info, callsites, strings) would
@@ -148,6 +148,6 @@ def require_analysis(bv: Any, what: str = "This operation") -> None:
     has run (the view is discarded from ``_quick_loaded_views`` by ``bn refresh``).
     """
     message = analysis_unavailable(
-        bv, what, "Run `bn refresh` to run analysis first.")
+        bv, what, "Run `bn refresh` to run analysis first.", plural=plural)
     if message is not None:
         raise RuntimeError(message)

@@ -747,7 +747,7 @@ def _callsites(
     limit = _validate_count(limit, label="limit", minimum=1, allow_none=True)
 
     bv = ctx._resolve_view(selector)
-    require_analysis(bv, "Callsites")
+    require_analysis(bv, "Callsites", plural=True)
     callee_symbol_only = False
     try:
         callee = ctx._find_function(bv, callee_identifier)

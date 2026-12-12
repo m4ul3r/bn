@@ -1978,6 +1978,12 @@ def _decompile(
         )
 
     warnings: list[dict[str, Any]] = []
+    analysis = _analysis_state_fields(bv)
+    if force_analysis and not forced:
+        message = "--force-analysis not applied: the function was not skipped."
+        if analysis["analysis_state"] == "quick":
+            message += " Run `bn refresh` for full analysis of this --quick view."
+        warnings.append(_warning_row("force_not_applied", message, message))
     offset_warn = _offset_warning(bv, func, text)
     if offset_warn:
         warnings.append(offset_warn)
@@ -2031,7 +2037,7 @@ def _decompile(
         # callees and `warnings: []`, and `analysis_skipped` (a PER-FUNCTION flag
         # on an analyzed view) reads as "nothing was degraded". Distinct from
         # analysis_skipped: this is the VIEW's state, forced=False notwithstanding.
-        **_analysis_state_fields(bv),
+        **analysis,
     }
     _annotate_containment(ctx, result, identifier, func)
     return result

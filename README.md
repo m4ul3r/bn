@@ -149,7 +149,8 @@ Need `bn refresh` first — these depend on the analysis pass:
 - `bn strings` **errors** until you refresh — it refuses with "Strings are not available: this target was loaded with --quick (no analysis). Run bn refresh …" rather than return an empty list that looks like "this binary has no strings".
   While a `bn refresh` is already analysing that target, the refusal reports the elapsed time and, when available, BN's current `count` and `total`, then says to retry when it finishes rather than start another refresh. Those counters may reset or change during one analysis: they are not overall completion or a time-remaining estimate.
 - `bn function list` / `bn function search` return a **partial** set — only entry-point and symbol functions exist before analysis; the count grows once the analysis pass recovers the rest.
-- `bn decompile` / `bn il` / `bn disasm` / `bn xrefs` across the binary are partial for the same reason (functions BN hasn't discovered yet aren't there to read).
+- `bn xrefs`, `bn callsites` and `bn function info` refuse until you refresh.
+- `bn decompile` / `bn il` / `bn disasm` can return partial results. Functions BN hasn't discovered yet aren't there to read.
 - Every mutation **refuses** with `invalid_request` (exit 3) until you refresh: mutations reanalyze under the write lock.
 
 Run `bn refresh` once to promote a quick view to full analysis:
@@ -164,11 +165,7 @@ bn strings                              # now returns the full string set
 
 A second `bn refresh` on a current bridge refuses immediately while the first is running, with its age and available counters; it does not queue another full analysis behind the first. This includes bare `bn refresh` without `-t` when the selected bridge advertises `capabilities.refresh_target_gate: true` in its registry: target resolution happens inside the reserved write gate, not through a preliminary target-list request that could block behind another writer. A bare first refresh still requires exactly one open target and refuses a broken empty ambient target default. For older bridges without that capability, the CLI retains its target-list preflight: multiple open targets are refused before refresh, and a sole target is pinned by its stable `target_id` on the same selected bridge. That legacy preflight can wait behind an exclusive writer; update the GUI bridge to get prompt bare duplicate refusal. The current bridge's duplicate refusal also applies across different targets and a GUI bridge restart, since the writer gate is shared. If the first refresh is still waiting for the write gate or resolving its target, the refusal says it is pending rather than analysing.
 
-Single-function escape hatch — analyze just one function without a full refresh:
-
-```bash
-bn decompile handle_request --force-analysis
-```
+`bn decompile <fn> --force-analysis` only overrides a function that Binary Ninja **skipped** (for example, because of its size). It is not a substitute for `bn refresh`. If the function wasn't skipped, `warning[force_not_applied]` explains why no reanalysis ran.
 
 Loading a `.bndb` ignores `--quick`: a database already carries its saved analysis, so the flag is a no-op there. That includes an adjacent `<binary>.bndb`, which `bn load <binary>` prefers (pass `--no-bndb` for the raw bytes). A database `bn save` wrote to the cache (`<cache>/bndb/`, used when the binary's own directory is read-only) is different: the cache is shared by every bn instance using the same `BN_CACHE_DIR` (by default, every one on the machine). Each save records its writer beside the entry (`<entry>.writer.json`: the instance and its project roots), and a plain load restores the entry only for that instance or a caller in one of those projects; `--quick` never restores it. Otherwise the raw bytes load and the note names the skipped entry, its writer and the `bn -i <id> load <entry>` that restores it. On a read-only mount, a target that did not load an existing cache entry (`--quick`, `--no-bndb`, another project's entry) cannot `bn save` over it: the save is refused and points at `bn save <path>`.
 

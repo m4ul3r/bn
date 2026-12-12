@@ -1555,7 +1555,7 @@ def test_gated_reads_say_retry_while_a_refresh_is_running_996(monkeypatch):
     # #1149: imports are available immediately; caller counts and field
     # references need analysis, even when the final answer really is zero.
     gated_reads = (
-        lambda: bridge_state.require_analysis(bv, "Callsites"),
+        lambda: instance._callsites(None, "decode", within_identifiers=[]),
         lambda: instance._strings(None, query=None, offset=0, limit=10),
         lambda: instance._imports(None, with_callers=True),
         lambda: instance._field_xrefs(None, "Record.length"),
@@ -1592,9 +1592,10 @@ def test_gated_reads_say_retry_while_a_refresh_is_running_996(monkeypatch):
         assert "do not start another refresh" in message
         assert "loaded with --quick" in message
         assert "Run `bn refresh`" not in message
+    assert any(message.startswith("Callsites are not available yet") for message, _, _ in seen)
     assert bv not in bridge._quick_loaded_views
     assert bv not in bridge_state._refreshing_views
-    bridge_state.require_analysis(bv, "Callsites")  # analysed: no refusal
+    bridge_state.require_analysis(bv, "Callsites", plural=True)  # analysed: no refusal
     row = instance._imports(None, with_callers=True)["items"][0]
     assert (row["code_ref_count"], row["caller_count"], row["callers"]) == (0, 0, [])
     refs = instance._field_xrefs(None, "Record.length")
@@ -1615,7 +1616,7 @@ def test_gated_read_uses_elapsed_time_when_progress_is_unavailable(monkeypatch, 
     bridge._refreshing_views[bv] = time.monotonic() - 12
     try:
         with pytest.raises(RuntimeError) as exc:
-            bridge_state.require_analysis(bv, "Callsites")
+            bridge_state.require_analysis(bv, "Callsites", plural=True)
         message = str(exc.value)
         assert "full analysis is in progress, started " in message
         assert int(message.split("started ")[1].split("s ago")[0]) >= 12

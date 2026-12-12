@@ -1085,14 +1085,16 @@ def test_target_info_annotation_counts_degrade_but_stay_present_793(monkeypatch)
     assert annotations["opened_from_database"] is True
 
 
-def test_target_info_surfaces_image_base(monkeypatch):
-    """#564: target info exposes image_base from bv.start so dynamic tools can
-    rebase a BN address to runtime instead of guessing the preferred base."""
+@pytest.mark.parametrize("base,expected", [(None, "0x400000"), (0, "0x0"), (0x300000, "0x300000")])
+def test_target_info_surfaces_image_base(monkeypatch, base, expected):
+    """The preferred base and the first mapped address can differ."""
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     bv = _FakeBV()
     bv.file = types.SimpleNamespace(filename="/tmp/sample.bndb")
     bv.start = 0x400000
+    if base is not None:
+        bv.image_base = base
     bv.entry_point = 0x40B180
     monkeypatch.setattr(instance.targets, "resolve", lambda selector: bv)
     # #775: `target_info` now takes ONE snapshot -- the view and the target
@@ -1103,7 +1105,7 @@ def test_target_info_surfaces_image_base(monkeypatch):
 
     info = instance._target_info("active")
 
-    assert info["image_base"] == "0x400000"
+    assert info["image_base"] == expected
     assert info["entry_point"] == "0x40b180"
     assert info["path"] == str(bv.file.filename)
 
@@ -2320,12 +2322,11 @@ def test_load_binary_dedupes_gui_open_view(monkeypatch, tmp_path):
     monkeypatch.setattr(bridge, "ui", None)
 
 
-def test_load_binary_raw_mapped_view_warns(monkeypatch, tmp_path):
-    """A file opened as a raw Mapped/Raw view (unrecognized format) must emit a
-    warning so an agent doesn't proceed against a 0-function phantom target
-    (#369 part 1)."""
-    bridge, instance, loaded_paths = _setup_load_test(monkeypatch, view_type="Mapped")
-    raw = tmp_path / "garbage.elf"
+@pytest.mark.parametrize("view_type", ["Mapped", "Raw"])
+def test_load_binary_raw_mapped_view_warns(monkeypatch, tmp_path, view_type):
+    """Warn about an unrecognized format without claiming an empty view."""
+    bridge, instance, loaded_paths = _setup_load_test(monkeypatch, view_type=view_type)
+    raw = tmp_path / "sample.bin"
     raw.write_bytes(b"not a recognized binary")
 
     result = instance._load_binary(str(raw), prefer_bndb=False)
@@ -2334,6 +2335,8 @@ def test_load_binary_raw_mapped_view_warns(monkeypatch, tmp_path):
         "not recognized" in n.lower() and "raw" in n.lower()
         for n in result["notes"]
     ), result["notes"]
+    assert bridge._headless_views[-1].functions
+    assert not any("no functions" in n.lower() for n in result["notes"])
     bridge._headless_views.clear()
 
 
