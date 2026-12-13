@@ -169,13 +169,16 @@ def _add_member_details(bv: Any, member: Any, entry: dict[str, Any]) -> None:
     kind = signed = embedded = type_id = anonymous = None
     if tc == "StructureTypeClass":
         kind = _structure_kind(terminal)
-        # The member's own registration, not the terminal body of a typedef.
-        # An inline aggregate can still have a perfectly ordinary field name.
-        registration = original if named else getattr(original, "registered_name", ...)
-        if registration is not ...:
-            anonymous = registration is None
-            if not anonymous:
-                embedded, type_id = _registered_identity(bv, registration)
+        # A concrete copy can retain the original registered_name (even its
+        # current ID) without following later changes to that registration.
+        entry["named_reference"] = named
+        if named:
+            anonymous = False
+            embedded, type_id = _registered_identity(bv, original)
+        else:
+            registration = getattr(original, "registered_name", ...)
+            if registration is not ...:
+                anonymous = registration is None
     elif tc:
         kind = _MEMBER_KINDS.get(tc, "other")
         if kind == "integer":

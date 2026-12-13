@@ -1647,7 +1647,8 @@ def test_type_info_reports_the_registration_actually_selected(monkeypatch, flat,
 
 
 @pytest.mark.parametrize("require_struct", [True, False], ids=["struct", "types"])
-def test_type_info_layout_checks_native_scoped_identity_not_shape(monkeypatch, require_struct):
+@pytest.mark.parametrize("registered_copy", [False, True], ids=["anonymous", "registered-copy"])
+def test_type_info_layout_checks_native_scoped_identity_not_shape(monkeypatch, require_struct, registered_copy):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     parts = ["ui", "Point<math::Unit>"]
@@ -1661,7 +1662,7 @@ def test_type_info_layout_checks_native_scoped_identity_not_shape(monkeypatch, r
     stale.name = ref.name
     inline = _FakeType("struct " + name, width=8, members=[])
     inline.type = point.type
-    inline.registered_name = None
+    inline.registered_name = ref if registered_copy else None
     pointer = _FakeType("struct " + name + " *", width=8, type_class="PointerTypeClass")
     pointer.target = ref
     body = _FakeType("class ui::Shape", width=32, members=[
@@ -1689,9 +1690,11 @@ def test_type_info_layout_checks_native_scoped_identity_not_shape(monkeypatch, r
     member, copy, ptr, old = result["members"]
     assert member == {
         "name": "point", "type": name, "offset": "0x0", "width": 8, "signed": None, "kind": "struct",
-        "embedded": name, "type_id": "point-id", "anonymous": False,
+        "embedded": name, "type_id": "point-id", "anonymous": False, "named_reference": True,
     }
-    assert copy["kind"] == "struct" and copy["anonymous"] is True
+    assert copy["kind"] == "struct" and copy["anonymous"] is (not registered_copy)
+    assert copy["named_reference"] is False
+    assert old["named_reference"] is True  # a stale reference, not a concrete copy
     assert ptr["kind"] == "pointer" and ptr["offset"] == "0x10" and ptr["width"] == 8
     for row in (copy, ptr, old):
         assert row["embedded"] is None and row["type_id"] is None

@@ -677,6 +677,15 @@ def test_show_layout_preserves_embedded_identity_after_reopen(tmp_path: Path) ->
         assert all(m["signed"] is None for m in (point, mirror, source))
         assert (point["embedded"], point["type_id"]) == ("LayoutPoint", point_id)
         assert point["anonymous"] is False and mirror["anonymous"] is True
+        assert point["named_reference"] is True and mirror["named_reference"] is False
+        # A StructureType copied out of the registry still prints "struct LayoutPoint".
+        # Its registered_name must not be mistaken for a live member reference.
+        copy_card = read_json("struct", "show", "LayoutCopy")
+        assert read_json("types", "show", "LayoutCopy") == copy_card
+        copied, = copy_card["members"]
+        assert copied["width"] == point["width"] and copied["kind"] == "struct"
+        assert copied["named_reference"] is False
+        assert copied["embedded"] is None and copied["type_id"] is None
         assert [(m["name"], m["offset"]) for m in mirror["members"]] == [
             ("x", "0x0"), ("y", "0x4"),
         ]
@@ -695,6 +704,13 @@ def test_show_layout_preserves_embedded_identity_after_reopen(tmp_path: Path) ->
             "struct LayoutPoint point; struct { int x; int y; } mirror; "
             "struct LayoutPoint *source; }; typedef struct LayoutSample LayoutAlias;")
         assert declared.returncode == 0, (declared.stdout, declared.stderr)
+        copied = _bn(
+            "--instance", inst, "py", "exec", "--code",
+            "builder = binaryninja.StructureBuilder.create()\n"
+            "builder.append(bv.get_type_by_name('LayoutPoint'), 'point')\n"
+            "bv.define_user_type('LayoutCopy', binaryninja.Type.structure_type(builder))",
+        )
+        assert copied.returncode == 0, (copied.stdout, copied.stderr)
         live = read_layout(inst)
         saved = _bn("--instance", inst, "save", str(database))
         assert saved.returncode == 0, (saved.stdout, saved.stderr)

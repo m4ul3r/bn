@@ -25,7 +25,7 @@ def line_type() -> dict:
         "members": [
             {"name": "origin", "offset": "0x0", "type": "Point", "width": 8,
              "kind": "struct", "signed": None, "embedded": "Point", "type_id": "point-v2",
-             "anonymous": False},
+             "anonymous": False, "named_reference": True},
             {"name": "length", "offset": "0x8", "type": "uint32_t", "width": 4,
              "kind": "integer", "signed": False, "embedded": None, "type_id": None,
              "anonymous": None},
@@ -57,6 +57,7 @@ def test_show_json_exposes_native_layout(fake_transport, capsys, line_type, grou
     origin, length = data["members"]
     assert origin["embedded"] == "Point" and origin["type_id"] == "point-v2"
     assert origin["anonymous"] is False and origin["signed"] is None
+    assert origin["named_reference"] is True
     assert length["kind"] == "integer" and length["signed"] is False
     assert int(length["offset"], 16) + length["width"] == data["size"]
 

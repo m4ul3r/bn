@@ -495,7 +495,7 @@ bn types show Player --format json
 
 - `aggregate_kind` distinguishes `struct`, `union` and `class` without changing the existing `kind`. `size` and `alignment` are integer byte counts. `type_id` identifies the aggregate's live registration.
 - Each entry in `members` keeps its hexadecimal byte `offset` (a string such as `"0x10"`). `width` is an integer byte count. Member `kind` is `integer`, `struct`, `union`, `class`, `pointer`, `array` or `other`. `signed` is a boolean for integers only.
-- For an aggregate member, `anonymous` describes the type, not the field name. `embedded` and the member's `type_id` identify a registered aggregate held by value, not a pointer or a lookalike with the same declaration. If a name such as `game::Point` is ambiguous, `embedded` is `null` but a confirmed `type_id` can still distinguish the registration. A stale ID is not reported as a match.
+- For an aggregate member, `named_reference` distinguishes a named type reference (`true`) from a concrete copy (`false`). A copy can still print the registered name but does not follow later edits to that type. Only a verified reference supplies `embedded` and the member's `type_id`. If a name such as `game::Point` is ambiguous, `embedded` is `null` but a confirmed `type_id` can still distinguish the registration. A stale ID is not reported as a match. `anonymous` describes the type, not the field name.
 
 Unavailable details are `null`, not zero or false. These reads show what Binary Ninja currently declares, not whether that declaration matches the program's behavior.
 

@@ -45,7 +45,7 @@ Keep passing `-i <id>`. With several targets, use `-t <selector>` from `session 
 - `--preview` applies a change, captures the diff, then attempts to revert it. Add `--verbose` for diffs; `--out FILE` keeps complete diffs. The default is compact status. Check for retained types or `rollback_failed` before continuing.
 - Changing a first user prototype and deleting a function cannot be previewed safely. Read back live edits before saving.
 - For `data retype`, use the variable's start, not an interior address. Rename or delete a field by unique name or offset; use names for union members sharing an offset. `struct field set` replaces all overlapping members unless you pass `--no-overwrite`.
-- `bn struct show T --format json` reads the live layout (hex byte offsets) through typedefs. `bn types show T` keeps aliases.
+- `bn struct show T --format json` follows typedefs (hex byte offsets). Check `named_reference` and `type_id` for embedded types. `bn types show T` keeps aliases.
 - `bn save` updates the database (default `<binary>.bndb`). Reopen the saved `.bndb` and compare the same readback to check persistence. `bn save <path>` elsewhere exports a copy, preserving unsaved status. `session stop`/`session restart` refuse unsaved edits without `--discard-unsaved`.
 
 ## Several agents on one machine
