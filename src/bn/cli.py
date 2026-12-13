@@ -2175,10 +2175,7 @@ def _read_fifo_text(path: Path, *, what: str) -> str:
         ) from None
 
 
-def decode_json_input(
-    raw: str, *, refusal: str,
-    object_pairs_hook: Callable[[list[tuple[str, Any]]], Any] | None = None,
-) -> Any:
+def decode_json_input(raw: str, *, refusal: str) -> Any:
     """Decode a text input's JSON, with every failure a structured envelope.
 
     `read_text_input` above guarantees that no input SHAPE leaves it except
@@ -2201,8 +2198,6 @@ def decode_json_input(
     leaked identically, so per-site handling is how the defect spread.
     """
     try:
-        if object_pairs_hook is not None:
-            return json.loads(raw, object_pairs_hook=object_pairs_hook)
         return json.loads(raw)
     except ValueError as exc:
         # `json.JSONDecodeError` is a `ValueError`. Wording unchanged: this

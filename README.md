@@ -484,45 +484,29 @@ The `py exec` environment includes:
 
 Stdout and `result` are both returned. If `result` is not JSON-serializable, `bn` returns `repr(result)` and includes a warning instead of silently stringifying the whole response.
 
-## Verify a type layout
-
-`bn struct verify NAME` checks the live layout without saving or reanalyzing. Use the exact registered name, including case and namespace (for example, `game::Player`). `Player` won't match `PLAYER`. A registered typedef is followed to its underlying aggregate. Supply exactly one of `--expect` (inline JSON) or `--file` (a path to the same JSON object):
+## Inspect a type layout
 
 ```bash
-bn struct verify Player --expect '{"members":{"hp":{"offset":0,"width":4,"signed":true}}}'
-bn struct verify Player --file player.json --format json
+bn struct show Player --format json
+bn types show Player --format json
 ```
 
-For example, `player.json` could check both an integer and an embedded type:
+`struct show` follows typedefs to the underlying aggregate. `types show` preserves aliases. For a concrete struct, union or class, both commands add layout details to the usual JSON result. Text output stays compact.
 
-```json
-{
-  "kind": "struct",
-  "alignment": 4,
-  "members": {
-    "hp": {"offset": 0, "width": 4, "signed": true},
-    "position": {"offset": 4, "embedded": "Point"}
-  }
-}
-```
+- `aggregate_kind` distinguishes `struct`, `union` and `class` without changing the existing `kind`. `size` and `alignment` are integer byte counts. `type_id` identifies the aggregate's live registration.
+- Each entry in `members` keeps its hexadecimal byte `offset` (a string such as `"0x10"`). `width` is an integer byte count. Member `kind` is `integer`, `struct`, `union`, `class`, `pointer`, `array` or `other`. `signed` is a boolean for integers only.
+- For an aggregate member, `anonymous` describes the type, not the field name. `embedded` and the member's `type_id` identify a registered aggregate held by value, not a pointer or a lookalike with the same declaration. If a name such as `game::Point` is ambiguous, `embedded` is `null` but a confirmed `type_id` can still distinguish the registration. A stale ID is not reported as a match.
 
-Only requested facts are checked. Extra members are fine. Use a nonempty subset of these fields; omit facts you don't need rather than supplying `null`. Unknown or duplicate keys are rejected.
+Unavailable details are `null`, not zero or false. These reads show what Binary Ninja currently declares, not whether that declaration matches the program's behavior.
 
-- `size` and `alignment` are integer byte counts (`size` ≥ 0, `alignment` ≥ 1). `kind` is `struct`, `union` or `class`.
-- `members` maps one or more member names to nonempty objects. Each can specify `offset` and `width` (nonnegative integer byte counts), `signed` (boolean, integers only) and `kind` (`integer`, `struct`, `union`, `class`, `pointer`, `array` or `other`). Bitfield width is unknown.
-- For an aggregate member, `anonymous` (boolean) describes the type, not the field name. Use `embedded` (registered name) or `type_id` (registration ID) to check the member's own by-value reference. Both are nonempty strings and require a matching live registration. A matching display name, pointer or inline lookalike isn't enough.
-- `embedded: "game::Point"` means `Point` in namespace `game`, not a single name containing a literal `::`. If the spelling is ambiguous or the registration uses a literal `::`, check `type_id` instead of `embedded`.
-
-Missing or ambiguous members and unknown (`null`) observations never satisfy a check. Text is the default. `--format json` returns `kind: "struct_verification"`, `name`, `ok`, a `checks` count and `mismatches` with `field`, `expected`, `observed` and `reason`. Exit `0` means a match; `2` means a mismatch, invalid input or a read failure, including a bridge without layout verification support.
-
-A live match doesn't prove persistence. In a headless session named `work` with one target, check before saving, then reopen the database and repeat the same check. Use the path reported by `save` (here `./prog.bndb`):
+To check persistence, compare the layout before saving and after reopening the database. For example, in a headless session named `work` with one target, use the path reported by `save` (here `./prog.bndb`):
 
 ```bash
-bn -i work struct verify Player --file player.json &&
-bn -i work save &&
-bn session stop work &&
-bn session start ./prog.bndb --instance-id work &&
-bn -i work struct verify Player --file player.json
+bn -i work struct show Player --format json
+bn -i work save
+bn session stop work
+bn session start ./prog.bndb --instance-id work
+bn -i work struct show Player --format json
 ```
 
 ## Mutation Commands
