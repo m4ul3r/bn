@@ -21,7 +21,7 @@ import re
 import shlex
 import threading
 import weakref
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 try:
     import binaryninja as bn
@@ -1975,7 +1975,8 @@ class BridgeContext:
                         lines.append(
                             f"{pad}  ... truncated at depth {depth + 1}: further nested members omitted")
 
-    def _member_entries(self, type_obj, depth: int = 0) -> list[dict] | None:
+    def _member_entries(self, type_obj, depth: int = 0, *,
+                        enrich_member: Callable[[Any, dict], None] | None = None) -> list[dict] | None:
         """Structured members[] for the JSON readback, recursing into anonymous
         aggregates so their inner members aren't invisible (the JSON counterpart of
         the text expansion, #370.2). None for a non-aggregate type."""
@@ -1997,9 +1998,13 @@ class BridgeContext:
                 entry["type"] = str(mtype)
             if value is not None and offset is None:
                 entry["value"] = int(value) if isinstance(value, int) else str(value)
+            elif enrich_member is not None:
+                # Only individual type reads resolve member identities. Do so
+                # on the same native members that supplied the names/offsets.
+                enrich_member(member, entry)
             if self._is_anonymous_aggregate(mtype):
                 if depth < _MAX_NESTED_LAYOUT_DEPTH:
-                    inner = self._member_entries(mtype, depth + 1)
+                    inner = self._member_entries(mtype, depth + 1, enrich_member=enrich_member)
                     if inner:
                         entry["members"] = inner
                 else:
@@ -2007,7 +2012,8 @@ class BridgeContext:
             out.append(entry)
         return out
 
-    def _type_entry(self, type_name, type_obj, bv=None):
+    def _type_entry(self, type_name, type_obj, bv=None, *,
+                    enrich_member: Callable[[Any, dict], None] | None = None):
         type_class = getattr(type_obj, "type_class", None)
         kind = "unknown"
         if type_class is not None:
@@ -2021,7 +2027,7 @@ class BridgeContext:
             "decl": str(type_obj),
             "layout": self._render_type_layout(type_obj, bv),
         }
-        members = self._member_entries(type_obj)
+        members = self._member_entries(type_obj, enrich_member=enrich_member)
         if members is not None:
             entry["members"] = members
         bases = self._base_entries(type_obj)

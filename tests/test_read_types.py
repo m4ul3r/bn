@@ -1479,12 +1479,15 @@ def test_struct_show_follows_typedef_to_underlying_struct(monkeypatch):
         _FakeType("struct", width=0x10, members=[_FakeMember(0x0, "data", "uint8_t[16]")]),
         "_AnonymousBody",
     )
+    body.registered_name.type_id = "body-id"
     alias = _TypedefRef("_AnonymousBody")
     bv = _FakeBV(types_={"AliasName": alias, "_AnonymousBody": body})
+    bv.get_type_id = {"AliasName": "alias-id", "_AnonymousBody": "body-id"}.get
     monkeypatch.setattr(ctx, "_resolve_view", lambda selector: bv)
 
     entry = bridge.read_types._type_info(ctx, None, "AliasName", require_struct=True)
     assert entry["name"] == "_AnonymousBody"
+    assert entry["type_id"] == "body-id" and entry["size"] == 16
     assert "0x0000: uint8_t[16] data" in entry["layout"]
     assert [m.get("name") for m in entry["members"]] == ["data"]
 
@@ -1492,6 +1495,7 @@ def test_struct_show_follows_typedef_to_underlying_struct(monkeypatch):
     plain = bridge.read_types._type_info(ctx, None, "AliasName")
     assert plain["name"] == "AliasName"
     assert "members" not in plain
+    assert "aggregate_kind" not in plain
 
 
 def test_struct_show_follows_a_typedef_chain(monkeypatch):
@@ -1610,26 +1614,40 @@ def test_struct_show_does_not_resolve_a_missing_id_by_display_name(monkeypatch):
         bridge.read_types._type_info(ctx, None, "Alias", require_struct=True)
 
 
-@pytest.mark.parametrize("requested, remaining", [
-    ("Point", "POINT"),
-    ("ui::Point", "ui::Point"),  # flat key, not the scoped registration
+@pytest.mark.parametrize("flat, scoped, expected", [
+    (True, False, "flat-id"),
+    (False, True, "scoped-id"),
+    (True, True, "flat-id"),  # show's longstanding literal-first lookup
 ])
-def test_type_info_layout_rejects_show_fallbacks(monkeypatch, requested, remaining):
+def test_type_info_reports_the_registration_actually_selected(monkeypatch, flat, scoped, expected):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
-    point = _FakeType(f"struct {remaining}", width=4, members=[_FakeMember(0, "x", "int")])
-    point.type = types.SimpleNamespace(name="StructStructureType")
-    bv = _FakeBV(types_={remaining: point})
-    # Native lookup never retries a missing QualifiedName as a flat string.
-    bv.get_type_by_name = bv.types.get
+    name = "ui::Point<math::Unit>"
+    parts = ("ui", "Point<math::Unit>")
+    ids = {(name,): "flat-id", parts: "scoped-id"}
+
+    def point(key):
+        body = _FakeType(f"struct {name}", width=4, members=[_FakeMember(0, "x", "int")])
+        body.registered_name = types.SimpleNamespace(
+            name=bridge.bn.QualifiedName(key), type_id=ids[key])
+        return body
+
+    bv = _FakeBV(types_={name: point((name,))} if flat else {},
+                 qualified_types_={parts: point(parts)} if scoped else {})
+    bv.get_type_id = lambda key: ids.get(tuple(key.name))
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-    params = {"type_name": requested, "require_struct": True}
-    assert instance._dispatch_on_main("type_info", params, None)["name"] == remaining
-    with pytest.raises(RuntimeError, match=f"Type not found: {requested}"):
-        instance._dispatch_on_main("type_info", {**params, "verify_layout": True}, None)
+    params = {"type_name": name}
+    result = instance._dispatch_on_main("type_info", params, None)
+    assert (result["name"], result["type_id"]) == (name, expected)
+    if flat:
+        folded = instance._dispatch_on_main("type_info", {"type_name": name.lower()}, None)
+        assert (folded["name"], folded["type_id"]) == (name, "flat-id")
+    ids[(name,) if flat else parts] = "replacement-id"
+    assert instance._dispatch_on_main("type_info", params, None)["type_id"] is None
 
 
-def test_type_info_layout_checks_native_scoped_identity_not_shape(monkeypatch):
+@pytest.mark.parametrize("require_struct", [True, False], ids=["struct", "types"])
+def test_type_info_layout_checks_native_scoped_identity_not_shape(monkeypatch, require_struct):
     bridge = _load_bridge(monkeypatch)
     instance = bridge.BinaryNinjaBridge()
     parts = ["ui", "Point<math::Unit>"]
@@ -1640,6 +1658,7 @@ def test_type_info_layout_checks_native_scoped_identity_not_shape(monkeypatch):
     ref.name = bridge.bn.QualifiedName(parts)
     ref.width = 8
     stale = _TypedefRef(name, type_id="old-id")
+    stale.name = ref.name
     inline = _FakeType("struct " + name, width=8, members=[])
     inline.type = point.type
     inline.registered_name = None
@@ -1651,23 +1670,29 @@ def test_type_info_layout_checks_native_scoped_identity_not_shape(monkeypatch):
     ])
     body.type = types.SimpleNamespace(name="ClassStructureType")
     body.alignment = 8
-    bv = _FakeBV(types_={"ui::Shape": point}, qualified_types_={("ui", "Shape"): body})
+    body.registered_name = types.SimpleNamespace(
+        name=bridge.bn.QualifiedName(["ui", "Shape"]), type_id="shape-id")
+    body.base_structures = [types.SimpleNamespace(
+        type=types.SimpleNamespace(name="Base"), offset=0, width=8)]
+    bv = _FakeBV(qualified_types_={("ui", "Shape"): body})
     bv.get_type_by_id = lambda ident: point if ident in {"point-id", "old-id"} else None
-    bv.get_type_id = lambda key: "point-id" if getattr(key, "name", None) == parts else "old-id"
+    ids = {tuple(parts): "point-id", ("ui", "Shape"): "shape-id"}
+    bv.get_type_id = lambda key: ids.get(tuple(key.name))
     monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-    params = {"type_name": "ui::Shape", "require_struct": True}
-    plain = instance._dispatch_on_main("type_info", params, None)
-    assert "verification_layout" not in plain
-    result = instance._dispatch_on_main("type_info", {**params, "verify_layout": True}, None)
-    layout = result["verification_layout"]
-    assert (layout["kind"], layout["size"], layout["alignment"]) == ("class", 32, 8)
-    member, copy, ptr, old = layout["members"]
+    params = {"type_name": "ui::Shape", "require_struct": require_struct}
+    result = instance._dispatch_on_main("type_info", params, None)
+    assert (result["kind"], result["decl"]) == ("StructureTypeClass", "class ui::Shape")
+    assert (result["aggregate_kind"], result["size"], result["alignment"]) == ("class", 32, 8)
+    assert result["type_id"] == "shape-id"
+    assert result["bases"] == [{"name": "Base", "offset": "0x0", "width": "0x8"}]
+    assert "class ui::Shape : Base" in result["layout"]
+    member, copy, ptr, old = result["members"]
     assert member == {
-        "name": "point", "offset": 0, "width": 8, "signed": None, "kind": "struct",
+        "name": "point", "type": name, "offset": "0x0", "width": 8, "signed": None, "kind": "struct",
         "embedded": name, "type_id": "point-id", "anonymous": False,
     }
     assert copy["kind"] == "struct" and copy["anonymous"] is True
-    assert ptr["kind"] == "pointer"
+    assert ptr["kind"] == "pointer" and ptr["offset"] == "0x10" and ptr["width"] == 8
     for row in (copy, ptr, old):
         assert row["embedded"] is None and row["type_id"] is None
 
@@ -1696,8 +1721,8 @@ def test_type_info_layout_distinguishes_identically_printed_registrations(
     bv.get_type_id = lambda key: ids_by_name.get(tuple(key.name))
     monkeypatch.setattr(ctx, "_resolve_view", lambda selector: bv)
 
-    result = bridge.read_types._type_info(ctx, None, "Shape", verify_layout=True)
-    member, = result["verification_layout"]["members"]
+    result = bridge.read_types._type_info(ctx, None, "Shape")
+    member, = result["members"]
     assert member["kind"] == "struct"
     assert (member["embedded"], member["type_id"]) == expected
 
@@ -1721,9 +1746,9 @@ def test_type_info_layout_follows_scalar_aliases_and_preserves_unknowns(monkeypa
     bv = _FakeBV(types_={"Value": body, "Delta": _TypedefRef("Short"), "Short": integer,
                          "Loop": _TypedefRef("Loop")})
     monkeypatch.setattr(ctx, "_resolve_view", lambda selector: bv)
-    layout = bridge.read_types._type_info(
-        ctx, None, "Value", require_struct=True, verify_layout=True)["verification_layout"]
-    assert layout["kind"] == "union" and layout["alignment"] is None
+    layout = bridge.read_types._type_info(ctx, None, "Value", require_struct=True)
+    assert layout["aggregate_kind"] == "union" and layout["alignment"] is None
+    assert layout["type_id"] is None
     signed, unsigned, unknown, cycle, missing, duplicate = layout["members"]
     assert signed["kind"] == "integer" and signed["signed"] is True and signed["width"] == 2
     assert unsigned["signed"] is False and duplicate == unsigned
@@ -1733,17 +1758,38 @@ def test_type_info_layout_follows_scalar_aliases_and_preserves_unknowns(monkeypa
     assert all(value is None for key, value in missing.items() if key != "name")
 
 
-def test_type_info_layout_requires_boolean_opt_in_and_a_real_aggregate(monkeypatch):
+def test_type_info_preserves_nested_members_and_bitfield_storage(monkeypatch):
     bridge = _load_bridge(monkeypatch)
-    instance = bridge.BinaryNinjaBridge()
-    enum = _FakeType("enum Mode", width=4, members=[], type_class="EnumerationTypeClass")
-    bv = _FakeBV(types_={"Mode": enum})
-    monkeypatch.setattr(instance.ctx, "_resolve_view", lambda selector: bv)
-    for bad in ("false", 1, []):
-        with pytest.raises(bridge.OperationFailure, match="verify_layout"):
-            instance._dispatch_on_main("type_info", {"type_name": "Mode", "verify_layout": bad}, None)
-    with pytest.raises(RuntimeError, match="not a struct-like type"):
-        instance._dispatch_on_main("type_info", {"type_name": "Mode", "verify_layout": True}, None)
+    ctx = bridge.BinaryNinjaBridge().ctx
+    flags = _FakeMember(0, "flags", _FakeType(
+        "unsigned", width=4, type_class="IntegerTypeClass", signed=False))
+    flags.bit_width = 3
+    array = _FakeType("char[4]", type_class="ArrayTypeClass", width=4)
+    nested = _FakeType("union", width=4, members=[flags, _FakeMember(0, "bytes", array)])
+    nested.type = types.SimpleNamespace(name="UnionStructureType")
+    nested.registered_name = None
+    body = _FakeType("struct Outer", width=8, members=[
+        _FakeMember(0, "value", _FakeType("float", width=4, type_class="FloatTypeClass")),
+        _FakeMember(4, "payload", nested),
+    ])
+    bv = _FakeBV(types_={"Outer": body})
+    monkeypatch.setattr(ctx, "_resolve_view", lambda selector: bv)
+
+    result = bridge.read_types._type_info(ctx, None, "Outer")
+    value, payload = result["members"]
+    assert value["kind"] == "other" and value["signed"] is None
+    assert (payload["offset"], payload["kind"], payload["anonymous"]) == ("0x4", "union", True)
+    bits, raw = payload["members"]
+    assert (bits["offset"], bits["kind"], bits["signed"]) == ("0x0", "integer", False)
+    assert bits["width"] is None  # the storage unit is not the bitfield's byte width
+    assert (raw["kind"], raw["width"]) == ("array", 4)
+
+    # The same entry builder serves lists and declaration readback, neither
+    # of which should recursively resolve or publish these extra facts.
+    listing = bridge.read_types._types(ctx, None, query=None, offset=0, limit=None)
+    for entry in (listing["items"][0], ctx._current_type_entry(bv, "Outer")):
+        assert "aggregate_kind" not in entry
+        assert "width" not in entry["members"][1]["members"][0]
 
 
 def _nested_anonymous_aggregate(levels: int):

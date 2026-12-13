@@ -5773,7 +5773,6 @@ def _bind_type_info(bridge, params, target):
         target,
         str(params["type_name"]),
         require_struct=_validate_bool(params.get("require_struct"), label="require_struct", default=False),
-        verify_layout=_validate_bool(params.get("verify_layout"), label="verify_layout", default=False),
     )
 
 

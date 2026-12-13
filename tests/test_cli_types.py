@@ -16,211 +16,76 @@ import pytest
 from _cli_helpers import *  # noqa: F401,F403
 
 
-def test_types_show_uses_type_info_and_text_renderer(fake_transport, capsys):
-    calls = fake_transport({"type_info": {
-        "ok": True,
-        "result": {
-            "name": "Player",
-            "kind": "StructureTypeClass",
-            "decl": "struct Player",
-            "layout": "struct Player // size=0x10\n0x0000: int32_t hp",
-        },
-    }})
+@pytest.fixture
+def line_type() -> dict:
+    return {
+        "name": "Line", "kind": "struct", "decl": "class Line",
+        "layout": "class Line // size=0xc\n0x0000: Point origin\n0x0008: uint32_t length",
+        "size": 12, "alignment": 4, "aggregate_kind": "class", "type_id": "line-v1",
+        "members": [
+            {"name": "origin", "offset": "0x0", "type": "Point", "width": 8,
+             "kind": "struct", "signed": None, "embedded": "Point", "type_id": "point-v2",
+             "anonymous": False},
+            {"name": "length", "offset": "0x8", "type": "uint32_t", "width": 4,
+             "kind": "integer", "signed": False, "embedded": None, "type_id": None,
+             "anonymous": None},
+        ],
+    }
 
-    rc = bn.cli.main(["types", "show", "--format", "text", "--target", "active", "Player"])
 
-    assert rc == 0
-    assert calls[-1]["op"] == "type_info"
-    assert calls[-1]["params"]["type_name"] == "Player"
-    assert calls[-1]["params"]["require_struct"] is False
+@pytest.mark.parametrize("group", ["struct", "types"])
+def test_show_text_keeps_compact_layout(fake_transport, capsys, line_type, group):
+    calls = fake_transport({"type_info": {"ok": True, "result": line_type}})
+
+    assert bn.cli.main([group, "show", "--target", "active", "Line"]) == 0
     assert calls[-1]["target"] == "active"  # explicit -t active passes through for reads
-    output = capsys.readouterr().out
-    assert output.startswith("struct Player")
-    assert '"decl"' not in output
+    assert capsys.readouterr().out == line_type["layout"] + "\n"
 
 
-def test_struct_verify_matches_partial_live_layout_by_name(fake_transport, capsys):
-    calls = fake_transport({"type_info": {"ok": True, "result": {
-        "name": "Point", "verification_layout": {
-            "kind": "struct", "size": 8, "alignment": 4,
-            "members": [{"name": "x", "offset": 0}, {
-                "name": "y", "offset": 4, "width": 4, "kind": "integer", "signed": False,
-            }],
-        },
-    }}})
-    expected = {"size": 8, "alignment": 4, "kind": "struct",
-                "members": {"y": {"offset": 4, "width": 4, "kind": "integer", "signed": False}}}
-    assert bn.cli.main(["-i", "work", "-t", "sample", "struct", "verify", "Point",
-                        "--expect", json.dumps(expected)]) == 0
-    assert capsys.readouterr().out == "Point: verified (7 checks)\n"
+@pytest.mark.parametrize(("group", "require_struct"), [("struct", True), ("types", False)])
+def test_show_json_exposes_native_layout(fake_transport, capsys, line_type, group, require_struct):
+    calls = fake_transport({"type_info": {"ok": True, "result": line_type}})
+
+    assert bn.cli.main(["-i", "work", "-t", "sample", group, "show", "Line", "--format", "json"]) == 0
     assert [call["op"] for call in calls] == ["type_info"]
     assert calls[0]["target"] == "sample"
     assert calls[0]["instance_id"] == "work"
-    assert calls[0]["params"] == {"type_name": "Point", "require_struct": True, "verify_layout": True}
+    assert calls[0]["params"] == {"type_name": "Line", "require_struct": require_struct}
+    data = json.loads(capsys.readouterr().out)
+    assert (data["kind"], data["aggregate_kind"], data["type_id"]) == ("struct", "class", "line-v1")
+    assert (data["size"], data["alignment"]) == (12, 4)
+    origin, length = data["members"]
+    assert origin["embedded"] == "Point" and origin["type_id"] == "point-v2"
+    assert origin["anonymous"] is False and origin["signed"] is None
+    assert length["kind"] == "integer" and length["signed"] is False
+    assert int(length["offset"], 16) + length["width"] == data["size"]
 
 
-def test_struct_verify_file_and_json_check_embedded_registration(fake_transport, capsys, tmp_path):
+def test_struct_show_infers_json_for_output_file(fake_transport, capsys, tmp_path, line_type):
     calls = fake_transport({
         "list_targets": {"ok": True, "result": [{"target_id": "123:1:7", "selector": "sample"}]},
-        "type_info": {"ok": True, "result": {"verification_layout": {
-            "members": [{"name": "origin", "embedded": "Point", "type_id": "point-v2",
-                         "anonymous": False}],
-        }}},
+        "type_info": {"ok": True, "result": line_type},
     })
-    source = tmp_path / "expected.json"
-    source.write_text('{"members":{"origin":{"embedded":"Point","type_id":"point-v2",'
-                      '"anonymous":false}}}', encoding="utf-8")
-    assert bn.cli.main(["struct", "verify", "Line", "--file", str(source), "--format", "json"]) == 0
+    path = tmp_path / "line.json"
+    assert bn.cli.main(["struct", "show", "Line", "--out", str(path)]) == 0
     assert calls[-1]["target"] == "123:1:7"
-    assert json.loads(capsys.readouterr().out) == {
-        "kind": "struct_verification", "name": "Line", "ok": True, "checks": 3, "mismatches": [],
-    }
+    assert json.loads(capsys.readouterr().out)["written"] is True
+    assert json.loads(path.read_text()) == line_type
 
 
-def test_struct_verify_reports_each_failed_fact_and_preserves_out_verdict(fake_transport, capsys, tmp_path):
-    fake_transport({"type_info": {"ok": True, "result": {"verification_layout": {
-        "size": 8, "kind": "union", "members": [
-            {"name": "x", "offset": 0, "signed": None},
-            {"name": "y", "width": 4}, {"name": "y", "width": 4},
-        ],
-    }}}})
-    expected = {"size": 8, "kind": "struct", "members": {
-        "x": {"offset": 4, "signed": False}, "y": {"width": 4}, "z": {"anonymous": True},
-    }}
-    path = tmp_path / "report.json"
-    assert bn.cli.main(["struct", "verify", "Point", "-t", "sample", "--expect", json.dumps(expected),
-                        "--out", str(path)]) == 2
-    envelope = json.loads(capsys.readouterr().out)
-    assert envelope["written"] is True and envelope["result_ok"] is False
-    report = json.loads(path.read_text())
-    assert report["ok"] is False and report["checks"] == 6
-    assert report["mismatches"] == [
-        {"field": "kind", "expected": "struct", "observed": "union", "reason": "mismatch"},
-        {"field": "members.x.offset", "expected": 4, "observed": 0, "reason": "mismatch"},
-        {"field": "members.x.signed", "expected": False, "observed": None, "reason": "unknown"},
-        {"field": "members.y.width", "expected": 4, "observed": None, "reason": "ambiguous member"},
-        {"field": "members.z.anonymous", "expected": True, "observed": None, "reason": "missing member"},
-    ]
-
-
-def test_struct_verify_text_names_unknown_and_wrong_facts(fake_transport, capsys):
-    fake_transport({"type_info": {"ok": True, "result": {"verification_layout": {
-        "size": 4, "members": [{"name": "x", "kind": "pointer", "embedded": None}],
-    }}}})
-    assert bn.cli.main(["struct", "verify", "Line", "-t", "sample", "--expect",
-                        '{"size":8,"members":{"x":{"embedded":"Point"}}}']) == 2
-    output = capsys.readouterr().out
-    assert "Line: not verified" in output
-    assert "size: expected 8, observed 4" in output
-    assert 'members.x.embedded: expected "Point", observed null (unknown)' in output
-
-
-def test_struct_verify_does_not_coerce_evidence_or_infer_from_text(fake_transport, capsys):
+@pytest.mark.parametrize("group", ["struct", "types"])
+def test_show_legacy_json_does_not_infer_missing_facts_from_text(fake_transport, capsys, group):
     fake_transport({"type_info": {"ok": True, "result": {
-        "layout": "struct S // size=0x1\n0x0000: uint8_t x",
-        "verification_layout": {"size": True, "members": [
-            {"name": "x", "signed": 0, "width": 1.0, "offset": False},
-        ]},
+        "name": "Point", "kind": "struct", "decl": "struct Point",
+        "layout": "struct Point // size=0x4\n0x0000: uint32_t x",
+        "members": [{"name": "x", "offset": "0x0", "type": "uint32_t"}],
     }}})
-    assert bn.cli.main(["struct", "verify", "S", "-t", "sample", "--format", "json", "--expect",
-                        '{"size":1,"members":{"x":{"signed":false,"width":1,"offset":0}}}']) == 2
-    report = json.loads(capsys.readouterr().out)
-    assert {row["field"] for row in report["mismatches"]} == {
-        "size", "members.x.signed", "members.x.width", "members.x.offset",
-    }
 
-
-@pytest.mark.parametrize(("observed", "field"), [
-    ({"kind": "pointer", "embedded": "Point"}, "embedded"),
-    ({"kind": "pointer", "type_id": "point-v2"}, "type_id"),
-    ({"kind": "pointer", "anonymous": False}, "anonymous"),
-    ({"kind": "array", "signed": False}, "signed"),
-    ({"kind": "union", "signed": True}, "signed"),
-    ({"kind": "integer", "anonymous": True}, "kind"),
-    ({"kind": "struct", "anonymous": True, "embedded": "Point"}, "embedded"),
-    ({"anonymous": True, "type_id": "point-v2"}, "anonymous"),
-    ({"signed": False, "embedded": "Point"}, "signed"),
-])
-def test_struct_verify_rejects_contradictory_member_evidence(fake_transport, capsys, observed, field):
-    fake_transport({"type_info": {"ok": True, "result": {"verification_layout": {
-        "members": [{"name": "x", "offset": 0, **observed}],
-    }}}})
-    expected = {"members": {"x": {"offset": 0, field: observed[field]}}}
-    assert bn.cli.main(["struct", "verify", "S", "-t", "sample", "--format", "json", "--expect",
-                        json.dumps(expected)]) == 2
-    report = json.loads(capsys.readouterr().out)
-    assert report["ok"] is False and report["checks"] == 2
-    assert report["mismatches"] == [
-        {"field": f"members.x.{field}", "expected": observed[field], "observed": None,
-         "reason": "contradictory type facts"},
-    ]
-
-
-def test_struct_verify_accepts_consistent_partial_member_evidence(fake_transport, capsys):
-    fake_transport({"type_info": {"ok": True, "result": {"verification_layout": {
-        "members": [
-            {"name": "count", "signed": False, "anonymous": None},
-            {"name": "position", "kind": None, "anonymous": True, "embedded": None, "type_id": None},
-            {"name": "origin", "type_id": "point-v2", "signed": None},
-            {"name": "next", "kind": "pointer", "signed": None, "anonymous": None},
-        ],
-    }}}})
-    expected = {"members": {
-        "count": {"signed": False}, "position": {"anonymous": True},
-        "origin": {"type_id": "point-v2"}, "next": {"kind": "pointer"},
-    }}
-    assert bn.cli.main(["struct", "verify", "S", "-t", "sample", "--expect", json.dumps(expected)]) == 0
-    assert capsys.readouterr().out == "S: verified (4 checks)\n"
-
-
-@pytest.mark.parametrize("result", [
-    {"layout": "struct S // size=0x4\n0x0000: int32_t x"},
-    {"verification_layout": []},
-    {"verification_layout": {"members": {}}},
-    {"verification_layout": {"members": [{"name": "x", "offset": 0}, {"name": []}]}},
-])
-def test_struct_verify_refuses_legacy_or_unidentifiable_members(fake_transport, capsys, result):
-    fake_transport({"type_info": {"ok": True, "result": result}})
-    assert bn.cli.main(["struct", "verify", "S", "-t", "sample", "--format", "json", "--expect",
-                        '{"members":{"x":{"offset":0}}}']) == 2
-    error = json.loads(capsys.readouterr().out)
-    assert error["ok"] is False and "verification_layout" in error["error"]
-
-
-@pytest.mark.parametrize("raw", [
-    "{", "[]", "{}", '{"size":1,"size":2}', '{"size":true}', '{"alignment":0}',
-    '{"kind":"integer"}', '{"size":4,"extra":0}', '{"members":{}}', '{"members":[]}',
-    '{"members":{"": {"signed":false}}}', '{"members":{"x":{}}}',
-    '{"members":{"x":{"signed":0}}}', '{"members":{"x":{"anonymous":null}}}',
-    '{"members":{"x":{"width":-1}}}', '{"members":{"x":{"offset":1.0}}}',
-    '{"members":{"x":{"kind":[]}}}', '{"members":{"x":{"offset":0,"offset":4}}}',
-    '{"members":{"x":{"embedded":true}}}', '{"members":{"x":{"type_id":" "}}}',
-    '{"members":{"x":{"size":4}}}', '{"members":{"x":{"width":4},"x":{"offset":0}}}',
-])
-def test_struct_verify_rejects_invalid_expectations_before_routing(fake_transport, capsys, raw):
-    calls = fake_transport()
-    assert bn.cli.main(["struct", "verify", "Point", "--expect", raw, "--format", "json"]) == 2
-    error = json.loads(capsys.readouterr().out)
-    assert error["ok"] is False and error["error"]
-    assert calls == []
-
-
-@pytest.mark.parametrize("sources", [[], ["--expect", '{"size":8}', "--file", "sample.json"]])
-def test_struct_verify_requires_exactly_one_source(fake_transport, capsys, sources):
-    calls = fake_transport()
-    with pytest.raises(SystemExit) as refused:
-        bn.cli.main(["struct", "verify", "S", "--format", "json", *sources])
-    assert refused.value.code == 2
-    assert json.loads(capsys.readouterr().out)["ok"] is False
-    assert calls == []
-
-
-@pytest.mark.parametrize("flag", ["--expect", "--file"])
-def test_struct_verify_refuses_repeated_sources(fake_transport, capsys, flag):
-    calls = fake_transport()
-    assert bn.cli.main(["struct", "verify", "S", flag, '{"size":1}', flag, '{"size":2}']) == 2
-    assert "exactly one" in capsys.readouterr().err
-    assert calls == []
+    assert bn.cli.main([group, "show", "Point", "-t", "sample", "--format", "json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["kind"] == "struct" and data["layout"].startswith("struct Point")
+    assert {"size", "alignment", "aggregate_kind", "type_id"}.isdisjoint(data)
+    assert data["members"] == [{"name": "x", "offset": "0x0", "type": "uint32_t"}]
 
 
 def test_types_declare_uses_implicit_target_when_single_target_is_open(fake_transport):

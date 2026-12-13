@@ -638,12 +638,52 @@ class TestLocalMutationProvenance:
         assert after == before
 
 
-def test_struct_verify_preserves_embedded_identity_after_reopen(tmp_path: Path) -> None:
+def test_show_layout_preserves_embedded_identity_after_reopen(tmp_path: Path) -> None:
     # A fresh bridge must read the explicit export, not the live view or a sidecar.
     prog = shutil.copy2(HELLO_BINARY, tmp_path / "prog")
     database = tmp_path / "layout.bndb"
-    contract = tmp_path / "layout.json"
-    verify = ("struct", "verify", "LayoutSample", "--format", "json")
+
+    def read_layout(instance: str) -> dict:
+        def read_json(*args: str) -> dict:
+            proc = _bn("--instance", instance, *args, "--format", "json")
+            assert proc.returncode == 0, (args, proc.stdout, proc.stderr)
+            return json.loads(proc.stdout)
+
+        # Check both IDs against BN itself, not just against the other command.
+        sample_id, point_id = read_json(
+            "py", "exec", "--code",
+            "result = [bv.get_type_id('LayoutSample'), bv.get_type_id('LayoutPoint')]",
+        )["result"]
+        assert sample_id and point_id and sample_id != point_id
+        card = read_json("types", "show", "LayoutSample")
+        assert read_json("struct", "show", "LayoutAlias") == card
+        alias = read_json("types", "show", "LayoutAlias")
+        assert alias["name"] == "LayoutAlias" and "members" not in alias
+        assert card["name"] == "LayoutSample" and card["type_id"] == sample_id
+        assert card["kind"] == card["aggregate_kind"] == "struct"
+        assert (card["size"], card["alignment"]) == (32, 8)
+        assert card["layout"].startswith("struct LayoutSample // size=0x20")
+
+        members = card["members"]
+        assert [(m["name"], m["offset"], m["width"], m["kind"]) for m in members] == [
+            ("count", "0x0", 2, "integer"),
+            ("delta", "0x2", 2, "integer"),
+            ("point", "0x4", 8, "struct"),
+            ("mirror", "0xc", 8, "struct"),
+            ("source", "0x18", 8, "pointer"),
+        ]
+        count, delta, point, mirror, source = members
+        assert count["signed"] is False and delta["signed"] is True
+        assert all(m["signed"] is None for m in (point, mirror, source))
+        assert (point["embedded"], point["type_id"]) == ("LayoutPoint", point_id)
+        assert point["anonymous"] is False and mirror["anonymous"] is True
+        assert [(m["name"], m["offset"]) for m in mirror["members"]] == [
+            ("x", "0x0"), ("y", "0x4"),
+        ]
+        for member in (count, delta, mirror, source):
+            assert member["embedded"] is None and member["type_id"] is None, member
+        return card
+
     inst = _session_start(str(prog))["instance_id"]
     try:
         # All three point-shaped fields have the same width on this fixture.
@@ -653,44 +693,9 @@ def test_struct_verify_preserves_embedded_identity_after_reopen(tmp_path: Path) 
             "struct LayoutPoint { int x; int y; }; "
             "struct LayoutSample { unsigned short count; LayoutDelta delta; "
             "struct LayoutPoint point; struct { int x; int y; } mirror; "
-            "struct LayoutPoint *source; };")
+            "struct LayoutPoint *source; }; typedef struct LayoutSample LayoutAlias;")
         assert declared.returncode == 0, (declared.stdout, declared.stderr)
-        probe = _bn("--instance", inst, "py", "exec", "--code",
-                    "result = bv.get_type_id('LayoutPoint')", "--format", "json")
-        assert probe.returncode == 0, (probe.stdout, probe.stderr)
-        point_id = json.loads(probe.stdout)["result"]
-        assert point_id
-        identity = {"embedded": "LayoutPoint", "type_id": point_id}
-
-        wrong = {"size": 28, "alignment": 4, "members": {
-            "delta": {"signed": False, "width": 4},
-            "point": {"offset": 8},
-            "mirror": identity,
-            "source": identity,
-        }}
-        refused = _bn("--instance", inst, *verify, "--expect", json.dumps(wrong))
-        assert refused.returncode == 2, (refused.stdout, refused.stderr)
-        mismatch = json.loads(refused.stdout)
-        assert mismatch["ok"] is False and mismatch["checks"] == 9, mismatch
-        assert {m["field"]: m["observed"] for m in mismatch["mismatches"]} == {
-            "size": 32, "alignment": 8, "members.delta.signed": True,
-            "members.delta.width": 2, "members.point.offset": 4,
-            "members.mirror.embedded": None, "members.mirror.type_id": None,
-            "members.source.embedded": None, "members.source.type_id": None,
-        }
-
-        expected = {"kind": "struct", "size": 32, "alignment": 8, "members": {
-            "count": {"width": 2, "signed": False},
-            "delta": {"kind": "integer", "width": 2, "signed": True},
-            "point": {"kind": "struct", "offset": 4, "width": 8, "anonymous": False, **identity},
-            "mirror": {"kind": "struct", "width": 8, "anonymous": True},
-            "source": {"kind": "pointer", "width": 8},
-        }}
-        contract.write_text(json.dumps(expected), encoding="utf-8")
-        live = _bn("--instance", inst, *verify, "--file", str(contract))
-        assert live.returncode == 0, (live.stdout, live.stderr)
-        result = json.loads(live.stdout)
-        assert result["ok"] is True and result["checks"] == 19 and not result["mismatches"], result
+        live = read_layout(inst)
         saved = _bn("--instance", inst, "save", str(database))
         assert saved.returncode == 0, (saved.stdout, saved.stderr)
     finally:
@@ -698,9 +703,7 @@ def test_struct_verify_preserves_embedded_identity_after_reopen(tmp_path: Path) 
 
     inst = _session_start(str(database))["instance_id"]
     try:
-        reopened = _bn("--instance", inst, *verify, "--file", str(contract))
-        assert reopened.returncode == 0, (reopened.stdout, reopened.stderr)
-        assert json.loads(reopened.stdout) == result
+        assert read_layout(inst) == live
     finally:
         _session_stop(inst)
 
